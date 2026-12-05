@@ -6,6 +6,7 @@ slint::slint! {
     export component FortressWindow inherits Window {
         in property <string> version;
         in property <string> connection-code;
+        in property <string> service-status: "Connecting to service";
         title: "Fortress";
         preferred-width: 460px;
         preferred-height: 230px;
@@ -22,7 +23,7 @@ slint::slint! {
                 font-weight: 700;
             }
             Text {
-                text: "Service disconnected";
+                text: root.service-status;
                 color: #34445b;
                 font-size: 17px;
             }
@@ -38,6 +39,27 @@ slint::slint! {
 fn main() -> Result<(), slint::PlatformError> {
     let window = FortressWindow::new()?;
     window.set_version(fortress_ipc::PRODUCT_VERSION.into());
-    window.set_connection_code(fortress_ipc::DISCONNECTED_CODE.as_str().into());
+    let weak = window.as_weak();
+    std::thread::spawn(move || {
+        let result = fortress_ipc::Client::from_env().request(fortress_ipc::Command::Status);
+        let (state, code) = match result {
+            Ok(fortress_ipc::Payload::Status(status)) => (
+                format!(
+                    "Service {:?} · {} active",
+                    status.state, status.active_count
+                ),
+                String::new(),
+            ),
+            Err(error) => ("Service disconnected".to_owned(), error.code),
+            _ => (
+                "Service unavailable".to_owned(),
+                "INVALID_RESPONSE".to_owned(),
+            ),
+        };
+        let _ = weak.upgrade_in_event_loop(move |window| {
+            window.set_service_status(state.into());
+            window.set_connection_code(code.into());
+        });
+    });
     window.run()
 }

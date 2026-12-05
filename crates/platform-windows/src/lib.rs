@@ -2,10 +2,27 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod monitor;
+mod native;
+pub mod pipe;
+pub mod scm;
+
+pub use native::{Stop, is_link, path_starts_with};
 
 use fortress_core::{Capabilities, DirectoryConfig, DirectoryMonitor, Error, PlatformAdapter};
 
 pub struct WindowsAdapter;
+
+impl WindowsAdapter {
+    pub fn watch_interruptible(
+        &self,
+        directory: &DirectoryConfig,
+        stop: Stop,
+    ) -> Result<Box<dyn DirectoryMonitor>, Error> {
+        Ok(Box::new(monitor::WindowsMonitor::open_interruptible(
+            directory, stop,
+        )?))
+    }
+}
 
 impl PlatformAdapter for WindowsAdapter {
     fn capabilities(&self) -> Capabilities {

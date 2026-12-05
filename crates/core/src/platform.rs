@@ -1,16 +1,32 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{DirectoryConfig, DirectoryId, Error, FileEvent};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MonitoringState {
     Inactive,
+    Starting,
     Watching,
+    Paused,
     RescanRequired,
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Degraded,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Capabilities {
     pub file_notifications: bool,
     pub process_attribution: bool,

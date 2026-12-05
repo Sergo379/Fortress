@@ -1,0 +1,195 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use fortress_core::{DirectoryId, FileEvent, FileOperation};
+
+use crate::watcher::Health;
+
+pub const CAPACITY: usize = 256;
+const MAX_PENDING: usize = 256;
+
+pub struct Work {
+    pub event: FileEvent,
+    pub health: Arc<Mutex<Health>>,
+    pub debounce: Duration,
+}
+
+struct Buffer {
+    items: VecDeque<Work>,
+    high_water: usize,
+    closed: bool,
+}
+
+pub struct Queue {
+    capacity: usize,
+    buffer: Mutex<Buffer>,
+    ready: Condvar,
+}
+
+impl Queue {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            buffer: Mutex::new(Buffer {
+                items: VecDeque::new(),
+                high_water: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub fn push(&self, work: Work) -> bool {
+        let mut buffer = self.buffer.lock().expect("event queue lock");
+        if buffer.closed || buffer.items.len() >= self.capacity {
+            return false;
+        }
+        buffer.items.push_back(work);
+        buffer.high_water = buffer.high_water.max(buffer.items.len());
+        self.ready.notify_one();
+        true
+    }
+
+    fn take(&self, until: Option<Instant>) -> Take {
+        let mut buffer = self.buffer.lock().expect("event queue lock");
+        while buffer.items.is_empty() && !buffer.closed {
+            match until {
+                Some(until) => {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Take::Deadline;
+                    }
+                    buffer = self
+                        .ready
+                        .wait_timeout(buffer, remaining)
+                        .expect("event queue lock")
+                        .0;
+                }
+                None => buffer = self.ready.wait(buffer).expect("event queue lock"),
+            }
+        }
+        buffer.items.pop_front().map_or(Take::Closed, Take::Work)
+    }
+
+    pub fn snapshot(&self) -> (usize, usize, usize) {
+        let buffer = self.buffer.lock().expect("event queue lock");
+        (self.capacity, buffer.items.len(), buffer.high_water)
+    }
+
+    pub fn close(&self) {
+        self.buffer.lock().expect("event queue lock").closed = true;
+        self.ready.notify_one();
+    }
+}
+
+enum Take {
+    Work(Work),
+    Deadline,
+    Closed,
+}
+
+struct Pending {
+    item: Work,
+    expires: Instant,
+}
+
+type Key = (DirectoryId, PathBuf);
+
+fn account(work: Work) {
+    work.health
+        .lock()
+        .expect("directory health lock")
+        .counters
+        .processed += 1;
+}
+
+pub fn process(queue: &Queue) {
+    let mut pending = HashMap::<Key, Pending>::new();
+    loop {
+        let now = Instant::now();
+        let expired: Vec<_> = pending
+            .iter()
+            .filter(|(_, item)| item.expires <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(item) = pending.remove(&key) {
+                account(item.item);
+            }
+        }
+        let deadline = pending.values().map(|item| item.expires).min();
+        match queue.take(deadline) {
+            Take::Work(item) => process_one(&mut pending, item),
+            Take::Deadline => {}
+            Take::Closed => break,
+        }
+    }
+    for (_, item) in pending {
+        account(item.item);
+    }
+}
+
+fn process_one(pending: &mut HashMap<Key, Pending>, item: Work) {
+    let id = item.event.directory_id;
+    if item.event.change.operation() != FileOperation::Modify {
+        // Structural operations are barriers. Earlier modifications on this
+        // directory reach the consumer before a create, remove or rename.
+        let keys: Vec<_> = pending.keys().filter(|key| key.0 == id).cloned().collect();
+        for key in keys {
+            if let Some(previous) = pending.remove(&key) {
+                account(previous.item);
+            }
+        }
+        account(item);
+        return;
+    }
+    let key = (id, item.event.change.path().to_owned());
+    if let Some(previous) = pending.get_mut(&key) {
+        item.health
+            .lock()
+            .expect("directory health lock")
+            .counters
+            .coalesced += 1;
+        previous.item = item;
+    } else if item.debounce.is_zero() || pending.len() >= MAX_PENDING {
+        account(item);
+    } else {
+        let expires = Instant::now() + item.debounce;
+        pending.insert(key, Pending { item, expires });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fortress_core::{FileChange, RelativePath};
+
+    #[test]
+    fn debounce_counts_modifications_and_keeps_structural_barriers() {
+        let queue = Queue::new(8);
+        let health = Arc::new(Mutex::new(Health::new(false)));
+        let directory = DirectoryId::new();
+        let path = RelativePath::new("target.txt".into()).unwrap();
+        for change in [
+            FileChange::Created(path.clone()),
+            FileChange::Modified(path.clone()),
+            FileChange::Modified(path.clone()),
+            FileChange::Removed(path.clone()),
+            FileChange::Created(path),
+        ] {
+            assert!(queue.push(Work {
+                event: FileEvent::observed(directory, change),
+                health: health.clone(),
+                debounce: Duration::from_secs(5),
+            }));
+        }
+        queue.close();
+        process(&queue);
+        let counters = health.lock().unwrap().counters;
+        assert_eq!(counters.coalesced, 1);
+        assert_eq!(counters.processed, 4);
+        assert_eq!(queue.snapshot(), (8, 0, 5));
+    }
+}

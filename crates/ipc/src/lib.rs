@@ -1,31 +1,195 @@
 #![forbid(unsafe_code)]
 
-use fortress_core::{Capabilities, Error, MessageCode, MonitoringState};
+mod transport;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+use fortress_core::{
+    Capabilities, DirectoryId, MessageCode, MonitoringState, ProtectionProfile, ServiceState,
+};
+use serde::{Deserialize, Serialize};
+
+pub use transport::{Client, Listener, default_endpoint};
+
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
+pub const MAX_MESSAGE: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Request {
-    Status { protocol_version: u16 },
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub protocol_version: u16,
+    pub command: Command,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ServiceStatus {
-    pub monitoring: MonitoringState,
-    pub capabilities: Capabilities,
-}
-
-impl ServiceStatus {
-    pub fn handle(self, request: Request) -> Result<Self, Error> {
-        match request {
-            Request::Status {
-                protocol_version: PROTOCOL_VERSION,
-            } => Ok(self),
-            Request::Status { .. } => Err(Error::new(MessageCode::ProtocolVersionMismatch)),
+impl Request {
+    pub fn new(command: Command) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            command,
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum Command {
+    Status,
+    Version,
+    List,
+    Directory { id: DirectoryId },
+    Diagnostics,
+    Add(DirectoryOptions),
+    Remove { id: DirectoryId },
+    Pause { id: DirectoryId },
+    Resume { id: DirectoryId },
+}
+
+impl Command {
+    pub const fn changes_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::Add(_) | Self::Remove { .. } | Self::Pause { .. } | Self::Resume { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectoryOptions {
+    pub path: String,
+    pub name: String,
+    pub recursive: bool,
+    pub exclusions: Vec<String>,
+    pub profile: ProtectionProfile,
+    pub debounce_ms: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ServiceStatus {
+    pub state: ServiceState,
+    pub capabilities: Capabilities,
+    pub directory_count: usize,
+    pub active_count: usize,
+    pub last_error: Option<ReplyError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DirectorySummary {
+    pub id: DirectoryId,
+    pub name: String,
+    pub state: MonitoringState,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DirectoryStatus {
+    pub summary: DirectorySummary,
+    pub options: DirectoryOptions,
+    pub started_unix_ms: Option<u64>,
+    pub last_error: Option<ReplyError>,
+    pub counters: Counters,
+    pub indexed_entries: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Counters {
+    pub created: u64,
+    pub modified: u64,
+    pub removed: u64,
+    pub renamed: u64,
+    pub processed: u64,
+    pub coalesced: u64,
+    pub dropped: u64,
+    pub native_gaps: u64,
+    pub rescans: u64,
+    pub recovered_changes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Diagnostics {
+    pub service: ServiceStatus,
+    pub counters: Counters,
+    pub queue_capacity: usize,
+    pub queue_depth: usize,
+    pub queue_high_water: usize,
+    pub max_directories: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Payload {
+    Status(ServiceStatus),
+    Version(String),
+    Directories(Vec<DirectorySummary>),
+    Directory(Box<DirectoryStatus>),
+    Diagnostics(Diagnostics),
+    Added { id: DirectoryId },
+    Done,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReplyError {
+    pub code: String,
+    pub os_error: Option<i32>,
+}
+
+impl ReplyError {
+    pub fn code(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            os_error: None,
+        }
+    }
+
+    pub fn io(code: &str, error: &std::io::Error) -> Self {
+        Self {
+            code: code.to_owned(),
+            os_error: error.raw_os_error(),
+        }
+    }
+
+    pub fn monitor(error: &fortress_core::Error) -> Self {
+        Self {
+            code: error.code.as_str().to_owned(),
+            os_error: error.raw_os_error(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReplyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.code)?;
+        if let Some(error) = self.os_error {
+            write!(formatter, " (OS {error})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ReplyError {}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Response {
+    pub protocol_version: u16,
+    pub result: Result<Payload, ReplyError>,
+}
+
+pub fn dispatch(
+    request: Request,
+    authorized: bool,
+    handler: impl FnOnce(Command) -> Result<Payload, ReplyError>,
+) -> Result<Payload, ReplyError> {
+    if request.protocol_version != PROTOCOL_VERSION {
+        return Err(ReplyError::code("PROTOCOL_VERSION_MISMATCH"));
+    }
+    if request.command.changes_settings() && !authorized {
+        return Err(ReplyError::code("ACCESS_DENIED"));
+    }
+    handler(request.command)
 }
 
 #[cfg(test)]
@@ -34,26 +198,30 @@ mod tests {
 
     #[test]
     fn status_requires_the_negotiated_protocol_version() {
-        let status = ServiceStatus {
-            monitoring: MonitoringState::Inactive,
-            capabilities: Capabilities::default(),
-        };
+        let mut request = Request::new(Command::Status);
         assert_eq!(
-            status
-                .handle(Request::Status {
-                    protocol_version: PROTOCOL_VERSION
-                })
-                .unwrap(),
-            status
+            dispatch(request.clone(), false, |_| Ok(Payload::Done)),
+            Ok(Payload::Done)
         );
+        request.protocol_version = 0;
         assert_eq!(
-            status
-                .handle(Request::Status {
-                    protocol_version: 0
-                })
+            dispatch(request, true, |_| panic!("wrong protocol reached handler"))
                 .unwrap_err()
                 .code,
-            MessageCode::ProtocolVersionMismatch
+            "PROTOCOL_VERSION_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn authorization_is_checked_before_mutation() {
+        let request = Request::new(Command::Pause {
+            id: DirectoryId::new(),
+        });
+        assert_eq!(
+            dispatch(request, false, |_| panic!("unauthorized mutation"))
+                .unwrap_err()
+                .code,
+            "ACCESS_DENIED"
         );
     }
 }

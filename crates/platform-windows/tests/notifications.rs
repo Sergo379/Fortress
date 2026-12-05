@@ -34,6 +34,37 @@ impl Drop for TestDirectory {
     }
 }
 
+#[test]
+fn native_queue_overflow_is_reported() {
+    let id = DirectoryId::new();
+    let temp = TestDirectory::create(id);
+    let config = DirectoryConfig {
+        id,
+        root: temp.0.clone(),
+        recursive: false,
+        policy: ProtectionPolicy::default(),
+    };
+    let mut monitor = WindowsAdapter.watch(&config).expect("start native monitor");
+    for index in 0..350 {
+        let path = temp.0.join(format!("{index:04}-{}.txt", "x".repeat(80)));
+        fs::File::create_new(&path).expect("create burst test file");
+        fs::remove_file(path).expect("remove burst test file");
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "expected overflow indication");
+        match monitor.next(Some(remaining)).unwrap() {
+            Some(MonitorUpdate::RescanRequired(directory_id)) => {
+                assert_eq!(directory_id, id);
+                break;
+            }
+            Some(MonitorUpdate::File(_)) => {}
+            None => panic!("expected overflow indication"),
+        }
+    }
+}
+
 fn expect_event(
     monitor: &mut dyn DirectoryMonitor,
     id: DirectoryId,

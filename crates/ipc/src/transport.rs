@@ -1,0 +1,214 @@
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::{
+    Command, MAX_MESSAGE, PROTOCOL_VERSION, Payload, ReplyError, Request, Response, dispatch,
+};
+
+#[cfg(target_os = "linux")]
+use fortress_platform_linux::{Stop, socket};
+#[cfg(windows)]
+use fortress_platform_windows::{Stop, pipe};
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn default_endpoint() -> String {
+    #[cfg(windows)]
+    let endpoint = "system";
+    #[cfg(target_os = "linux")]
+    let endpoint = "/run/fortress/fortress.sock";
+    endpoint.to_owned()
+}
+
+pub struct Client {
+    endpoint: String,
+}
+
+impl Client {
+    pub fn new(endpoint: String) -> Self {
+        Self { endpoint }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(std::env::var("FORTRESS_ENDPOINT").unwrap_or_else(|_| default_endpoint()))
+    }
+
+    pub fn request(&self, command: Command) -> Result<Payload, ReplyError> {
+        let control = command.changes_settings();
+        self.exchange(Request::new(command), control)
+    }
+
+    /// Explicit endpoint selection lets a transport test exercise the read-only ACL.
+    pub fn exchange(&self, request: Request, control: bool) -> Result<Payload, ReplyError> {
+        #[cfg(windows)]
+        let stream = pipe::Client::connect(&self.endpoint, control, TIMEOUT);
+        #[cfg(target_os = "linux")]
+        let stream = {
+            let _ = control;
+            socket::Connection::connect(std::path::Path::new(&self.endpoint), TIMEOUT)
+        };
+        let mut stream = stream.map_err(|error| {
+            let code = if error.kind() == io::ErrorKind::PermissionDenied {
+                "ACCESS_DENIED"
+            } else {
+                "TRANSPORT_UNAVAILABLE"
+            };
+            ReplyError::io(code, &error)
+        })?;
+        write_frame(&mut stream, &request).map_err(transport_error)?;
+        let response: Response = read_frame(&mut stream).map_err(transport_error)?;
+        // A named pipe disconnect may discard unread data. The server waits for this
+        // acknowledgement of the complete response, or for disconnect/deadline.
+        let _ = stream.write_all(&[0]);
+        if response.protocol_version != PROTOCOL_VERSION {
+            return Err(ReplyError::code("PROTOCOL_VERSION_MISMATCH"));
+        }
+        response.result
+    }
+}
+
+pub struct Listener {
+    #[cfg(windows)]
+    pipe: pipe::Listener,
+    #[cfg(windows)]
+    control: bool,
+    #[cfg(target_os = "linux")]
+    socket: socket::Listener,
+    #[cfg(target_os = "linux")]
+    owner_control: bool,
+    stop: Stop,
+}
+
+impl Listener {
+    pub fn bind(endpoint: &str, owner_control: bool, stop: Stop) -> io::Result<Vec<Self>> {
+        #[cfg(windows)]
+        {
+            let mut listeners = Vec::new();
+            for control in [false, true] {
+                listeners.push(Self {
+                    pipe: pipe::Listener::bind(endpoint, control, owner_control, stop.clone())?,
+                    control,
+                    stop: stop.clone(),
+                });
+            }
+            Ok(listeners)
+        }
+        #[cfg(target_os = "linux")]
+        Ok(vec![Self {
+            socket: socket::Listener::bind(std::path::Path::new(endpoint), stop.clone())?,
+            owner_control,
+            stop,
+        }])
+    }
+
+    pub fn run(&self, handler: impl Fn(Command) -> Result<Payload, ReplyError>) -> io::Result<()> {
+        while !self.stop.wait(Some(Duration::ZERO))? {
+            #[cfg(windows)]
+            {
+                match self.pipe.accept(TIMEOUT) {
+                    Ok(mut stream) => serve(&mut stream, |_| self.control, &handler),
+                    Err(error) => {
+                        if self.stop.wait(Some(Duration::ZERO))? {
+                            break;
+                        }
+                        if error.raw_os_error() != Some(232) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(mut stream) = self.socket.accept(TIMEOUT)? else {
+                    break;
+                };
+                let authorized = stream.peer_uid().is_ok_and(|uid| {
+                    uid == 0 || (self.owner_control && uid == socket::current_uid())
+                });
+                serve(&mut stream, |_| authorized, &handler);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn serve(
+    stream: &mut (impl Read + Write),
+    authorized: impl FnOnce(&Request) -> bool,
+    handler: impl FnOnce(Command) -> Result<Payload, ReplyError>,
+) {
+    let result = match read_frame::<Request>(stream) {
+        Ok(request) => {
+            let allowed = authorized(&request);
+            dispatch(request, allowed, handler)
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(ReplyError::code("INVALID_REQUEST"))
+        }
+        Err(_) => return,
+    };
+    let response = Response {
+        protocol_version: PROTOCOL_VERSION,
+        result,
+    };
+    if write_frame(stream, &response).is_ok() {
+        let _ = stream.read_exact(&mut [0]);
+    }
+}
+
+fn transport_error(error: io::Error) -> ReplyError {
+    ReplyError::io("TRANSPORT_UNAVAILABLE", &error)
+}
+
+fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
+    let mut header = [0; 4];
+    reader.read_exact(&mut header)?;
+    let length = u32::from_le_bytes(header) as usize;
+    if length == 0 || length > MAX_MESSAGE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let body = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if body.len() > MAX_MESSAGE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    writer.write_all(&(body.len() as u32).to_le_bytes())?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_frames_and_invalid_json() {
+        let length = (MAX_MESSAGE as u32 + 1).to_le_bytes();
+        assert_eq!(
+            read_frame::<Request>(&mut &length[..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_frame::<Request>(&mut &b"\x01\0\0\0?"[..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn framed_status_request_round_trips() {
+        let mut frame = Vec::new();
+        let request = Request::new(Command::Status);
+        write_frame(&mut frame, &request).unwrap();
+        assert_eq!(read_frame::<Request>(&mut &frame[..]).unwrap(), request);
+    }
+}

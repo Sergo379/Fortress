@@ -7,3 +7,11 @@ publish.workspace = true
 
 [dependencies]
 fortress-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fortress-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fortress-platform-linux.workspace = true

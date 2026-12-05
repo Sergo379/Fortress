@@ -1,0 +1,367 @@
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use fortress_core::{DirectoryId, MonitoringState, PlatformAdapter, ServiceState};
+use fortress_ipc::{
+    Command, Counters, Diagnostics, DirectoryStatus, DirectorySummary, Listener, PRODUCT_VERSION,
+    Payload, ReplyError, ServiceStatus,
+};
+
+use crate::queue::{self, Queue};
+use crate::settings::{MAX_DIRECTORIES, SavedDirectory, Settings, Store, normalize};
+use crate::watcher::{Health, Worker};
+use crate::{Journal, NativeAdapter, Options, Stop};
+
+pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -> io::Result<()> {
+    let store = Store::open(&options.state, &options.endpoint)?;
+    let journal = Journal::open(store.root())?;
+    journal.write("INFO", "SERVICE_STARTING", None, None);
+    let settings = store.load().map_err(|error| {
+        journal.write("ERROR", &error.code, None, error.os_error);
+        io::Error::other(error)
+    })?;
+    let listeners = Listener::bind(&options.endpoint, options.owner_control, stop.clone())
+        .inspect_err(|error| {
+            journal.write("ERROR", "IPC_BIND_FAILED", None, error.raw_os_error());
+        })?;
+    let queue = Arc::new(Queue::new(queue::CAPACITY));
+    let manager = Mutex::new(Manager {
+        phase: ServiceState::Starting,
+        last_error: None,
+        settings,
+        store,
+        queue: queue.clone(),
+        entries: Vec::new(),
+        journal: journal.clone(),
+    });
+    thread::scope(|scope| {
+        let consumer = scope.spawn(|| {
+            let _wake_on_panic = WakeOnPanic(&stop);
+            queue::process(&queue);
+        });
+        {
+            let mut manager = manager.lock().expect("service state lock");
+            for saved in manager.settings.directories.clone() {
+                let entry = manager.attach(saved);
+                manager.entries.push(entry);
+            }
+            manager.phase = ServiceState::Running;
+        }
+        let mut servers = Vec::new();
+        for listener in listeners {
+            let state = &manager;
+            let stop = &stop;
+            servers.push(scope.spawn(move || {
+                let _wake_on_panic = WakeOnPanic(stop);
+                let result = listener
+                    .run(|command| state.lock().expect("service state lock").handle(command));
+                if let Err(error) = &result {
+                    let mut manager = state.lock().expect("service state lock");
+                    manager.phase = ServiceState::Failed;
+                    manager.last_error = Some(ReplyError::io("IPC_LISTENER_FAILED", error));
+                    manager.journal.write(
+                        "ERROR",
+                        "IPC_LISTENER_FAILED",
+                        None,
+                        error.raw_os_error(),
+                    );
+                    stop.signal();
+                }
+                result
+            }));
+        }
+        report(ServiceState::Running);
+        journal.write("INFO", "SERVICE_RUNNING", None, None);
+        let wait = stop.wait(None);
+        report(ServiceState::Stopping);
+        journal.write("INFO", "SERVICE_STOPPING", None, None);
+        stop.signal();
+        let workers_ok = {
+            let mut manager = manager.lock().expect("service state lock");
+            if manager.phase != ServiceState::Failed {
+                manager.phase = ServiceState::Stopping;
+            }
+            manager.stop_workers()
+        };
+        queue.close();
+        let mut stopped_cleanly = consumer.join().is_ok() && workers_ok;
+        for server in servers {
+            stopped_cleanly &= server.join().is_ok_and(|result| result.is_ok());
+        }
+        let final_state = if stopped_cleanly && wait.is_ok() {
+            ServiceState::Stopped
+        } else {
+            ServiceState::Failed
+        };
+        manager.lock().expect("service state lock").phase = final_state;
+        report(final_state);
+        if final_state == ServiceState::Failed {
+            journal.write("ERROR", "SERVICE_FAILED", None, None);
+            return Err(io::Error::other("a Fortress worker failed"));
+        }
+        journal.write("INFO", "SERVICE_STOPPED", None, None);
+        Ok(())
+    })
+}
+
+struct WakeOnPanic<'a>(&'a Stop);
+
+impl Drop for WakeOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.signal();
+        }
+    }
+}
+
+struct Entry {
+    saved: SavedDirectory,
+    health: Arc<Mutex<Health>>,
+    worker: Option<Worker>,
+}
+
+impl Entry {
+    fn details(&self) -> DirectoryStatus {
+        let health = self.health.lock().expect("directory health lock");
+        DirectoryStatus {
+            summary: DirectorySummary {
+                id: self.saved.id,
+                name: self.saved.options.name.clone(),
+                state: health.state,
+            },
+            options: self.saved.options.clone(),
+            started_unix_ms: health.started,
+            last_error: health.last_error.clone(),
+            counters: health.counters,
+            indexed_entries: health.indexed_entries,
+        }
+    }
+
+    fn start(&mut self, queue: &Arc<Queue>, journal: &Journal) {
+        match Worker::spawn(
+            self.saved.clone(),
+            self.health.clone(),
+            queue.clone(),
+            journal.clone(),
+        ) {
+            Ok(worker) => self.worker = Some(worker),
+            Err(error) => {
+                let mut health = self.health.lock().expect("directory health lock");
+                health.state = MonitoringState::Unavailable;
+                health.last_error = Some(ReplyError::io("WORKER_START_FAILED", &error));
+                journal.write(
+                    "ERROR",
+                    "WORKER_START_FAILED",
+                    Some(self.saved.id),
+                    error.raw_os_error(),
+                );
+            }
+        }
+    }
+
+    fn stop(&mut self) -> bool {
+        if let Some(worker) = self.worker.take() {
+            worker.signal();
+            return worker.join();
+        }
+        true
+    }
+}
+
+struct Manager {
+    phase: ServiceState,
+    last_error: Option<ReplyError>,
+    settings: Settings,
+    store: Store,
+    queue: Arc<Queue>,
+    entries: Vec<Entry>,
+    journal: Journal,
+}
+
+impl Manager {
+    fn status(&self) -> ServiceStatus {
+        let mut degraded = false;
+        let mut active_count = 0;
+        for entry in &self.entries {
+            match entry.health.lock().expect("directory health lock").state {
+                MonitoringState::Watching => active_count += 1,
+                MonitoringState::RescanRequired | MonitoringState::Unavailable => degraded = true,
+                _ => {}
+            }
+        }
+        ServiceStatus {
+            state: if self.phase == ServiceState::Running && degraded {
+                ServiceState::Degraded
+            } else {
+                self.phase
+            },
+            capabilities: NativeAdapter.capabilities(),
+            directory_count: self.entries.len(),
+            active_count,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn attach(&self, saved: SavedDirectory) -> Entry {
+        let mut entry = Entry {
+            health: Arc::new(Mutex::new(Health::new(saved.paused))),
+            saved,
+            worker: None,
+        };
+        if !entry.saved.paused {
+            entry.start(&self.queue, &self.journal);
+        }
+        entry
+    }
+
+    fn stop_workers(&mut self) -> bool {
+        for entry in &self.entries {
+            if let Some(worker) = &entry.worker {
+                worker.signal();
+            }
+        }
+        let mut healthy = true;
+        for entry in &mut self.entries {
+            healthy &= entry.stop();
+            entry.health.lock().expect("directory health lock").state = MonitoringState::Inactive;
+        }
+        healthy
+    }
+
+    fn diagnostics(&self) -> Diagnostics {
+        let counters = self
+            .entries
+            .iter()
+            .fold(Counters::default(), |mut total, entry| {
+                let counters = entry.health.lock().expect("directory health lock").counters;
+                total.created += counters.created;
+                total.modified += counters.modified;
+                total.removed += counters.removed;
+                total.renamed += counters.renamed;
+                total.processed += counters.processed;
+                total.coalesced += counters.coalesced;
+                total.dropped += counters.dropped;
+                total.native_gaps += counters.native_gaps;
+                total.rescans += counters.rescans;
+                total.recovered_changes += counters.recovered_changes;
+                total
+            });
+        let (queue_capacity, queue_depth, queue_high_water) = self.queue.snapshot();
+        Diagnostics {
+            service: self.status(),
+            counters,
+            queue_capacity,
+            queue_depth,
+            queue_high_water,
+            max_directories: MAX_DIRECTORIES,
+        }
+    }
+
+    fn index(&self, id: DirectoryId) -> Result<usize, ReplyError> {
+        self.entries
+            .iter()
+            .position(|entry| entry.saved.id == id)
+            .ok_or_else(|| ReplyError::code("DIRECTORY_NOT_FOUND"))
+    }
+
+    fn persist(&mut self, settings: Settings) -> Result<(), ReplyError> {
+        self.store.save(&settings).inspect_err(|error| {
+            self.last_error = Some(error.clone());
+            self.journal
+                .write("WARN", &error.code, None, error.os_error);
+        })?;
+        self.settings = settings;
+        Ok(())
+    }
+
+    fn handle(&mut self, command: Command) -> Result<Payload, ReplyError> {
+        if command.changes_settings() && self.phase != ServiceState::Running {
+            return Err(ReplyError::code("SERVICE_NOT_READY"));
+        }
+        match command {
+            Command::Status => Ok(Payload::Status(self.status())),
+            Command::Version => Ok(Payload::Version(PRODUCT_VERSION.to_owned())),
+            Command::List => Ok(Payload::Directories(
+                self.entries
+                    .iter()
+                    .map(|entry| entry.details().summary)
+                    .collect(),
+            )),
+            Command::Directory { id } => Ok(Payload::Directory(Box::new(
+                self.entries[self.index(id)?].details(),
+            ))),
+            Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
+            Command::Add(mut options) => {
+                if self.entries.len() >= MAX_DIRECTORIES {
+                    return Err(ReplyError::code("DIRECTORY_LIMIT"));
+                }
+                normalize(&mut options)?;
+                let id = DirectoryId::new();
+                let saved = SavedDirectory {
+                    id,
+                    options,
+                    paused: false,
+                };
+                let mut settings = self.settings.clone();
+                settings.directories.push(saved.clone());
+                self.persist(settings)?;
+                self.entries.push(self.attach(saved));
+                self.journal
+                    .write("INFO", "DIRECTORY_ADDED", Some(id), None);
+                Ok(Payload::Added { id })
+            }
+            Command::Remove { id } => {
+                let index = self.index(id)?;
+                let mut settings = self.settings.clone();
+                settings.directories.remove(index);
+                self.persist(settings)?;
+                let mut entry = self.entries.remove(index);
+                if !entry.stop() {
+                    self.last_error = Some(ReplyError::code("WORKER_STOP_FAILED"));
+                    self.journal
+                        .write("ERROR", "WORKER_STOP_FAILED", Some(id), None);
+                }
+                self.journal
+                    .write("INFO", "DIRECTORY_REMOVED", Some(id), None);
+                Ok(Payload::Done)
+            }
+            Command::Pause { id } => self.set_paused(id, true),
+            Command::Resume { id } => self.set_paused(id, false),
+        }
+    }
+
+    fn set_paused(&mut self, id: DirectoryId, paused: bool) -> Result<Payload, ReplyError> {
+        let index = self.index(id)?;
+        if self.entries[index].saved.paused == paused {
+            return Ok(Payload::Done);
+        }
+        let mut settings = self.settings.clone();
+        settings.directories[index].paused = paused;
+        self.persist(settings)?;
+        let entry = &mut self.entries[index];
+        entry.saved.paused = paused;
+        if paused {
+            if !entry.stop() {
+                self.last_error = Some(ReplyError::code("WORKER_STOP_FAILED"));
+                self.journal
+                    .write("ERROR", "WORKER_STOP_FAILED", Some(id), None);
+            }
+            entry.health.lock().expect("directory health lock").state = MonitoringState::Paused;
+        } else {
+            entry.health.lock().expect("directory health lock").state = MonitoringState::Starting;
+            entry.start(&self.queue, &self.journal);
+        }
+        self.journal.write(
+            "INFO",
+            if paused {
+                "DIRECTORY_PAUSED"
+            } else {
+                "DIRECTORY_RESUMED"
+            },
+            Some(id),
+            None,
+        );
+        Ok(Payload::Done)
+    }
+}

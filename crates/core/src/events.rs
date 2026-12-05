@@ -1,13 +1,15 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Error, MessageCode};
 
 macro_rules! identifier {
     ($name:ident) => {
-        #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[serde(transparent)]
         pub struct $name(Uuid);
 
         impl $name {
@@ -27,6 +29,14 @@ macro_rules! identifier {
                 self.0.fmt(formatter)
             }
         }
+
+        impl std::str::FromStr for $name {
+            type Err = uuid::Error;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                value.parse().map(Self)
+            }
+        }
     };
 }
 
@@ -40,6 +50,7 @@ pub struct RelativePath(PathBuf);
 impl RelativePath {
     pub fn new(path: PathBuf) -> Result<Self, Error> {
         if path.as_os_str().is_empty()
+            || path.as_os_str().len() > 32_768
             || !path
                 .components()
                 .all(|component| matches!(component, Component::Normal(_)))
@@ -54,12 +65,29 @@ impl RelativePath {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileOperation {
     Create,
     Modify,
     Remove,
     Rename,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ObjectKind {
+    File,
+    Directory,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EventSource {
+    #[default]
+    Unknown,
+    WindowsDirectoryChanges,
+    LinuxInotify,
 }
 
 impl FileOperation {
@@ -93,6 +121,13 @@ impl FileChange {
             Self::Renamed { .. } => FileOperation::Rename,
         }
     }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Created(path) | Self::Modified(path) | Self::Removed(path) => path.as_path(),
+            Self::Renamed { to, .. } => to.as_path(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,6 +137,11 @@ pub struct FileEvent {
     pub observed_at: SystemTime,
     pub change: FileChange,
     pub process_id: Option<u32>,
+    pub object: ObjectKind,
+    pub source: EventSource,
+    pub file_size: Option<u64>,
+    pub modified_at: Option<SystemTime>,
+    pub is_link: bool,
 }
 
 impl FileEvent {
@@ -112,6 +152,11 @@ impl FileEvent {
             observed_at: SystemTime::now(),
             change,
             process_id: None,
+            object: ObjectKind::Unknown,
+            source: EventSource::Unknown,
+            file_size: None,
+            modified_at: None,
+            is_link: false,
         }
     }
 }

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Component, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{DirectoryId, MessageCode};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -10,7 +12,8 @@ pub enum Locale {
     Ru,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProtectionProfile {
     #[default]
     Observe,

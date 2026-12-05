@@ -1,0 +1,25 @@
+[Unit]
+Description=Fortress event-driven file monitoring service
+After=local-fs.target
+
+[Service]
+Type=exec
+User=fortress
+Group=fortress
+ExecStart=/usr/local/bin/fortress-service run --state-dir /var/lib/fortress --endpoint /run/fortress/fortress.sock
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+RuntimeDirectory=fortress
+RuntimeDirectoryMode=0755
+StateDirectory=fortress
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

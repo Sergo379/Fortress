@@ -1,0 +1,418 @@
+#![cfg(any(windows, target_os = "linux"))]
+#![forbid(unsafe_code)]
+
+use std::fs::{self, File, OpenOptions};
+#[cfg(windows)]
+use std::io::Read;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use fortress_core::{DirectoryId, MonitoringState, ProtectionProfile, ServiceState};
+use fortress_ipc::{Client, Command, DirectoryOptions, DirectoryStatus, Payload, Request};
+
+struct Fixture {
+    root: PathBuf,
+    endpoint: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let id = DirectoryId::new();
+        let root = std::env::temp_dir().join(format!("fortress-v2-{id}"));
+        fs::create_dir(&root).unwrap();
+        #[cfg(windows)]
+        let endpoint = format!("test-{id}");
+        #[cfg(target_os = "linux")]
+        let endpoint = root.join("ipc.sock").to_str().unwrap().to_owned();
+        Self { root, endpoint }
+    }
+
+    fn start(&self, allow_owner: bool) -> Service {
+        let output = self.root.join("stdout.log");
+        let errors = self.root.join("stderr.log");
+        let mut command = Process::new(env!("CARGO_BIN_EXE_fortress-service"));
+        command
+            .args(["run", "--state-dir"])
+            .arg(self.root.join("state"))
+            .args(["--endpoint", &self.endpoint, "--stop-on-eof"]);
+        if allow_owner {
+            command.arg("--owner-control");
+        }
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(File::create(&output).unwrap())
+            .stderr(File::create(&errors).unwrap())
+            .spawn()
+            .unwrap();
+        let mut service = Service(Some(child));
+        let client = Client::new(self.endpoint.clone());
+        until(Duration::from_secs(8), || {
+            if let Some(status) = service.0.as_mut().unwrap().try_wait().unwrap() {
+                panic!(
+                    "service exited {status}: {}",
+                    fs::read_to_string(&errors).unwrap_or_default()
+                );
+            }
+            client.request(Command::Status).is_ok().then_some(())
+        });
+        service
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let temp = std::env::temp_dir();
+        if self.root.parent() == Some(temp.as_path())
+            && self
+                .root
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("fortress-v2-"))
+        {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+struct Service(Option<Child>);
+
+impl Service {
+    fn stop(mut self) {
+        let child = self.0.as_mut().unwrap();
+        drop(child.stdin.take());
+        let status = until(Duration::from_secs(8), || child.try_wait().unwrap());
+        assert!(status.success(), "{status}");
+        self.0 = None;
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            drop(child.stdin.take());
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(3) {
+                if child.try_wait().is_ok_and(|result| result.is_some()) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[track_caller]
+fn until<T>(timeout: Duration, mut evaluate: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = evaluate() {
+            return value;
+        }
+        assert!(
+            started.elapsed() < timeout,
+            "deadline exceeded after {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(35));
+    }
+}
+
+fn add(client: &Client, path: &Path, recursive: bool, exclusions: Vec<String>) -> DirectoryId {
+    let options = DirectoryOptions {
+        path: path.to_str().unwrap().to_owned(),
+        name: "Защита".into(),
+        recursive,
+        exclusions,
+        profile: ProtectionProfile::Observe,
+        debounce_ms: 40,
+    };
+    match client.request(Command::Add(options)).unwrap() {
+        Payload::Added { id } => id,
+        response => panic!("unexpected response {response:?}"),
+    }
+}
+
+fn details(client: &Client, id: DirectoryId) -> DirectoryStatus {
+    match client.request(Command::Directory { id }).unwrap() {
+        Payload::Directory(details) => *details,
+        response => panic!("unexpected response {response:?}"),
+    }
+}
+
+fn watching(client: &Client, id: DirectoryId) {
+    until(Duration::from_secs(10), || {
+        (details(client, id).summary.state == MonitoringState::Watching).then_some(())
+    });
+}
+
+#[test]
+fn directories_are_independent_persist_and_recover_after_unavailability() {
+    let fixture = Fixture::new();
+    let client = Client::new(fixture.endpoint.clone());
+    let first = fixture
+        .root
+        .join("long-".repeat(13))
+        .join("path-".repeat(13))
+        .join("test-".repeat(13))
+        .join("node-".repeat(13))
+        .join("данные");
+    let second = fixture.root.join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let mut service = fixture.start(true);
+    let a = add(&client, &first, true, vec!["ignored".into()]);
+    let b = add(&client, &second, false, Vec::new());
+    watching(&client, a);
+    watching(&client, b);
+
+    let folder = first.join("nested");
+    fs::create_dir(&folder).unwrap();
+    until(Duration::from_secs(8), || {
+        (details(&client, a).indexed_entries == 1).then_some(())
+    });
+    let original = folder.join("первый.txt");
+    let renamed = folder.join("второй.txt");
+    let moved = first.join("перенос.txt");
+    fs::write(&original, b"one").unwrap();
+    until(Duration::from_secs(8), || {
+        let info = details(&client, a);
+        (info.counters.created >= 2 && info.indexed_entries == 2).then_some(())
+    });
+    let before_modify = details(&client, a).counters.modified;
+    OpenOptions::new()
+        .append(true)
+        .open(&original)
+        .unwrap()
+        .write_all(b"two")
+        .unwrap();
+    until(Duration::from_secs(8), || {
+        (details(&client, a).counters.modified > before_modify).then_some(())
+    });
+    fs::rename(&original, &renamed).unwrap();
+    until(Duration::from_secs(8), || {
+        (details(&client, a).counters.renamed >= 1).then_some(())
+    });
+    let before_move = details(&client, a).counters;
+    fs::rename(&renamed, &moved).unwrap();
+    until(Duration::from_secs(8), || {
+        let info = details(&client, a);
+        let counters = info.counters;
+        let native_move = counters.renamed > before_move.renamed
+            || (counters.removed > before_move.removed && counters.created > before_move.created);
+        let recovered = counters.rescans > before_move.rescans;
+        (info.indexed_entries == 2 && (native_move || recovered)).then_some(())
+    });
+    let before_remove = details(&client, a).counters.removed;
+    fs::remove_file(&moved).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    until(Duration::from_secs(8), || {
+        let info = details(&client, a);
+        (info.counters.removed >= before_remove + 2 && info.indexed_entries == 0).then_some(())
+    });
+
+    fs::create_dir(first.join("ignored")).unwrap();
+    fs::write(first.join("ignored/hidden.txt"), b"excluded").unwrap();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(details(&client, a).indexed_entries, 0);
+
+    assert_eq!(
+        client.request(Command::Pause { id: a }).unwrap(),
+        Payload::Done
+    );
+    assert_eq!(details(&client, a).summary.state, MonitoringState::Paused);
+    let paused = details(&client, a).counters;
+    fs::write(first.join("paused.txt"), b"unchanged counters").unwrap();
+    fs::write(second.join("active.txt"), b"other watcher").unwrap();
+    until(Duration::from_secs(8), || {
+        (details(&client, b).counters.created > 0).then_some(())
+    });
+    assert_eq!(details(&client, a).counters.created, paused.created);
+    assert_eq!(
+        client.request(Command::Resume { id: a }).unwrap(),
+        Payload::Done
+    );
+    watching(&client, a);
+    assert_eq!(details(&client, a).indexed_entries, 1);
+
+    let parked = fixture.root.join("parked");
+    fs::rename(&second, &parked).unwrap();
+    until(Duration::from_secs(8), || {
+        (details(&client, b).summary.state == MonitoringState::Unavailable).then_some(())
+    });
+    assert_eq!(details(&client, a).summary.state, MonitoringState::Watching);
+    match client.request(Command::Status).unwrap() {
+        Payload::Status(status) => assert_eq!(status.state, ServiceState::Degraded),
+        response => panic!("unexpected response {response:?}"),
+    }
+    fs::rename(&parked, &second).unwrap();
+    watching(&client, b);
+    assert!(details(&client, b).counters.rescans > 0);
+
+    assert_eq!(
+        client.request(Command::Pause { id: a }).unwrap(),
+        Payload::Done
+    );
+    service.stop();
+    service = fixture.start(true);
+    assert_eq!(details(&client, a).summary.state, MonitoringState::Paused);
+    watching(&client, b);
+    assert_eq!(
+        client.request(Command::Remove { id: b }).unwrap(),
+        Payload::Done
+    );
+    assert!(second.join("active.txt").is_file());
+    assert_eq!(
+        client
+            .request(Command::Directory { id: b })
+            .unwrap_err()
+            .code,
+        "DIRECTORY_NOT_FOUND"
+    );
+    service.stop();
+
+    let settings = fs::read_to_string(fixture.root.join("state/directories.json")).unwrap();
+    assert!(settings.contains(&a.to_string()));
+    assert!(!settings.contains(&b.to_string()));
+    assert!(
+        fs::read_to_string(fixture.root.join("state/logs/service.log"))
+            .unwrap()
+            .contains("code=SERVICE_STOPPED")
+    );
+}
+
+#[test]
+fn multiple_ipc_clients_and_version_validation() {
+    let fixture = Fixture::new();
+    let service = fixture.start(true);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    assert!(matches!(
+                        Client::new(fixture.endpoint.clone())
+                            .request(Command::Status)
+                            .unwrap(),
+                        Payload::Status(_)
+                    ));
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    let client = Client::new(fixture.endpoint.clone());
+    let mut request = Request::new(Command::Status);
+    request.protocol_version = 1;
+    assert_eq!(
+        client.exchange(request, false).unwrap_err().code,
+        "PROTOCOL_VERSION_MISMATCH"
+    );
+
+    #[cfg(windows)]
+    {
+        use fortress_platform_windows::pipe;
+        let request = Request::new(Command::Pause {
+            id: DirectoryId::new(),
+        });
+        assert_eq!(
+            client.exchange(request, false).unwrap_err().code,
+            "ACCESS_DENIED"
+        );
+        let mut raw =
+            pipe::Client::connect(&fixture.endpoint, false, Duration::from_secs(2)).unwrap();
+        raw.write_all(b"\x01\0\0\0?").unwrap();
+        let mut header = [0; 4];
+        raw.read_exact(&mut header).unwrap();
+        let mut response = vec![0; u32::from_le_bytes(header) as usize];
+        raw.read_exact(&mut response).unwrap();
+        assert!(String::from_utf8_lossy(&response).contains("INVALID_REQUEST"));
+        raw.write_all(&[0]).unwrap();
+        drop(raw);
+        assert!(client.request(Command::Diagnostics).is_ok());
+    }
+    service.stop();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_query_pipe_works_without_owner_control() {
+    let fixture = Fixture::new();
+    let service = fixture.start(false);
+    let client = Client::new(fixture.endpoint.clone());
+    assert!(client.request(Command::Status).is_ok());
+    let mutation = Request::new(Command::Remove {
+        id: DirectoryId::new(),
+    });
+    assert_eq!(
+        client.exchange(mutation, false).unwrap_err().code,
+        "ACCESS_DENIED"
+    );
+    service.stop();
+}
+
+#[test]
+fn corrupt_settings_are_preserved_and_fail_startup() {
+    let fixture = Fixture::new();
+    fixture.start(true).stop();
+    let configuration = fixture.root.join("state/directories.json");
+    let contents = b"{bad-json";
+    fs::write(&configuration, contents).unwrap();
+    let process = Process::new(env!("CARGO_BIN_EXE_fortress-service"))
+        .args(["run", "--state-dir"])
+        .arg(fixture.root.join("state"))
+        .args(["--endpoint", &fixture.endpoint, "--stop-on-eof"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!process.status.success());
+    assert!(String::from_utf8_lossy(&process.stderr).contains("CONFIG_CORRUPT"));
+    assert_eq!(fs::read(configuration).unwrap(), contents);
+}
+
+#[test]
+fn links_are_not_traversed_and_cannot_be_configured_as_roots() {
+    let fixture = Fixture::new();
+    let first = fixture.root.join("watch");
+    let outside = fixture.root.join("outside");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("outside.txt"), b"outside watch").unwrap();
+    let link = first.join("link");
+
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+        let status = Process::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:FORTRESS_TEST_LINK -Target $env:FORTRESS_TEST_TARGET | Out-Null"])
+            .env("FORTRESS_TEST_LINK", &link).env("FORTRESS_TEST_TARGET", &outside).status().unwrap();
+        assert!(status.success(), "unable to create a fixture junction");
+    }
+    let service = fixture.start(true);
+    let client = Client::new(fixture.endpoint.clone());
+    let id = add(&client, &first, true, Vec::new());
+    watching(&client, id);
+    assert_eq!(details(&client, id).indexed_entries, 1);
+    fs::write(outside.join("other.txt"), b"outside watch").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(details(&client, id).counters.created, 0);
+    let result = client.request(Command::Add(DirectoryOptions {
+        path: link.to_str().unwrap().to_owned(),
+        name: "link".into(),
+        recursive: true,
+        exclusions: Vec::new(),
+        profile: ProtectionProfile::Observe,
+        debounce_ms: 0,
+    }));
+    assert_eq!(result.unwrap_err().code, "CONFIG_INVALID_ROOT");
+    service.stop();
+    #[cfg(windows)]
+    fs::remove_dir(&link).unwrap();
+    #[cfg(target_os = "linux")]
+    fs::remove_file(&link).unwrap();
+}

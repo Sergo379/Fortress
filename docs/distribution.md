@@ -10,6 +10,22 @@
 
 Для системной службы интеграция включает `StartServiceCtrlDispatcherW`, регистрацию обработчика контроля и переходы `START_PENDING`, `RUNNING`, `STOP_PENDING`, `STOPPED`. GUI выполняется в пользовательском сеансе, служба ожидает остановку и отменяет I/O. Пробная регистрация Fortress в SCM перенесена на стенд с разрешёнными системными изменениями. [Входная точка службы](https://learn.microsoft.com/en-us/windows/desktop/Services/service-entry-point)
 
+В v0.2.0 скрипт копирует проверенный EXE в Program Files, задаёт учётную запись LocalService, ограничивает ACL данных, регистрирует запуск Auto и настраивает два перезапуска при сбое. Для проверки в повышенном PowerShell на выделенной Windows VM:
+
+~~~powershell
+cargo build --release --locked -p fortress-service -p fortress-cli
+pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Install -BinaryPath target/release/fortress-service.exe
+pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Start
+target/release/fortress-cli.exe status
+pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Restart
+pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Stop
+pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Remove
+~~~
+
+Проверьте запуск при перезагрузке, остановку и восстановление после аварийного завершения, независимость от сеанса и разграничение IPC для обычного и повышенного токена. Перед добавлением тестового каталога выдайте SID службы право чтения этого каталога. Remove удаляет регистрацию службы, сохраняя данные. [Параметры восстановления SCM](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actions_flag)
+
+Развёртывание с динамическим CRT может использовать официальный v14 Redistributable в составе будущего установщика. Отдельная сборка MSVC с `-C target-feature=+crt-static` может исключить импорт VCRUNTIME140.dll. Для этого варианта предстоит проверить единообразие CRT у нативных зависимостей, лицензионные условия, размер бинарников и запуск на чистой VM. Пакеты v0.2.0 собираются с текущей динамической схемой. [Варианты линковки Rust](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
+
 ## Windows Minifilter
 
 Minifilter может наблюдать операции I/O через точки регистрации Filter Manager. В поддерживаемых pre-operation callbacks возможен отказ до завершения операции. PID может извлекаться из контекста запроса и отсутствовать при отсутствии связанного потока. Политика при сбое службы, поддержка типов I/O, границы блокировки и стоимость обработки требуют экспериментов в VM. [Pre-operation callbacks](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/writing-preoperation-and-postoperation-callback-routines) · [Идентификатор инициатора](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltgetrequestorprocessid)
@@ -21,5 +37,22 @@ Minifilter может наблюдать операции I/O через точ�
 Выбрать поддерживаемые дистрибутивы, минимальную glibc и ядро после испытаний. Собирать ELF на старейшей поддерживаемой платформе. Проверить `readelf -d`, `dpkg-shlibdeps` и динамически загружаемые оконные библиотеки. Указать зависимости GUI через системные пакеты и проверить Wayland и X11. Фоновый пакет должен устанавливаться без графической среды. [Debian Policy](https://www.debian.org/doc/debian-policy/ch-sharedlibs.html)
 
 Упаковать systemd unit, выделенную учётную запись, каталоги состояния и права. Проверить остановку, обновление, сохранившиеся копии, повторную установку, минимальную конфигурацию и возможность офлайн-установки с комплектом системных пакетов. Rust, Cargo, Python и Visual Studio нужны только на стендах разработки и сборки, если они используются соответствующим стендом.
+
+На Debian-совместимой VM подготовьте Rust 1.100.1, инструменты сборки, pkg-config и libfontconfig1-dev. После сборки и тестов можно проверить unit с системной учётной записью:
+
+~~~sh
+sh scripts/check-linux.sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin fortress
+sudo install -m 0755 target/release/fortress-service /usr/local/bin/fortress-service
+sudo install -m 0644 installers/linux/fortress.service /etc/systemd/system/fortress.service
+sudo systemd-analyze verify /etc/systemd/system/fortress.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now fortress
+target/release/fortress-cli status
+sudo systemctl restart fortress
+sudo systemctl stop fortress
+~~~
+
+В тестах ACL используйте отдельный каталог с доступом учётной записи fortress. Проверьте реакцию на SIGTERM и SIGINT, перезапуск при сбое, автозапуск при загрузке, динамику вложенных каталогов, переполнение inotify и проверку UID через Unix Domain Socket.
 
 Для распространения GUI предстоит выбрать применимый режим лицензирования Slint и включить необходимые уведомления. Slint 1.19.1 публикуется с вариантами GPLv3, Royalty-Free и коммерческой лицензией. [Лицензирование Slint](https://slint.dev/pricing)

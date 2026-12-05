@@ -11,7 +11,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100.1"
 publish = false
@@ -21,7 +21,12 @@ fortress-core = { path = "crates/core" }
 fortress-ipc = { path = "crates/ipc" }
 fortress-platform-windows = { path = "crates/platform-windows" }
 fortress-platform-linux = { path = "crates/platform-linux" }
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+ctrlc = { version = "3.5.4", features = ["termination"] }
+windows-service = "0.8.1"
 slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "backend-winit",
@@ -30,8 +35,11 @@ slint = { version = "=1.19.1", default-features = false, features = [
 ] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }

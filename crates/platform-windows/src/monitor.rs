@@ -4,146 +4,134 @@ use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fortress_core::{
-    DirectoryConfig, DirectoryId, DirectoryMonitor, Error, FileChange, FileEvent, MessageCode,
-    MonitorUpdate, RelativePath,
+    DirectoryConfig, DirectoryId, DirectoryMonitor, Error, EventSource, FileChange, FileEvent,
+    MessageCode, MonitorUpdate, ObjectKind, RelativePath,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-    FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_EXTENDED_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesExW,
+    ReadDirectoryNotifyExtendedInformation,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
-const BUFFER_WORDS: usize = 4 * 1024;
-const BUFFER_BYTES: usize = BUFFER_WORDS * size_of::<u32>();
-const RECORD_HEADER_BYTES: usize = 12;
+use crate::native::{Stop, event, is_link, path_starts_with, wait_millis};
 
-// Windows may write to this allocation between submission and completion. The heap
-// addresses stay stable when the monitor moves, and Rust reads them only after completion.
+const BUFFER_WORDS: usize = 2048;
+const BUFFER_BYTES: usize = BUFFER_WORDS * size_of::<u64>();
+const HEADER_BYTES: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName);
+const ATTR_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileAttributes);
+const SIZE_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileSize);
+const MODIFIED_OFFSET: usize =
+    std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, LastModificationTime);
+
+// Windows writes to stable heap storage until completion. Rust only reads it after completion.
 struct ReadMemory {
-    buffer: UnsafeCell<[u32; BUFFER_WORDS]>,
+    buffer: UnsafeCell<[u64; BUFFER_WORDS]>,
     overlapped: UnsafeCell<OVERLAPPED>,
 }
 
-pub(super) struct WindowsMonitor {
+struct Watch {
     directory: OwnedHandle,
     completion: OwnedHandle,
     memory: Box<ReadMemory>,
-    directory_id: DirectoryId,
+    id: DirectoryId,
     recursive: bool,
+    filter: u32,
     pending: bool,
-    updates: VecDeque<MonitorUpdate>,
 }
 
-impl WindowsMonitor {
-    pub(super) fn open(config: &DirectoryConfig) -> Result<Self, Error> {
-        if !config.root.is_absolute() {
+impl Watch {
+    fn open(path: &Path, id: DirectoryId, recursive: bool, filter: u32) -> Result<Self, Error> {
+        let metadata = std::fs::symlink_metadata(path).map_err(open_error)?;
+        if is_link(&metadata) || !metadata.is_dir() {
             return Err(Error::new(MessageCode::ConfigInvalidRoot));
         }
-        let mut path: Vec<_> = config.root.as_os_str().encode_wide().collect();
-        if path.contains(&0) {
+        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if !path.is_absolute() || wide.contains(&0) {
             return Err(Error::new(MessageCode::ConfigInvalidRoot));
         }
-        path.push(0);
-
-        // SAFETY: path is a live, NUL-terminated UTF-16 string. Optional pointers are null.
-        let directory = unsafe {
+        wide.push(0);
+        // SAFETY: wide is NUL-terminated and optional pointers are null.
+        let handle = unsafe {
             CreateFileW(
-                path.as_ptr(),
+                wide.as_ptr(),
                 FILE_LIST_DIRECTORY,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT,
                 null_mut(),
             )
         };
-        if directory == INVALID_HANDLE_VALUE {
-            return Err(Error::io(
-                MessageCode::MonitorOpenFailed,
-                io::Error::last_os_error(),
-            ));
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(open_error(io::Error::last_os_error()));
         }
-        // SAFETY: CreateFileW transferred ownership of a handle on success.
-        let directory = unsafe { OwnedHandle::from_raw_handle(directory) };
-
-        // SAFETY: both optional pointers are null. The event is manual-reset and initially clear.
-        let completion = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if completion.is_null() {
-            return Err(Error::io(
-                MessageCode::MonitorOpenFailed,
-                io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: CreateEventW transferred ownership of a handle on success.
-        let completion = unsafe { OwnedHandle::from_raw_handle(completion) };
-
-        let mut monitor = Self {
+        // SAFETY: CreateFileW transferred one valid handle.
+        let directory = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut watch = Self {
             directory,
-            completion,
+            completion: event().map_err(open_error)?,
             memory: Box::new(ReadMemory {
                 buffer: UnsafeCell::new([0; BUFFER_WORDS]),
                 overlapped: UnsafeCell::new(OVERLAPPED::default()),
             }),
-            directory_id: config.id,
-            recursive: config.recursive,
+            id,
+            recursive,
+            filter,
             pending: false,
-            updates: VecDeque::new(),
         };
-        monitor.arm()?;
-        Ok(monitor)
+        watch.arm()?;
+        Ok(watch)
     }
 
     fn arm(&mut self) -> Result<(), Error> {
         debug_assert!(!self.pending);
-        let overlapped = OVERLAPPED {
-            hEvent: self.completion.as_raw_handle(),
-            ..Default::default()
-        };
-        // SAFETY: no request owns these locations at this point. The DWORD-aligned
-        // buffer, OVERLAPPED and both handles live until the operation finishes.
+        // SAFETY: both allocations and handles live until GetOverlappedResult finishes.
         let result = unsafe {
-            self.memory.overlapped.get().write(overlapped);
-            ReadDirectoryChangesW(
+            self.memory.overlapped.get().write(OVERLAPPED {
+                hEvent: self.completion.as_raw_handle(),
+                ..Default::default()
+            });
+            ReadDirectoryChangesExW(
                 self.directory.as_raw_handle(),
                 self.memory.buffer.get().cast(),
                 BUFFER_BYTES as u32,
                 self.recursive.into(),
-                FILE_NOTIFY_CHANGE_FILE_NAME
-                    | FILE_NOTIFY_CHANGE_DIR_NAME
-                    | FILE_NOTIFY_CHANGE_LAST_WRITE
-                    | FILE_NOTIFY_CHANGE_SIZE,
+                self.filter,
                 null_mut(),
                 self.memory.overlapped.get(),
                 None,
+                ReadDirectoryNotifyExtendedInformation,
             )
         };
         if result == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-                return Err(Error::io(MessageCode::MonitorReadFailed, error));
+                return Err(read_error(error));
             }
         }
         self.pending = true;
         Ok(())
     }
 
-    fn collect(&mut self) -> Result<(), Error> {
-        debug_assert!(self.pending);
+    fn collect(&mut self) -> Result<VecDeque<MonitorUpdate>, Error> {
         let mut bytes = 0;
-        // SAFETY: the manual-reset event signaled completion of our sole request.
-        // The OVERLAPPED and directory are those used for that request.
+        // SAFETY: this uses the sole submitted OVERLAPPED and the event has completed.
         let result = unsafe {
             GetOverlappedResult(
                 self.directory.as_raw_handle(),
@@ -153,77 +141,31 @@ impl WindowsMonitor {
             )
         };
         self.pending = false;
-        if result == 0 {
+        let updates = if result == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
-                return Err(Error::io(MessageCode::MonitorReadFailed, error));
+                return Err(read_error(error));
             }
-            self.updates
-                .push_back(MonitorUpdate::RescanRequired(self.directory_id));
-            return Ok(());
-        }
-
-        let bytes = bytes as usize;
-        if bytes == 0 || bytes > BUFFER_BYTES {
-            self.updates
-                .push_back(MonitorUpdate::RescanRequired(self.directory_id));
-            return Ok(());
-        }
-        // SAFETY: the completed operation no longer writes to the buffer. The byte
-        // count is bounded by the allocation and the slice ends before the next arm.
-        let buffer = unsafe { slice::from_raw_parts(self.memory.buffer.get().cast::<u8>(), bytes) };
-        self.updates = decode_batch(buffer, self.directory_id);
-        Ok(())
+            VecDeque::from([MonitorUpdate::RescanRequired(self.id)])
+        } else if bytes == 0 || bytes as usize > BUFFER_BYTES {
+            VecDeque::from([MonitorUpdate::RescanRequired(self.id)])
+        } else {
+            // SAFETY: I/O completed and the byte length fits the initialized allocation.
+            let buffer = unsafe {
+                slice::from_raw_parts(self.memory.buffer.get().cast::<u8>(), bytes as usize)
+            };
+            decode_batch(buffer, self.id)
+        };
+        self.arm()?;
+        Ok(updates)
     }
 }
 
-impl DirectoryMonitor for WindowsMonitor {
-    fn next(&mut self, timeout: Option<Duration>) -> Result<Option<MonitorUpdate>, Error> {
-        let started = Instant::now();
-        loop {
-            if let Some(update) = self.updates.pop_front() {
-                return Ok(Some(update));
-            }
-            if !self.pending {
-                self.arm()?;
-            }
-            let wait_ms = timeout.map_or(INFINITE, |duration| {
-                duration
-                    .saturating_sub(started.elapsed())
-                    .as_nanos()
-                    .div_ceil(1_000_000)
-                    .min(u128::from(INFINITE - 1)) as u32
-            });
-            // SAFETY: completion remains alive for the duration of this wait.
-            match unsafe { WaitForSingleObject(self.completion.as_raw_handle(), wait_ms) } {
-                WAIT_OBJECT_0 => {
-                    self.collect()?;
-                    self.arm()?;
-                }
-                WAIT_TIMEOUT => {
-                    if timeout.is_some_and(|duration| started.elapsed() >= duration) {
-                        return Ok(None);
-                    }
-                }
-                _ => {
-                    return Err(Error::io(
-                        MessageCode::MonitorReadFailed,
-                        io::Error::last_os_error(),
-                    ));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for WindowsMonitor {
+impl Drop for Watch {
     fn drop(&mut self) {
         if self.pending {
             let mut bytes = 0;
-            // SAFETY: this is the sole pending request, with a valid manual-reset
-            // event and live storage. CancelIoEx only requests cancellation. Waiting
-            // for completion keeps the allocation and both handles alive until Windows
-            // releases them, including a request that completed before cancellation.
+            // SAFETY: cancellation is asynchronous. Wait before releasing all associated storage.
             unsafe {
                 CancelIoEx(self.directory.as_raw_handle(), self.memory.overlapped.get());
                 GetOverlappedResult(
@@ -237,16 +179,144 @@ impl Drop for WindowsMonitor {
     }
 }
 
+pub(super) struct WindowsMonitor {
+    watch: Watch,
+    parent: Option<Watch>,
+    root: PathBuf,
+    stop: Stop,
+    updates: VecDeque<MonitorUpdate>,
+}
+
+impl WindowsMonitor {
+    pub(super) fn open(config: &DirectoryConfig) -> Result<Self, Error> {
+        Self::open_interruptible(config, Stop::new().map_err(open_error)?)
+    }
+
+    pub(super) fn open_interruptible(config: &DirectoryConfig, stop: Stop) -> Result<Self, Error> {
+        let watch = Watch::open(
+            &config.root,
+            config.id,
+            config.recursive,
+            FILE_NOTIFY_CHANGE_FILE_NAME
+                | FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_LAST_WRITE
+                | FILE_NOTIFY_CHANGE_SIZE,
+        )?;
+        let parent = config.root.parent().and_then(|path| {
+            Watch::open(
+                path,
+                config.id,
+                false,
+                FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SECURITY,
+            )
+            .ok()
+        });
+        Ok(Self {
+            watch,
+            parent,
+            root: config.root.clone(),
+            stop,
+            updates: VecDeque::new(),
+        })
+    }
+}
+
+impl DirectoryMonitor for WindowsMonitor {
+    fn next(&mut self, timeout: Option<Duration>) -> Result<Option<MonitorUpdate>, Error> {
+        let started = Instant::now();
+        loop {
+            if let Some(update) = self.updates.pop_front() {
+                return Ok(Some(update));
+            }
+            let mut handles = [
+                self.stop.handle(),
+                self.watch.completion.as_raw_handle(),
+                null_mut(),
+            ];
+            let count = match &self.parent {
+                Some(parent) => {
+                    handles[2] = parent.completion.as_raw_handle();
+                    3
+                }
+                None => 2,
+            };
+            let millis =
+                wait_millis(timeout.map(|duration| duration.saturating_sub(started.elapsed())));
+            // SAFETY: all listed handles remain open while waiting.
+            match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, millis) } {
+                WAIT_OBJECT_0 => return Ok(None),
+                value if value == WAIT_OBJECT_0 + 1 => self.updates = self.watch.collect()?,
+                value if value == WAIT_OBJECT_0 + 2 => {
+                    let parent = self
+                        .parent
+                        .as_mut()
+                        .expect("third handle is the parent watch");
+                    let updates = parent.collect()?;
+                    if updates
+                        .iter()
+                        .any(|update| root_changed(update, &self.root))
+                    {
+                        return Err(read_error(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "watched root moved or became inaccessible",
+                        )));
+                    }
+                }
+                WAIT_TIMEOUT => return Ok(None),
+                _ => return Err(read_error(io::Error::last_os_error())),
+            }
+        }
+    }
+}
+
+fn root_changed(update: &MonitorUpdate, root: &Path) -> bool {
+    let Some(name) = root.file_name().map(Path::new) else {
+        return false;
+    };
+    match update {
+        MonitorUpdate::File(event) => match &event.change {
+            FileChange::Removed(path) | FileChange::Renamed { from: path, .. } => {
+                path_starts_with(path.as_path(), name)
+            }
+            FileChange::Modified(path) => {
+                path_starts_with(path.as_path(), name) && !accessible(root)
+            }
+            _ => false,
+        },
+        MonitorUpdate::RescanRequired(_) => !accessible(root),
+    }
+}
+
+fn accessible(root: &Path) -> bool {
+    std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir() && !is_link(&metadata))
+        && std::fs::read_dir(root).is_ok()
+}
+
+fn open_error(error: io::Error) -> Error {
+    Error::io(MessageCode::MonitorOpenFailed, error)
+}
+fn read_error(error: io::Error) -> Error {
+    Error::io(MessageCode::MonitorReadFailed, error)
+}
+
 fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<MonitorUpdate> {
     let mut updates = VecDeque::new();
-    let mut rename_from = None;
+    let mut from = None;
     let rescan = MonitorUpdate::RescanRequired(directory_id);
 
     loop {
-        let Some((next, action, path)) = decode_record(buffer) else {
+        let Some(record) = Record::decode(buffer) else {
             return VecDeque::from([rescan]);
         };
-        if action != FILE_ACTION_RENAMED_NEW_NAME && rename_from.take().is_some() {
+        let Record {
+            next,
+            action,
+            path,
+            attributes,
+            size,
+            modified_at,
+        } = record;
+        if action != FILE_ACTION_RENAMED_NEW_NAME && from.take().is_some() {
             updates.push_back(rescan.clone());
         }
         let change = match action {
@@ -254,10 +324,10 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
             FILE_ACTION_MODIFIED => Some(FileChange::Modified(path)),
             FILE_ACTION_REMOVED => Some(FileChange::Removed(path)),
             FILE_ACTION_RENAMED_OLD_NAME => {
-                rename_from = Some(path);
+                from = Some(path);
                 None
             }
-            FILE_ACTION_RENAMED_NEW_NAME => match rename_from.take() {
+            FILE_ACTION_RENAMED_NEW_NAME => match from.take() {
                 Some(from) => Some(FileChange::Renamed { from, to: path }),
                 None => {
                     updates.push_back(rescan.clone());
@@ -267,40 +337,91 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
             _ => return VecDeque::from([rescan]),
         };
         if let Some(change) = change {
-            updates.push_back(MonitorUpdate::File(FileEvent::observed(
-                directory_id,
-                change,
-            )));
+            let mut event = FileEvent::observed(directory_id, change);
+            event.source = EventSource::WindowsDirectoryChanges;
+            event.is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            event.object = if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                ObjectKind::Directory
+            } else if attributes != 0 && !event.is_link {
+                ObjectKind::File
+            } else {
+                ObjectKind::Unknown
+            };
+            event.file_size = size.filter(|_| event.object == ObjectKind::File);
+            event.modified_at = modified_at;
+            updates.push_back(MonitorUpdate::File(event));
         }
         if next == 0 {
             break;
         }
         buffer = &buffer[next..];
     }
-    if rename_from.is_some() {
+    if from.is_some() {
         updates.push_back(rescan);
     }
     updates
 }
 
-fn decode_record(buffer: &[u8]) -> Option<(usize, u32, RelativePath)> {
-    let next = u32::from_le_bytes(buffer.get(..4)?.try_into().ok()?) as usize;
-    let action = u32::from_le_bytes(buffer.get(4..8)?.try_into().ok()?);
-    let name_bytes = u32::from_le_bytes(buffer.get(8..12)?.try_into().ok()?) as usize;
-    let name_end = RECORD_HEADER_BYTES.checked_add(name_bytes)?;
-    if next != 0 && (!next.is_multiple_of(4) || next < name_end || next >= buffer.len()) {
+struct Record {
+    next: usize,
+    action: u32,
+    path: RelativePath,
+    attributes: u32,
+    size: Option<u64>,
+    modified_at: Option<SystemTime>,
+}
+
+impl Record {
+    fn decode(buffer: &[u8]) -> Option<Self> {
+        fn number(buffer: &[u8], offset: usize) -> Option<u32> {
+            Some(u32::from_le_bytes(
+                buffer.get(offset..offset + 4)?.try_into().ok()?,
+            ))
+        }
+        let next = number(buffer, 0)? as usize;
+        let name_end = HEADER_BYTES.checked_add(number(buffer, HEADER_BYTES - 4)? as usize)?;
+        if next != 0 && (!next.is_multiple_of(4) || next < name_end || next >= buffer.len()) {
+            return None;
+        }
+        let (units, rest) = buffer.get(HEADER_BYTES..name_end)?.as_chunks::<2>();
+        let name: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
+        if !rest.is_empty() || name.contains(&0) {
+            return None;
+        }
+        Some(Self {
+            next,
+            action: number(buffer, 4)?,
+            path: RelativePath::new(OsString::from_wide(&name).into()).ok()?,
+            attributes: number(buffer, ATTR_OFFSET)?,
+            size: u64::try_from(i64::from_le_bytes(
+                buffer.get(SIZE_OFFSET..SIZE_OFFSET + 8)?.try_into().ok()?,
+            ))
+            .ok(),
+            modified_at: file_time(u64::from_le_bytes(
+                buffer
+                    .get(MODIFIED_OFFSET..MODIFIED_OFFSET + 8)?
+                    .try_into()
+                    .ok()?,
+            )),
+        })
+    }
+}
+
+fn file_time(ticks: u64) -> Option<SystemTime> {
+    const UNIX_TICKS: u64 = 116_444_736_000_000_000;
+    if ticks == 0 {
         return None;
     }
-    let (code_units, trailing) = buffer.get(RECORD_HEADER_BYTES..name_end)?.as_chunks::<2>();
-    if !trailing.is_empty() {
-        return None;
+    let ticks_from_epoch = ticks.abs_diff(UNIX_TICKS);
+    let delta = Duration::new(
+        ticks_from_epoch / 10_000_000,
+        (ticks_from_epoch % 10_000_000) as u32 * 100,
+    );
+    if ticks >= UNIX_TICKS {
+        UNIX_EPOCH.checked_add(delta)
+    } else {
+        UNIX_EPOCH.checked_sub(delta)
     }
-    let name: Vec<_> = code_units.iter().copied().map(u16::from_le_bytes).collect();
-    if name.contains(&0) {
-        return None;
-    }
-    let path = RelativePath::new(OsString::from_wide(&name).into()).ok()?;
-    Some((next, action, path))
 }
 
 #[cfg(test)]
@@ -308,13 +429,12 @@ mod tests {
     use super::*;
 
     fn record(next: u32, action: u32, name: u16) -> Vec<u8> {
-        [
-            next.to_le_bytes(),
-            action.to_le_bytes(),
-            2_u32.to_le_bytes(),
-            [name.to_le_bytes()[0], name.to_le_bytes()[1], 0, 0],
-        ]
-        .concat()
+        let mut bytes = vec![0; HEADER_BYTES + 4];
+        bytes[..4].copy_from_slice(&next.to_le_bytes());
+        bytes[4..8].copy_from_slice(&action.to_le_bytes());
+        bytes[HEADER_BYTES - 4..HEADER_BYTES].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[HEADER_BYTES..HEADER_BYTES + 2].copy_from_slice(&name.to_le_bytes());
+        bytes
     }
 
     #[test]
@@ -322,7 +442,11 @@ mod tests {
         let id = DirectoryId::new();
         for buffer in [
             vec![0; 7],
-            record(16, FILE_ACTION_ADDED, u16::from(b'a')),
+            record(
+                (HEADER_BYTES + 4) as u32,
+                FILE_ACTION_ADDED,
+                u16::from(b'a'),
+            ),
             record(0, FILE_ACTION_RENAMED_OLD_NAME, u16::from(b'a')),
             record(0, FILE_ACTION_RENAMED_NEW_NAME, u16::from(b'b')),
         ] {
@@ -335,7 +459,11 @@ mod tests {
 
     #[test]
     fn paired_names_make_one_rename() {
-        let mut batch = record(16, FILE_ACTION_RENAMED_OLD_NAME, u16::from(b'a'));
+        let mut batch = record(
+            (HEADER_BYTES + 4) as u32,
+            FILE_ACTION_RENAMED_OLD_NAME,
+            u16::from(b'a'),
+        );
         batch.extend(record(0, FILE_ACTION_RENAMED_NEW_NAME, u16::from(b'b')));
         let updates = decode_batch(&batch, DirectoryId::new());
         assert_eq!(updates.len(), 1);
