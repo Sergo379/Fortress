@@ -344,6 +344,7 @@ fn watch(
             Ok(monitor) => monitor,
             Err(error) => {
                 set_fault(health, MonitoringState::Unavailable, error, saved, journal);
+                queue.gap(saved.id);
                 if stopped(stop, retry) {
                     return;
                 }
@@ -382,6 +383,7 @@ fn watch(
             true,
         ) {
             set_fault(health, state, error, saved, journal);
+            queue.gap(saved.id);
             drop(monitor);
             if stopped(stop, retry) {
                 return;
@@ -419,6 +421,7 @@ fn watch(
             return;
         };
         set_fault(health, state, error, saved, journal);
+        queue.gap(saved.id);
         if stopped(stop, retry) {
             return;
         }

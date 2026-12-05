@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod backup;
 mod journal;
 mod queue;
 mod runtime;
@@ -26,6 +27,7 @@ use fortress_platform_windows::{Stop, WindowsAdapter as NativeAdapter, is_link, 
 
 struct Options {
     state: PathBuf,
+    storage: PathBuf,
     endpoint: String,
     owner_control: bool,
     stop_on_eof: bool,
@@ -50,11 +52,13 @@ fn main_result() -> io::Result<()> {
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!(
-                "Usage: fortress-service run [--state-dir ABSOLUTE_PATH] [--endpoint NAME] [--owner-control] [--stop-on-eof]"
+                "Usage: fortress-service run [--state-dir ABSOLUTE_PATH] [--storage-dir ABSOLUTE_PATH] [--endpoint NAME] [--owner-control] [--stop-on-eof]"
             );
             println!("       fortress-service --status | --version | --watch ABSOLUTE_PATH");
             #[cfg(windows)]
-            println!("       fortress-service --service [--state-dir ABSOLUTE_PATH]");
+            println!(
+                "       fortress-service --service [--state-dir ABSOLUTE_PATH] [--storage-dir ABSOLUTE_PATH]"
+            );
             Ok(())
         }
         [flag, root] if flag == "--watch" => legacy_watch(root.into()),
@@ -101,12 +105,16 @@ fn console_state(state: ServiceState) {
 
 fn options(args: &[OsString], system: bool) -> io::Result<Options> {
     let mut state = None;
+    let mut storage = None;
     let mut endpoint = fortress_ipc::default_endpoint();
     let mut owner_control = false;
     let mut stop_on_eof = false;
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match option.to_str() {
+            Some("--storage-dir") => {
+                storage = Some(PathBuf::from(args.next().ok_or_else(invalid_arguments)?))
+            }
             Some("--state-dir") => {
                 state = Some(PathBuf::from(args.next().ok_or_else(invalid_arguments)?))
             }
@@ -126,7 +134,12 @@ fn options(args: &[OsString], system: bool) -> io::Result<Options> {
         Some(state) => state,
         None => default_state(system)?,
     };
+    let storage = storage.unwrap_or_else(|| state.join("storage"));
+    if !storage.is_absolute() {
+        return Err(invalid_arguments());
+    }
     Ok(Options {
+        storage,
         state,
         endpoint,
         owner_control,

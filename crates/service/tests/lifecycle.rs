@@ -416,3 +416,107 @@ fn links_are_not_traversed_and_cannot_be_configured_as_roots() {
     #[cfg(target_os = "linux")]
     fs::remove_file(&link).unwrap();
 }
+
+#[test]
+fn backup_ipc_preserves_authority_queries_during_jobs_and_joins_on_stop() {
+    use fortress_ipc::{BackupCommand, BackupMode, BackupPolicy};
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source-backup");
+    fs::create_dir(&source).unwrap();
+    let mut service = fixture.start(true);
+    let client = Client::new(fixture.endpoint.clone());
+    let backup = |command| match client.request(Command::Backup(command)).unwrap() {
+        Payload::Backup(value) => value,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    let directory = add(&client, &source, true, Vec::new());
+    until(Duration::from_secs(10), || {
+        let result = backup(BackupCommand::Snapshots {
+            directory: Some(directory),
+            after: None,
+            limit: 10,
+        });
+        result["items"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["state"] == "completed"))
+            .then_some(())
+    });
+    #[cfg(windows)]
+    assert_eq!(
+        client
+            .exchange(Request::new(Command::Backup(BackupCommand::Status)), false)
+            .unwrap_err()
+            .code,
+        "ACCESS_DENIED"
+    );
+
+    let policy = BackupPolicy {
+        mode: BackupMode::Manual,
+        bytes_per_second: 128 * 1024,
+        ..Default::default()
+    };
+    backup(BackupCommand::SetPolicy {
+        directory: Some(directory),
+        policy: policy.clone(),
+    });
+    File::create(source.join("large"))
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    let job = backup(BackupCommand::Create { directory })["job"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    until(Duration::from_secs(10), || {
+        (backup(BackupCommand::Job { id: job })["state"] == "running").then_some(())
+    });
+    assert!(matches!(
+        client.request(Command::Status).unwrap(),
+        Payload::Status(_)
+    ));
+    assert!(backup(BackupCommand::Status)["snapshots"].as_u64().unwrap() >= 1);
+    service.stop();
+    service = fixture.start(true);
+    assert_eq!(
+        backup(BackupCommand::Job { id: job })["state"],
+        "interrupted"
+    );
+    assert_eq!(
+        backup(BackupCommand::Policy {
+            directory: Some(directory)
+        })["policy"]["mode"],
+        "manual"
+    );
+    assert_eq!(backup(BackupCommand::Status)["snapshots"], 1);
+    fs::remove_file(source.join("large")).unwrap();
+    let events = BackupPolicy {
+        mode: BackupMode::Event,
+        debounce_seconds: 1,
+        max_delay_seconds: 3,
+        ..BackupPolicy::default()
+    };
+    backup(BackupCommand::SetPolicy {
+        directory: Some(directory),
+        policy: events,
+    });
+    fs::write(source.join("from-event.txt"), b"tracked event").unwrap();
+    until(Duration::from_secs(12), || {
+        let snapshots = backup(BackupCommand::Snapshots {
+            directory: Some(directory),
+            after: None,
+            limit: 10,
+        });
+        snapshots["items"]
+            .as_array()
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["kind"] == "event_driven"
+                        && item["state"] == "completed"
+                        && item["files"] == 1
+                })
+            })
+            .then_some(())
+    });
+    service.stop();
+}

@@ -8,6 +8,7 @@ use fortress_ipc::{
     Payload, ReplyError, ServiceStatus,
 };
 
+use crate::backup::{self, Backup};
 use crate::queue::{self, Queue};
 use crate::settings::{MAX_DIRECTORIES, SavedDirectory, Settings, Store, normalize};
 use crate::watcher::{Health, Worker};
@@ -21,11 +22,23 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         journal.write("ERROR", &error.code, None, error.os_error);
         io::Error::other(error)
     })?;
+    backup::validate_location(&options.storage, &settings.directories)?;
+    let backup = match Backup::open(&options.storage, &settings.directories, &stop) {
+        Ok(backup) => Some(Arc::new(backup)),
+        Err(error) => {
+            journal.write("ERROR", "BACKUP_OPEN_FAILED", None, error.raw_os_error());
+            eprintln!("BACKUP_OPEN_FAILED: {error}");
+            None
+        }
+    };
     let listeners = Listener::bind(&options.endpoint, options.owner_control, stop.clone())
         .inspect_err(|error| {
             journal.write("ERROR", "IPC_BIND_FAILED", None, error.raw_os_error());
         })?;
-    let queue = Arc::new(Queue::new(queue::CAPACITY));
+    let queue = Arc::new(
+        Queue::new(queue::CAPACITY)
+            .with_backup(backup.as_ref().map(|backup| backup.signals.clone())),
+    );
     let manager = Mutex::new(Manager {
         phase: ServiceState::Starting,
         last_error: None,
@@ -34,8 +47,19 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         queue: queue.clone(),
         entries: Vec::new(),
         journal: journal.clone(),
+        backup: backup.clone(),
+        storage: options.storage,
     });
     thread::scope(|scope| {
+        let backup_worker = backup.as_ref().map(|backup| {
+            scope.spawn(|| {
+                let _wake_on_panic = WakeOnPanic(&stop);
+                if let Err(error) = backup.run(&stop, &journal) {
+                    journal.write("ERROR", "BACKUP_WORKER_FAILED", None, error.raw_os_error());
+                }
+                backup.signals.close();
+            })
+        });
         let consumer = scope.spawn(|| {
             let _wake_on_panic = WakeOnPanic(&stop);
             queue::process(&queue);
@@ -77,6 +101,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         report(ServiceState::Stopping);
         journal.write("INFO", "SERVICE_STOPPING", None, None);
         stop.signal();
+        if let Some(backup) = &backup {
+            backup.signals.close();
+        }
         let workers_ok = {
             let mut manager = manager.lock().expect("service state lock");
             if manager.phase != ServiceState::Failed {
@@ -86,6 +113,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         };
         queue.close();
         let mut stopped_cleanly = consumer.join().is_ok() && workers_ok;
+        if let Some(worker) = backup_worker {
+            stopped_cleanly &= worker.join().is_ok();
+        }
         for server in servers {
             stopped_cleanly &= server.join().is_ok_and(|result| result.is_ok());
         }
@@ -177,6 +207,8 @@ struct Manager {
     queue: Arc<Queue>,
     entries: Vec<Entry>,
     journal: Journal,
+    backup: Option<Arc<Backup>>,
+    storage: std::path::PathBuf,
 }
 
 impl Manager {
@@ -266,12 +298,17 @@ impl Manager {
     }
 
     fn persist(&mut self, settings: Settings) -> Result<(), ReplyError> {
+        backup::validate_location(&self.storage, &settings.directories)
+            .map_err(|_| ReplyError::code("BACKUP_STORAGE_OVERLAP"))?;
         self.store.save(&settings).inspect_err(|error| {
             self.last_error = Some(error.clone());
             self.journal
                 .write("WARN", &error.code, None, error.os_error);
         })?;
         self.settings = settings;
+        if let Some(backup) = &self.backup {
+            backup.signals.update(self.settings.directories.clone());
+        }
         Ok(())
     }
 
@@ -292,6 +329,11 @@ impl Manager {
                 self.entries[self.index(id)?].details(),
             ))),
             Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
+            Command::Backup(command) => self
+                .backup
+                .as_ref()
+                .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
+                .handle(command),
             Command::Add(mut options) => {
                 if self.entries.len() >= MAX_DIRECTORIES {
                     return Err(ReplyError::code("DIRECTORY_LIMIT"));

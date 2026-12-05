@@ -43,6 +43,11 @@ macro_rules! identifier {
 identifier!(DirectoryId);
 identifier!(EventId);
 identifier!(IncidentId);
+identifier!(FileId);
+identifier!(VersionId);
+identifier!(SnapshotId);
+identifier!(BackupJobId);
+identifier!(IntegrityCheckId);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelativePath(PathBuf);

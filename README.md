@@ -2,7 +2,24 @@
 
 Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
 
-## v0.2.0
+## v0.3.0
+
+Служба резервирует данные в локальное объектное хранилище с SQLite, AES-256-GCM, дедупликацией целых файлов и Zstandard. В консольном режиме включите `--owner-control` для доступа к командам резервирования. По умолчанию хранилище находится в каталоге `storage` внутри состояния службы. Другой локальный каталог можно задать через `--storage-dir`.
+
+~~~powershell
+fortress-cli backup create DIRECTORY_ID
+fortress-cli backup jobs
+fortress-cli snapshots list --directory DIRECTORY_ID
+fortress-cli storage status
+fortress-cli storage verify
+fortress-cli storage prune --dry-run
+~~~
+
+Для изменения политики выполните `fortress-cli backup policy`, возьмите объект `policy` из ответа и сохраните его в отдельный JSON. Команда `fortress-cli backup set-policy global --file policy.json` обновляет глобальные настройки. Вместо `global` можно передать UUID директории. Политика по умолчанию создаёт начальную точку и сочетает резервирование по событиям с интервалом 30 минут.
+
+Операции чтения резервных метаданных также требуют управляющего канала IPC. [Хранилище](docs/storage.md) · [SQLite](docs/database.md) · [Криптография и работа с ключом](docs/cryptography.md)
+
+## Мониторинг
 
 Служба одновременно наблюдает до 16 каталогов, сохраняет настройки и восстанавливает наблюдение при возврате доступа. CLI получает состояние и диагностику через локальный IPC, а авторизованные клиенты добавляют, удаляют, приостанавливают и возобновляют наблюдение. GUI показывает состояние службы при открытии.
 
@@ -46,4 +63,5 @@ pwsh -NoProfile -File scripts/benchmark-stage2-windows.ps1 -BinaryDirectory targ
 
 - [Спецификация](docs/specification.md), [архитектура](docs/architecture.md) и [безопасность](docs/security.md)
 - [Окружение](docs/environment.md), [этап 1](docs/test-results/stage-1-windows.md) и [этап 2](docs/test-results/stage-2.md)
+- [Испытания этапа 3](docs/test-results/stage-3.md)
 - [Распространение](docs/distribution.md), [дорожная карта](docs/roadmap.md) и [журнал разработки](docs/progress.md)

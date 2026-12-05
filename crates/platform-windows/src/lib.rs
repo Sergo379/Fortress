@@ -5,6 +5,7 @@ mod monitor;
 mod native;
 pub mod pipe;
 pub mod scm;
+pub mod vault;
 
 pub use native::{Stop, is_link, path_starts_with};
 

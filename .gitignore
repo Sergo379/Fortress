@@ -13,6 +13,11 @@
 *.kdbx
 *.sqlite*
 *.db
+*.db-wal
+*.db-shm
+*.pending
+*.part
+/BackupStorage/
 /backups/
 /storage/
 /secrets/

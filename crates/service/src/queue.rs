@@ -26,6 +26,7 @@ pub struct Queue {
     capacity: usize,
     buffer: Mutex<Buffer>,
     ready: Condvar,
+    backup: Option<Arc<crate::backup::Signals>>,
 }
 
 impl Queue {
@@ -38,12 +39,29 @@ impl Queue {
                 closed: false,
             }),
             ready: Condvar::new(),
+            backup: None,
+        }
+    }
+
+    pub fn with_backup(mut self, backup: Option<Arc<crate::backup::Signals>>) -> Self {
+        self.backup = backup;
+        self
+    }
+
+    pub fn gap(&self, directory: DirectoryId) {
+        if let Some(backup) = &self.backup {
+            backup.gap(directory);
         }
     }
 
     pub fn push(&self, work: Work) -> bool {
+        if let Some(backup) = &self.backup {
+            backup.event(&work.event);
+        }
         let mut buffer = self.buffer.lock().expect("event queue lock");
         if buffer.closed || buffer.items.len() >= self.capacity {
+            drop(buffer);
+            self.gap(work.event.directory_id);
             return false;
         }
         buffer.items.push_back(work);

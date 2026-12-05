@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod backup;
+
 use std::path::{Path, absolute};
 use std::process::ExitCode;
 
@@ -17,6 +19,11 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   directories add PATH [--name NAME] [--recursive] [--exclude RELATIVE_PATH]...
                        [--debounce-ms 0..5000] [--profile observe|standard|active|strict]
   directories remove|pause|resume ID
+  backup status | create DIRECTORY | jobs [--before ID] [--limit N] | job ID
+  backup policy [DIRECTORY|global] | set-policy DIRECTORY|global --file JSON
+  snapshots list [--directory ID] [--before ID] [--limit N] | info ID | pin ID | unpin ID
+  snapshots protect-version ID | unprotect-version ID
+  storage status | verify [--snapshot ID | --object ID] | prune --dry-run|--apply
 Use FORTRESS_ENDPOINT to select the local IPC endpoint.";
 
 fn main() -> ExitCode {
@@ -91,6 +98,9 @@ fn main() -> ExitCode {
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
+        [group, args @ ..] if matches!(group.as_str(), "backup" | "snapshots" | "storage") => {
+            backup::parse(group, args).map(Command::Backup)
+        }
         [command] if command == "status" => Ok(Command::Status),
         [command] if command == "version" => Ok(Command::Version),
         [command] if command == "diagnostics" => Ok(Command::Diagnostics),
@@ -193,6 +203,7 @@ fn display(payload: Payload, json: bool) -> serde_json::Result<()> {
             Payload::Diagnostics(diagnostics) => {
                 println!("{}", serde_json::to_string_pretty(&diagnostics)?)
             }
+            Payload::Backup(value) => println!("{}", serde_json::to_string_pretty(&value)?),
         }
     }
     Ok(())

@@ -270,7 +270,7 @@ fn validate(settings: &Settings, state_root: &Path) -> Result<(), ReplyError> {
     Ok(())
 }
 
-fn overlaps(left: &Path, right: &Path) -> bool {
+pub(crate) fn overlaps(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     let (left, right) = (windows_comparable(left), windows_comparable(right));
     #[cfg(windows)]

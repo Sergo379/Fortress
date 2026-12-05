@@ -4,6 +4,7 @@
 mod inotify;
 mod native;
 pub mod socket;
+pub mod vault;
 
 use fortress_core::{
     Capabilities, DirectoryConfig, DirectoryMonitor, Error, MessageCode, PlatformAdapter,

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod backup;
 mod transport;
+
+pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
 
 use fortress_core::{
     Capabilities, DirectoryId, MessageCode, MonitoringState, ProtectionProfile, ServiceState,
@@ -9,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -47,14 +50,22 @@ pub enum Command {
     Remove { id: DirectoryId },
     Pause { id: DirectoryId },
     Resume { id: DirectoryId },
+    Backup(BackupCommand),
 }
 
 impl Command {
     pub const fn changes_settings(&self) -> bool {
+        if let Self::Backup(command) = self {
+            return command.mutates();
+        }
         matches!(
             self,
             Self::Add(_) | Self::Remove { .. } | Self::Pause { .. } | Self::Resume { .. }
         )
+    }
+
+    pub const fn requires_control(&self) -> bool {
+        matches!(self, Self::Backup(_)) || self.changes_settings()
     }
 }
 
@@ -129,6 +140,7 @@ pub enum Payload {
     Diagnostics(Diagnostics),
     Added { id: DirectoryId },
     Done,
+    Backup(serde_json::Value),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -186,7 +198,7 @@ pub fn dispatch(
     if request.protocol_version != PROTOCOL_VERSION {
         return Err(ReplyError::code("PROTOCOL_VERSION_MISMATCH"));
     }
-    if request.command.changes_settings() && !authorized {
+    if request.command.requires_control() && !authorized {
         return Err(ReplyError::code("ACCESS_DENIED"));
     }
     handler(request.command)

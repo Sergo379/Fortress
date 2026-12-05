@@ -11,6 +11,14 @@ fortress-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ctrlc.workspace = true
+rusqlite.workspace = true
+aes-gcm.workspace = true
+aead-stream.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 fortress-platform-windows.workspace = true

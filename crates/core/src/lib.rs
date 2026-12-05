@@ -5,6 +5,8 @@ mod diagnostics;
 mod events;
 mod platform;
 
+pub use events::{BackupJobId, FileId, IntegrityCheckId, SnapshotId, VersionId};
+
 pub use config::{
     AppConfig, ConfigError, DirectoryConfig, Locale, ProtectionPolicy, ProtectionProfile,
     ValidatedConfig,

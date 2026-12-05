@@ -37,7 +37,7 @@ impl Client {
     }
 
     pub fn request(&self, command: Command) -> Result<Payload, ReplyError> {
-        let control = command.changes_settings();
+        let control = command.requires_control();
         self.exchange(Request::new(command), control)
     }
 
