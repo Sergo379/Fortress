@@ -1,0 +1,16 @@
+[package]
+name = "fortress-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fortress-core.workspace = true
+fortress-ipc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+fortress-platform-windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fortress-platform-linux.workspace = true

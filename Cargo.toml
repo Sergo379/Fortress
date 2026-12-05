@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "crates/core",
+    "crates/service",
+    "crates/gui",
+    "crates/cli",
+    "crates/ipc",
+    "crates/platform-windows",
+    "crates/platform-linux",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+
+[workspace.dependencies]
+fortress-core = { path = "crates/core" }
+fortress-ipc = { path = "crates/ipc" }
+fortress-platform-windows = { path = "crates/platform-windows" }
+fortress-platform-linux = { path = "crates/platform-linux" }
+uuid = { version = "1", features = ["v7"] }
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "backend-winit",
+    "renderer-software",
+    "compat-1-2",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
