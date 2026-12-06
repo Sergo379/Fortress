@@ -8,7 +8,10 @@ use std::path::{Path, absolute};
 use std::process::ExitCode;
 
 use fortress_core::{DirectoryId, ProtectionProfile};
-use fortress_ipc::{Client, Command, DirectoryOptions, PRODUCT_VERSION, PROTOCOL_VERSION, Payload};
+use fortress_ipc::{
+    AdminCommand, Client, Command, DirectoryOptions, PRODUCT_VERSION, PROTOCOL_VERSION, Password,
+    Payload, ReplyError, TrustedOperation,
+};
 
 const HELP: &str = "\
 Usage: fortress-cli [--endpoint NAME] [--json] <command>
@@ -16,6 +19,12 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   version                            Version of the running service
   --version                          Version of this CLI
   diagnostics                        Event and queue counters
+  capabilities                       Available protection and recovery features
+  admin status | enroll | change | idle SECONDS
+  admin run <command>                Authenticate, run one command and log out
+  admin run maintenance DIRECTORY SECONDS | end-maintenance DIRECTORY
+  admin run trust DIRECTORY EXE create|modify|rename|remove SECONDS
+  admin run verify-trust ID | revoke-trust ID
   directories list                   List protected directories
   directories show ID                State, settings and counters of a directory
   directories add PATH [--name NAME] [--recursive] [--exclude RELATIVE_PATH]...
@@ -32,13 +41,14 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   restore plan|file|directory --snapshot ID [--path RELATIVE_PATH]...
        [--to-directory ID] [--into RELATIVE_DIRECTORY] [--conflict skip|rename|overwrite|preserve-both|fail-on-conflict]
        --version ID or --original JOB --item N may replace --snapshot ID
-  restore start PLAN | jobs | status JOB | cancel JOB
+  restore start PLAN [--incident INCIDENT] | jobs | status JOB | cancel JOB
   storage status | verify [--snapshot ID | --object ID] | prune --dry-run|--apply
-  storage keys export|import VAULT_PATH CONTAINER_PATH
+  storage keys export|import VAULT_PATH CONTAINER_PATH STATE_DIR
   risk status | diagnostics | directory ID | explain ID
   incidents list [--active] [--limit N] [--offset N] | info ID
   incidents history ID | versions ID [--limit N] [--offset N]
   incidents resolve ID --outcome benign|reviewed
+  admin run incidents refuse-recovery ID
   policies list [--limit N] [--offset N] | show [global|DIRECTORY]
   policies validate --file JSON | update global|DIRECTORY --file JSON
 Use FORTRESS_ENDPOINT to select the local IPC endpoint.";
@@ -83,12 +93,17 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    if let [group, keys, operation, vault, envelope] = remaining
+    if let [group, keys, operation, vault, envelope, state] = remaining
         && group == "storage"
         && keys == "keys"
         && matches!(operation.as_str(), "export" | "import")
     {
-        return recovery::keys(operation, vault, envelope);
+        return recovery::keys(operation, vault, envelope, state);
+    }
+    if let [group, action, args @ ..] = remaining
+        && group == "admin"
+    {
+        return render(admin(&mut client, action, args), json);
     }
     let command = match parse(remaining) {
         Ok(command) => command,
@@ -97,7 +112,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match client.request(command) {
+    render(client.request(command), json)
+}
+
+fn render(result: Result<Payload, ReplyError>, json: bool) -> ExitCode {
+    match result {
         Ok(payload) => {
             if let Err(error) = display(payload, json) {
                 eprintln!("RESPONSE_FORMAT_FAILED: {error}");
@@ -108,6 +127,9 @@ fn main() -> ExitCode {
         Err(error) => {
             let hint = match error.code.as_str() {
                 "ACCESS_DENIED" => " Management requires an authorized OS account.",
+                "ADMIN_SESSION_REQUIRED" => {
+                    " Use admin enroll on first use and admin run for privileged commands."
+                }
                 "TRANSPORT_UNAVAILABLE" => {
                     " Check that the service is running and the endpoint is correct."
                 }
@@ -118,6 +140,88 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn prompt(label: &str) -> Result<Password, ReplyError> {
+    rpassword::prompt_password(label)
+        .map(Password::new)
+        .map_err(|error| ReplyError::io("ADMIN_TERMINAL_UNAVAILABLE", &error))
+}
+
+fn new_password() -> Result<Password, ReplyError> {
+    let secret = prompt("New Fortress passphrase: ")?;
+    if secret != prompt("Repeat Fortress passphrase: ")? {
+        return Err(ReplyError::code("ADMIN_PASSWORDS_DIFFER"));
+    }
+    Ok(secret)
+}
+
+fn admin(client: &mut Client, action: &str, args: &[String]) -> Result<Payload, ReplyError> {
+    let invalid = || ReplyError::code("INVALID_ADMIN_ARGUMENTS");
+    let operation = match (action, args) {
+        ("status", []) => return client.request(Command::Admin(AdminCommand::Status)),
+        ("enroll", []) => {
+            return client.request(Command::Admin(AdminCommand::Enroll(new_password()?)));
+        }
+        ("change", []) => Command::Admin(AdminCommand::Change(new_password()?)),
+        ("idle", [seconds]) => Command::Admin(AdminCommand::SetIdle {
+            seconds: seconds.parse().map_err(|_| invalid())?,
+        }),
+        ("run", [name, directory, seconds]) if name == "maintenance" => {
+            Command::Admin(AdminCommand::Maintenance {
+                directory: directory.parse().map_err(|_| invalid())?,
+                seconds: seconds.parse().map_err(|_| invalid())?,
+            })
+        }
+        ("run", [name, directory]) if name == "end-maintenance" => {
+            Command::Admin(AdminCommand::EndMaintenance {
+                directory: directory.parse().map_err(|_| invalid())?,
+            })
+        }
+        ("run", [name, directory, executable, operation, seconds]) if name == "trust" => {
+            Command::Admin(AdminCommand::Trust {
+                directory: directory.parse().map_err(|_| invalid())?,
+                executable: absolute(executable)
+                    .map_err(|_| invalid())?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| invalid())?,
+                operation: match operation.as_str() {
+                    "create" => TrustedOperation::Create,
+                    "modify" => TrustedOperation::Modify,
+                    "rename" => TrustedOperation::Rename,
+                    "remove" => TrustedOperation::Remove,
+                    _ => return Err(invalid()),
+                },
+                seconds: seconds.parse().map_err(|_| invalid())?,
+            })
+        }
+        ("run", [name, id]) if matches!(name.as_str(), "verify-trust" | "revoke-trust") => {
+            let id = id.parse().map_err(|_| invalid())?;
+            Command::Admin(if name == "verify-trust" {
+                AdminCommand::VerifyTrust { id }
+            } else {
+                AdminCommand::RevokeTrust { id }
+            })
+        }
+        ("run", [_, ..]) => parse(args).map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    let secret = prompt("Fortress passphrase: ")?;
+    let Payload::Session(token) = client.request(Command::Admin(AdminCommand::Login(secret)))?
+    else {
+        return Err(ReplyError::code("INVALID_ADMIN_REPLY"));
+    };
+    client.set_session(token);
+    let revokes_sessions = matches!(
+        operation,
+        Command::Admin(AdminCommand::Change(_) | AdminCommand::SetIdle { .. })
+    );
+    let result = client.request(operation);
+    if result.is_err() || !revokes_sessions {
+        let _ = client.request(Command::Admin(AdminCommand::Logout));
+    }
+    result
 }
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
@@ -142,6 +246,7 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         [command] if command == "status" => Ok(Command::Status),
         [command] if command == "version" => Ok(Command::Version),
         [command] if command == "diagnostics" => Ok(Command::Diagnostics),
+        [command] if command == "capabilities" => Ok(Command::ProtectionCapabilities),
         [group, operation, rest @ ..] if group == "directories" => match (operation.as_str(), rest)
         {
             ("list", []) => Ok(Command::List),
@@ -211,6 +316,9 @@ fn add(path: &str, flags: &[String]) -> Result<DirectoryOptions, &'static str> {
 }
 
 fn display(payload: Payload, json: bool) -> serde_json::Result<()> {
+    if matches!(payload, Payload::Session(_)) {
+        return Ok(());
+    }
     if json {
         println!("{}", serde_json::to_string(&payload)?);
     } else {
@@ -241,9 +349,13 @@ fn display(payload: Payload, json: bool) -> serde_json::Result<()> {
             Payload::Diagnostics(diagnostics) => {
                 println!("{}", serde_json::to_string_pretty(&diagnostics)?)
             }
-            Payload::Backup(value) | Payload::Risk(value) => {
+            Payload::Backup(value) | Payload::Risk(value) | Payload::Admin(value) => {
                 println!("{}", serde_json::to_string_pretty(&value)?)
             }
+            Payload::ProtectionCapabilities(value) => {
+                println!("{}", serde_json::to_string_pretty(&value)?)
+            }
+            Payload::Session(_) => unreachable!(),
         }
     }
     Ok(())

@@ -2,7 +2,20 @@
 
 Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
 
-## Обнаружение угроз v0.5.0
+## Fortress v0.6.0
+
+Штатная сборка работает в режиме аудита. Она наблюдает выбранные каталоги, объясняет оценку риска, регистрирует инциденты и удерживает подходящие предыдущие точки от очистки. Восстановление запускается по проверенному плану с явным подтверждением. Windows Minifilter и Linux fanotify подготовлены для отдельных стендов.
+
+~~~powershell
+fortress-cli capabilities
+fortress-cli admin status
+fortress-cli admin enroll
+fortress-cli admin run directories add C:\Data\Documents --recursive
+~~~
+
+Управляющий IPC использует протокол v6. Обновите CLI, GUI и службу вместе. Для команд изменения политик, остановки наблюдения, очистки, запуска восстановления и закрытия инцидентов нужен `admin run`. Пароль вводится в терминале. [Авторизация](docs/administrative-auth.md) · [Возможности платформ](docs/platform-capabilities.md) · [Испытания этапа 6](docs/test-results/stage-6.md)
+
+## Обнаружение угроз
 
 Fortress оценивает файловые изменения в защищаемых каталогах и сохраняет причины оценки. При инциденте поддерживаемая защита относится к резервным версиям. Служба может удержать предшествующую точку от очистки и пометить более поздние точки для проверки. Операции записи исходных файлов выполняются через прежний ручной план восстановления.
 
@@ -15,7 +28,7 @@ fortress-cli incidents versions INCIDENT_ID
 fortress-cli policies show global
 ~~~
 
-Новым командам нужен управляющий канал IPC v5. Обновляйте CLI, GUI и службу совместно. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Испытания](docs/test-results/stage-5.md)
+Команды используют управляющий канал IPC v6. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Сравнение моделей](docs/test-results/detection-evaluation-v2.md)
 
 ## Восстановление v0.4.0
 
@@ -25,11 +38,11 @@ CLI показывает состав точек и историю файлов.
 fortress-cli snapshots list --directory DIRECTORY_ID
 fortress-cli snapshots browse SNAPSHOT_ID --parent 'documents'
 fortress-cli restore plan --snapshot SNAPSHOT_ID --path 'documents/report.txt' --conflict rename
-fortress-cli restore start PLAN_ID
+fortress-cli admin run restore start PLAN_ID
 fortress-cli restore status PLAN_ID
 ~~~
 
-Укажите `job.id` из результата плана. Перенос ключа доступен командами `storage keys export` и `storage keys import` при остановленной службе. [Политики и примеры](docs/recovery.md) · [Копирование хранилища и импорт ключа](docs/key-recovery.md)
+Укажите `job.id` из результата плана. Перенос ключа доступен командами `storage keys export|import VAULT_PATH CONTAINER_PATH STATE_DIR` при остановленной службе. [Политики и примеры](docs/recovery.md) · [Копирование хранилища и импорт ключа](docs/key-recovery.md)
 
 ## Резервное копирование
 
@@ -44,7 +57,7 @@ fortress-cli storage verify
 fortress-cli storage prune --dry-run
 ~~~
 
-Для изменения политики выполните `fortress-cli backup policy`, возьмите объект `policy` из ответа и сохраните его в отдельный JSON. Команда `fortress-cli backup set-policy global --file policy.json` обновляет глобальные настройки. Вместо `global` можно передать UUID директории. Политика по умолчанию создаёт начальную точку и сочетает резервирование по событиям с интервалом 30 минут.
+Для изменения политики выполните `fortress-cli backup policy`, возьмите объект `policy` из ответа и сохраните его в отдельный JSON. Команда `fortress-cli admin run backup set-policy global --file policy.json` обновляет глобальные настройки. Вместо `global` можно передать UUID директории. Политика по умолчанию создаёт начальную точку и сочетает резервирование по событиям с интервалом 30 минут.
 
 Операции чтения резервных метаданных также требуют управляющего канала IPC. [Хранилище](docs/storage.md) · [SQLite](docs/database.md) · [Криптография и работа с ключом](docs/cryptography.md)
 
@@ -67,7 +80,8 @@ cargo run -p fortress-service -- run --state-dir (Join-Path $test.FullName 'stat
 
 ~~~powershell
 cargo run -p fortress-cli -- --endpoint demo status
-cargo run -p fortress-cli -- --endpoint demo directories add 'C:\path\to\fortress-test\watch' --recursive --exclude ignored
+cargo run -p fortress-cli -- --endpoint demo admin enroll
+cargo run -p fortress-cli -- --endpoint demo admin run directories add 'C:\path\to\fortress-test\watch' --recursive --exclude ignored
 cargo run -p fortress-cli -- --endpoint demo directories list
 cargo run -p fortress-cli -- --endpoint demo diagnostics
 $env:FORTRESS_ENDPOINT = 'demo'

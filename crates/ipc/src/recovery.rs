@@ -1,4 +1,4 @@
-use fortress_core::{DirectoryId, FileId, SnapshotId, VersionId};
+use fortress_core::{DirectoryId, FileId, IncidentId, SnapshotId, VersionId};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -90,6 +90,10 @@ pub enum RecoveryCommand {
     Start {
         plan: SnapshotId,
     },
+    StartForIncident {
+        plan: SnapshotId,
+        incident: IncidentId,
+    },
     Jobs(Page),
     Status {
         job: SnapshotId,
@@ -102,6 +106,9 @@ pub enum RecoveryCommand {
 
 impl RecoveryCommand {
     pub fn needs_peer(&self) -> bool {
-        matches!(self, Self::Plan(_) | Self::Start { .. })
+        matches!(
+            self,
+            Self::Plan(_) | Self::Start { .. } | Self::StartForIncident { .. }
+        )
     }
 }

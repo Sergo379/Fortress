@@ -127,67 +127,122 @@ pub struct Connection<'a> {
 }
 
 impl Connection<'_> {
-    pub fn service_account(&self) -> bool {
-        use windows_sys::Win32::Security::{
-            GetTokenInformation, IsTokenRestricted, RevertToSelf, TOKEN_QUERY, TOKEN_STATISTICS,
-            TokenElevationType, TokenStatistics,
-        };
+    pub fn extend_deadline(&mut self, timeout: Duration) {
+        self.io.deadline = Instant::now() + timeout;
+    }
+
+    fn client_principal(&self) -> Option<[u32; 3]> {
+        use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
         use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
-        };
-        fn statistics(token: &OwnedHandle) -> Option<(i32, u32, u32)> {
-            let mut statistics = TOKEN_STATISTICS::default();
-            let mut elevation = 0_u32;
-            let mut length = 0;
-            // SAFETY: each buffer is sized for the requested token information class.
-            let ok = unsafe {
-                IsTokenRestricted(token.as_raw_handle()) == 0
-                    && GetTokenInformation(
-                        token.as_raw_handle(),
-                        TokenStatistics,
-                        (&raw mut statistics).cast(),
-                        size_of::<TOKEN_STATISTICS>() as u32,
-                        &mut length,
-                    ) != 0
-                    && GetTokenInformation(
-                        token.as_raw_handle(),
-                        TokenElevationType,
-                        (&raw mut elevation).cast(),
-                        size_of::<u32>() as u32,
-                        &mut length,
-                    ) != 0
-            };
-            ok.then_some((
-                statistics.AuthenticationId.HighPart,
-                statistics.AuthenticationId.LowPart,
-                elevation,
-            ))
-        }
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
         let mut client = null_mut();
-        // SAFETY: the pipe is connected and a complete client request has already been read.
+        // SAFETY: a complete request has been read from this connected pipe.
         if unsafe { ImpersonateNamedPipeClient(self.io.handle) } == 0 {
-            return false;
+            return None;
         }
-        // Revert before doing any filesystem or database work. Continuing after a failed
-        // revert could execute future requests in the wrong security context.
+        // SAFETY: the output is valid and the thread pseudo-handle is live.
         let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut client) };
+        // SAFETY: restore the thread's security context before processing data.
         if unsafe { RevertToSelf() } == 0 {
             std::process::abort();
         }
         if opened == 0 {
-            return false;
+            return None;
         }
-        let mut process = null_mut();
-        // SAFETY: client was initialized by OpenThreadToken. The process handle is a pseudo-handle.
-        let client = unsafe { OwnedHandle::from_raw_handle(client) };
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process) } == 0 {
-            return false;
-        }
-        // SAFETY: OpenProcessToken transferred ownership of this handle.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        statistics(&client).is_some_and(|client| Some(client) == statistics(&process))
+        // SAFETY: OpenThreadToken transferred ownership of the token.
+        token_principal(&unsafe { OwnedHandle::from_raw_handle(client) })
     }
+
+    pub fn service_account(&self) -> bool {
+        self.client_principal().is_some_and(|client| {
+            current_token().as_ref().and_then(token_principal) == Some(client)
+        })
+    }
+
+    pub fn client_identity(&self) -> Option<([u32; 3], u32, u64)> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let principal = self.client_principal()?;
+        let mut pid = 0;
+        // SAFETY: the pipe is connected and the PID output is a live u32.
+        if unsafe { GetNamedPipeClientProcessId(self.io.handle, &mut pid) } == 0 {
+            return None;
+        }
+        // SAFETY: requests only query access. OpenProcess owns the result on success.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: OpenProcess transferred ownership.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let [mut birth, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: the handle and four output buffers remain live during the query.
+        if unsafe {
+            GetProcessTimes(
+                handle.as_raw_handle(),
+                &mut birth,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+        {
+            return None;
+        }
+        Some((
+            principal,
+            pid,
+            u64::from(birth.dwHighDateTime) << 32 | u64::from(birth.dwLowDateTime),
+        ))
+    }
+}
+
+fn current_token() -> Option<OwnedHandle> {
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = null_mut();
+    // SAFETY: the process pseudo-handle is live and the output pointer is valid.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcessToken transferred ownership.
+    Some(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn token_principal(token: &OwnedHandle) -> Option<[u32; 3]> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsTokenRestricted, TOKEN_STATISTICS, TokenElevationType,
+        TokenStatistics,
+    };
+    let mut statistics = TOKEN_STATISTICS::default();
+    let mut elevation = 0_u32;
+    let mut length = 0;
+    // SAFETY: each buffer is sized for the requested token information class.
+    let ok = unsafe {
+        IsTokenRestricted(token.as_raw_handle()) == 0
+            && GetTokenInformation(
+                token.as_raw_handle(),
+                TokenStatistics,
+                (&raw mut statistics).cast(),
+                size_of::<TOKEN_STATISTICS>() as u32,
+                &mut length,
+            ) != 0
+            && GetTokenInformation(
+                token.as_raw_handle(),
+                TokenElevationType,
+                (&raw mut elevation).cast(),
+                size_of::<u32>() as u32,
+                &mut length,
+            ) != 0
+    };
+    ok.then_some([
+        statistics.AuthenticationId.HighPart as u32,
+        statistics.AuthenticationId.LowPart,
+        elevation,
+    ])
 }
 
 impl Read for Connection<'_> {
@@ -219,6 +274,19 @@ pub struct Client {
 
 impl Client {
     pub fn connect(instance: &str, control: bool, timeout: Duration) -> io::Result<Self> {
+        Self::open(instance, control, timeout, false)
+    }
+
+    pub fn connect_verified(instance: &str, timeout: Duration) -> io::Result<Self> {
+        let client = Self::open(instance, true, timeout, true)?;
+        if !client.trusted_owner(instance == "system") {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(client)
+    }
+
+    fn open(instance: &str, control: bool, timeout: Duration, verify: bool) -> io::Result<Self> {
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
         let name = name(instance, control)?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -226,7 +294,7 @@ impl Client {
             let raw = unsafe {
                 CreateFileW(
                     name.as_ptr(),
-                    CLIENT_RIGHTS,
+                    CLIENT_RIGHTS | if verify { READ_CONTROL } else { 0 },
                     0,
                     null(),
                     OPEN_EXISTING,
@@ -254,6 +322,55 @@ impl Client {
                 return Err(io::Error::last_os_error());
             }
         }
+    }
+
+    fn trusted_owner(&self, system: bool) -> bool {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            EqualSid, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, TOKEN_USER,
+            TokenUser, WinBuiltinAdministratorsSid, WinLocalServiceSid, WinLocalSystemSid,
+        };
+        let (mut owner, mut descriptor) = (null_mut(), null_mut());
+        // SAFETY: the pipe was opened with READ_CONTROL and only owner output is requested.
+        if unsafe {
+            GetSecurityInfo(
+                self.handle.as_raw_handle(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
+        } != 0
+        {
+            return false;
+        }
+        // SAFETY: owner is a SID in the allocated descriptor and remains live here.
+        let trusted = !owner.is_null()
+            && unsafe {
+                IsWellKnownSid(owner, WinLocalServiceSid) != 0
+                    || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                    || (!system
+                        && current_token().is_some_and(|token| {
+                            let mut buffer = [0_usize; 32];
+                            let mut size = 0;
+                            GetTokenInformation(
+                                token.as_raw_handle(),
+                                TokenUser,
+                                buffer.as_mut_ptr().cast(),
+                                size_of_val(&buffer) as u32,
+                                &mut size,
+                            ) != 0
+                                && EqualSid(owner, (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+                                    != 0
+                        }))
+            };
+        // SAFETY: GetSecurityInfo allocated the descriptor with LocalAlloc.
+        unsafe { LocalFree(descriptor) };
+        trusted
     }
 
     fn io(&self) -> PipeIo<'_> {

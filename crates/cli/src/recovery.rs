@@ -81,7 +81,11 @@ pub fn parse(group: &str, command: &str, args: &[String]) -> Parse<RecoveryComma
         ("restore", "jobs") => Ok(RecoveryCommand::Jobs(page(args)?)),
         ("restore", "start") => match args {
             [id] => Ok(RecoveryCommand::Start { plan: parsed(id)? }),
-            _ => Err("expected a plan UUID"),
+            [id, flag, incident] if flag == "--incident" => Ok(RecoveryCommand::StartForIncident {
+                plan: parsed(id)?,
+                incident: parsed(incident)?,
+            }),
+            _ => Err("expected a plan UUID and optional --incident UUID"),
         },
         ("restore", "status") => {
             let (job, rest) = identify(args)?;
@@ -193,7 +197,7 @@ fn page_flag(page: &mut Page, flag: &str, value: &str) -> Parse<()> {
     Ok(())
 }
 
-pub fn keys(operation: &str, vault: &str, envelope: &str) -> ExitCode {
+pub fn keys(operation: &str, vault: &str, envelope: &str, state: &str) -> ExitCode {
     let run = || -> std::io::Result<_> {
         let service = std::env::current_exe()?.with_file_name(if cfg!(windows) {
             "fortress-service.exe"
@@ -205,6 +209,7 @@ pub fn keys(operation: &str, vault: &str, envelope: &str) -> ExitCode {
             .arg(operation)
             .arg(absolute(vault)?)
             .arg(absolute(envelope)?)
+            .arg(absolute(state)?)
             .status()
     };
     match run() {

@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod fanotify;
 mod inotify;
 mod native;
 pub mod recovery;

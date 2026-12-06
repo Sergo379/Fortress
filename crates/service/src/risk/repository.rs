@@ -1,7 +1,7 @@
 use std::io;
 
 use fortress_core::{DirectoryId, IncidentId};
-use fortress_ipc::{DetectionPolicy, Page, ReviewOutcome};
+use fortress_ipc::{DetectionPolicy, Page, ReviewOutcome, RiskModel};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
@@ -30,7 +30,13 @@ pub fn effective(
         .optional()
         .map_err(sql)?;
     if let Some((version, body)) = row {
-        let policy: DetectionPolicy = serde_json::from_str(&body).map_err(io::Error::other)?;
+        let persisted: Value = serde_json::from_str(&body).map_err(io::Error::other)?;
+        let legacy = persisted.get("model").is_none();
+        let mut policy: DetectionPolicy =
+            serde_json::from_value(persisted).map_err(io::Error::other)?;
+        if legacy {
+            policy.model = RiskModel::Legacy;
+        }
         if !policy.valid() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -361,7 +367,9 @@ fn history(conn: &Connection, id: &str, utc: i64, code: &str, detail: Value) -> 
     .map_err(sql)?;
     conn.execute("DELETE FROM incident_history WHERE incident=?1
         AND seq NOT IN (SELECT seq FROM incident_history WHERE incident=?1 ORDER BY seq DESC LIMIT ?2)
-        AND seq!=(SELECT min(seq) FROM incident_history WHERE incident=?1)",
+        AND seq!=(SELECT min(seq) FROM incident_history WHERE incident=?1)
+        AND code NOT IN ('INCIDENT_RECOVERY_REFUSED','INCIDENT_RECOVERY_APPROVED')
+        AND NOT (code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision')",
         params![id,HISTORY_PER_INCIDENT-1]).map_err(sql)?;
     Ok(())
 }
@@ -431,6 +439,67 @@ pub fn resolve(
         json!({"from":state,"to":"resolved","outcome":outcome}),
     )?;
     tx.commit().map_err(sql)
+}
+
+pub fn refuse_recovery(conn: &Connection, id: IncidentId, utc: i64) -> io::Result<()> {
+    let id = id.to_string();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
+    let state: String = tx
+        .query_row("SELECT state FROM incidents WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    if state == "resolved" {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let decision: Option<String> = tx.query_row("SELECT code FROM incident_history WHERE incident=?1 AND code IN ('INCIDENT_RECOVERY_REFUSED','INCIDENT_RECOVERY_APPROVED') LIMIT 1", [&id], |row| row.get(0)).optional().map_err(sql)?;
+    if decision.as_deref() == Some("INCIDENT_RECOVERY_APPROVED") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if decision.is_none() {
+        history(
+            &tx,
+            &id,
+            utc,
+            "INCIDENT_RECOVERY_REFUSED",
+            json!({"source":"administrator"}),
+        )?;
+    }
+    tx.commit().map_err(sql)
+}
+
+pub fn approve_recovery(
+    tx: &Transaction<'_>,
+    incident: IncidentId,
+    plan: &str,
+    utc: i64,
+) -> io::Result<()> {
+    let id = incident.to_string();
+    // Check the reviewed plan against durable, still-held pre-incident evidence
+    // while holding the same write transaction that makes it runnable.
+    let permitted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovery_jobs j
+         JOIN incident_points p ON p.incident=?1 AND p.directory=j.directory_id AND p.snapshot=json_extract(j.source,'$.id')
+         JOIN incidents i ON i.id=p.incident JOIN snapshots s ON s.id=p.snapshot
+         WHERE j.id=?2 AND j.state='pending' AND json_extract(j.source,'$.type')='snapshot'
+           AND json_array_length(j.source,'$.paths')>0 AND p.relation='previous' AND p.leased=1
+           AND i.state IN ('open','awaiting_decision') AND s.state='completed' AND s.integrity!='damaged' AND s.risk_suspect=0
+           AND NOT EXISTS(SELECT 1 FROM incident_history h WHERE h.incident=i.id
+                       AND h.code IN ('INCIDENT_RECOVERY_REFUSED','INCIDENT_RECOVERY_APPROVED')))",
+        params![id,plan], |row| row.get(0),
+    ).map_err(sql)?;
+    if !permitted {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    history(
+        tx,
+        &id,
+        utc,
+        "INCIDENT_RECOVERY_APPROVED",
+        json!({"plan":plan,"source":"administrator"}),
+    )
 }
 
 pub fn rotate(conn: &Connection, now: i64, days: u16) -> io::Result<()> {
@@ -505,6 +574,21 @@ pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
     item["directories"] = json!(roots);
     item["evidence"] = evidence;
     item["decision"] = decision;
+    let (decision_started, refused, approved): (Option<i64>, bool, Option<String>) = conn.query_row(
+        "SELECT min(CASE WHEN code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision' THEN utc END),
+                coalesce(max(code='INCIDENT_RECOVERY_REFUSED'),0),
+                max(CASE WHEN code='INCIDENT_RECOVERY_APPROVED' THEN json_extract(detail,'$.plan') END)
+         FROM incident_history WHERE incident=?1", [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).map_err(sql)?;
+    let wait = policy["response"]["wait_seconds"].as_i64().unwrap_or(60);
+    let deadline =
+        decision_started.map(|started| started.saturating_add(wait.saturating_mul(1000)));
+    item["recovery_review"] = json!({
+        "state": if item["state"] == "resolved" { "closed" } else if approved.is_some() { "manual_approved" } else if refused { "refused" } else if let Some(deadline) = deadline {
+            if super::now() >= deadline { "expired_waiting_for_manual_decision" } else { "awaiting_decision" }
+        } else { "not_requested" },
+        "deadline_utc":deadline,"approved_plan":approved,"confirmed_containment":false,"automatic_recovery":false,
+    });
     item["policy"] = policy;
     Ok(item)
 }

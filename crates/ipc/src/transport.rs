@@ -3,9 +3,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use zeroize::Zeroizing;
 
 use crate::{
-    Command, MAX_MESSAGE, PROTOCOL_VERSION, Payload, ReplyError, Request, Response, dispatch,
+    ClientIdentity, Command, MAX_MESSAGE, PROTOCOL_VERSION, Payload, Peer, ReplyError, Request,
+    Response, SessionToken, dispatch,
 };
 
 #[cfg(target_os = "linux")]
@@ -14,6 +16,7 @@ use fortress_platform_linux::{Stop, socket};
 use fortress_platform_windows::{Stop, pipe};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn default_endpoint() -> String {
     #[cfg(windows)]
@@ -25,11 +28,15 @@ pub fn default_endpoint() -> String {
 
 pub struct Client {
     endpoint: String,
+    session: Option<SessionToken>,
 }
 
 impl Client {
     pub fn new(endpoint: String) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            session: None,
+        }
     }
 
     pub fn from_env() -> Self {
@@ -38,17 +45,40 @@ impl Client {
 
     pub fn request(&self, command: Command) -> Result<Payload, ReplyError> {
         let control = command.requires_control();
-        self.exchange(Request::new(command), control)
+        let mut request = Request::new(command);
+        if request.command.requires_admin() {
+            request.session = self.session.clone();
+        }
+        self.exchange(request, control)
+    }
+
+    pub fn set_session(&mut self, session: SessionToken) {
+        self.session = Some(session);
     }
 
     /// Explicit endpoint selection lets a transport test exercise the read-only ACL.
     pub fn exchange(&self, request: Request, control: bool) -> Result<Payload, ReplyError> {
+        let verify = request.session.is_some() || request.command.sends_password();
+        let timeout = if verify { AUTH_TIMEOUT } else { TIMEOUT };
         #[cfg(windows)]
-        let stream = pipe::Client::connect(&self.endpoint, control, TIMEOUT);
+        let stream = if verify {
+            if !control {
+                return Err(ReplyError::code("ACCESS_DENIED"));
+            }
+            pipe::Client::connect_verified(&self.endpoint, timeout)
+        } else {
+            pipe::Client::connect(&self.endpoint, control, timeout)
+        };
         #[cfg(target_os = "linux")]
         let stream = {
             let _ = control;
-            socket::Connection::connect(std::path::Path::new(&self.endpoint), TIMEOUT)
+            let path = std::path::Path::new(&self.endpoint);
+            socket::Connection::connect(path, timeout).and_then(|stream| {
+                if verify {
+                    stream.verify_server(path)?;
+                }
+                Ok(stream)
+            })
         };
         let mut stream = stream.map_err(|error| {
             let code = if error.kind() == io::ErrorKind::PermissionDenied {
@@ -106,7 +136,7 @@ impl Listener {
 
     pub fn run(
         &self,
-        handler: impl Fn(Command, bool) -> Result<Payload, ReplyError>,
+        handler: impl Fn(Command, Option<SessionToken>, Peer) -> Result<Payload, ReplyError>,
     ) -> io::Result<()> {
         while !self.stop.wait(Some(Duration::ZERO))? {
             #[cfg(windows)]
@@ -115,11 +145,28 @@ impl Listener {
                     Ok(mut stream) => serve(
                         &mut stream,
                         |stream, request| {
-                            let scoped = matches!(&request.command, Command::Recovery(command) if command.needs_peer());
-                            (
-                                self.control,
-                                self.control && scoped && stream.service_account(),
-                            )
+                            if self.control && request.command.sends_password() {
+                                stream.extend_deadline(AUTH_TIMEOUT);
+                            }
+                            let scoped = matches!(&request.command, Command::Recovery(command) if command.needs_peer())
+                                || matches!(
+                                    &request.command,
+                                    Command::Admin(
+                                        crate::AdminCommand::Trust { .. }
+                                            | crate::AdminCommand::VerifyTrust { .. }
+                                    )
+                                );
+                            let needs_identity = request.command.requires_admin()
+                                || request.command.sends_password();
+                            Peer {
+                                control: self.control,
+                                service_account: self.control && scoped && stream.service_account(),
+                                identity: if needs_identity && self.control {
+                                    stream.client_identity().map(identity)
+                                } else {
+                                    None
+                                },
+                            }
                         },
                         &handler,
                     ),
@@ -143,22 +190,53 @@ impl Listener {
                 let authorized = peer.is_ok_and(|uid| {
                     uid == 0 || (self.owner_control && uid == socket::current_uid())
                 });
-                serve(&mut stream, |_, _| (authorized, owner), &handler);
+                serve(
+                    &mut stream,
+                    |stream, request| {
+                        if authorized && request.command.sends_password() {
+                            stream.extend_deadline(AUTH_TIMEOUT);
+                        }
+                        Peer {
+                            control: authorized,
+                            service_account: owner,
+                            identity: if authorized
+                                && (request.command.requires_admin()
+                                    || request.command.sends_password())
+                            {
+                                stream.client_identity().ok().map(identity)
+                            } else {
+                                None
+                            },
+                        }
+                    },
+                    &handler,
+                );
             }
         }
         Ok(())
     }
 }
 
+fn identity((principal, pid, started): ([u32; 3], u32, u64)) -> ClientIdentity {
+    ClientIdentity {
+        principal,
+        pid,
+        started,
+    }
+}
+
 fn serve<T: Read + Write>(
     stream: &mut T,
-    authorized: impl FnOnce(&T, &Request) -> (bool, bool),
-    handler: impl FnOnce(Command, bool) -> Result<Payload, ReplyError>,
+    authorized: impl FnOnce(&mut T, &Request) -> Peer,
+    handler: impl FnOnce(Command, Option<SessionToken>, Peer) -> Result<Payload, ReplyError>,
 ) {
     let result = match read_frame::<Request>(stream) {
-        Ok(request) => {
-            let (allowed, peer) = authorized(stream, &request);
-            dispatch(request, allowed, |command| handler(command, peer))
+        Ok(mut request) => {
+            let peer = authorized(stream, &request);
+            let session = request.session.take();
+            dispatch(request, peer.control, |command| {
+                handler(command, session, peer)
+            })
         }
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             Err(ReplyError::code("INVALID_REQUEST"))
@@ -185,13 +263,13 @@ fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
     if length == 0 || length > MAX_MESSAGE {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut body = vec![0; length];
+    let mut body = Zeroizing::new(vec![0; length]);
     reader.read_exact(&mut body)?;
     serde_json::from_slice(&body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
-    let body = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let body = Zeroizing::new(serde_json::to_vec(value).map_err(io::Error::other)?);
     if body.len() > MAX_MESSAGE {
         return Err(io::ErrorKind::InvalidData.into());
     }

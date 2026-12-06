@@ -1,5 +1,5 @@
 //! Fixed, in-memory traces. The replay never performs filesystem operations.
-use fortress_ipc::{AnalysisDepth, DetectionPolicy};
+use fortress_ipc::{AnalysisDepth, DetectionPolicy, RiskModel};
 use serde_json::{Value, json};
 
 use super::{AssessmentInput, DirectoryId, FileOperation, Model, content, event, png};
@@ -23,6 +23,40 @@ enum Shape {
     Sustained,
     Sparse,
     TinyBadHeader,
+    InitialWrites,
+    StandardMoves,
+    ExtensionMigration,
+    InterruptedDownload,
+    RepeatedRemove,
+    DirectoryRemoval,
+    OverwriteBatch,
+    SpreadAcrossMinutes,
+    MissingTelemetry,
+    UnreadableContent,
+    MixedTurnover,
+    PairedReplacement,
+    SmallFolder,
+    KnownImageHeaders,
+    RepeatedCorruption,
+    RenameAndCorrupt,
+    WorkspaceRebuild,
+    SmallGroups,
+    BurstAfterIdle,
+    SameSizeCorrupt,
+    LargePopulation,
+    FormatRecovery,
+    NestedRelocation,
+    AttributedRemoval,
+    PartialBackup,
+    DistinctBursts,
+    DatabaseCompaction,
+    RestoreOverExisting,
+    HiddenFolderCleanup,
+    FormatConversion,
+    RemoveAndRecreate,
+    BrokenArchive,
+    ShortWrite,
+    QuietCrossRoot,
 }
 struct Case(&'static str, bool, Shape, u16);
 use Shape::*;
@@ -60,13 +94,167 @@ const HOLDOUT: &[Case] = &[
     Case("one-inconsistent-prefix", true, TinyBadHeader, 1),
 ];
 
+const CALIBRATION_V2: &[Case] = &[
+    Case("binary-copy-initial-writes", false, InitialWrites, 123),
+    Case("same-format-relocation", false, StandardMoves, 110),
+    Case(
+        "mass-legitimate-extension-migration",
+        false,
+        ExtensionMigration,
+        100,
+    ),
+    Case(
+        "interrupted-download-temporaries",
+        false,
+        InterruptedDownload,
+        31,
+    ),
+    Case(
+        "repeated-remove-notices-one-path",
+        false,
+        RepeatedRemove,
+        45,
+    ),
+    Case("single-parent-directory-removal", true, DirectoryRemoval, 1),
+    Case(
+        "unexpected-overwrites-without-size-change",
+        true,
+        OverwriteBatch,
+        78,
+    ),
+    Case(
+        "loss-distributed-across-minutes",
+        true,
+        SpreadAcrossMinutes,
+        60,
+    ),
+    Case(
+        "deletion-across-notification-gap",
+        true,
+        MissingTelemetry,
+        90,
+    ),
+    Case(
+        "writes-with-unreadable-contents",
+        true,
+        UnreadableContent,
+        70,
+    ),
+];
+
+const VALIDATION_V2: &[Case] = &[
+    Case(
+        "archive-unpack-with-destination-cleanup",
+        false,
+        MixedTurnover,
+        150,
+    ),
+    Case("atomic-editor-replacements", false, PairedReplacement, 73),
+    Case("sudden-loss-in-small-directory", true, SmallFolder, 10),
+    Case(
+        "image-transcoding-with-valid-prefixes",
+        false,
+        KnownImageHeaders,
+        126,
+    ),
+    Case(
+        "persistent-corruption-of-one-document",
+        true,
+        RepeatedCorruption,
+        95,
+    ),
+    Case(
+        "format-change-and-output-corruption",
+        true,
+        RenameAndCorrupt,
+        70,
+    ),
+    Case("workspace-clean-and-rebuild", false, WorkspaceRebuild, 144),
+    Case("clustered-small-cohorts-of-loss", true, SmallGroups, 68),
+    Case(
+        "unexpected-displacement-after-long-idle",
+        true,
+        BurstAfterIdle,
+        51,
+    ),
+    Case("same-size-structural-loss", true, SameSizeCorrupt, 58),
+    Case(
+        "high-volume-legitimate-cache-trimming",
+        false,
+        LargePopulation,
+        80,
+    ),
+    Case("repair-invalid-format-to-valid", false, FormatRecovery, 100),
+];
+
+const FINAL_V2: &[Case] = &[
+    Case("nested-folder-reorganization", false, NestedRelocation, 20),
+    Case(
+        "subject-attributed-file-displacement",
+        true,
+        AttributedRemoval,
+        41,
+    ),
+    Case("interrupted-read-only-backup", false, PartialBackup, 64),
+    Case("separate-targeted-bursts", true, DistinctBursts, 76),
+    Case(
+        "database-compaction-replacements",
+        false,
+        DatabaseCompaction,
+        11,
+    ),
+    Case(
+        "authorized-recovery-over-existing-files",
+        false,
+        RestoreOverExisting,
+        47,
+    ),
+    Case(
+        "cleanup-of-generated-hidden-files",
+        false,
+        HiddenFolderCleanup,
+        35,
+    ),
+    Case(
+        "conversion-to-new-format-with-old-cleanup",
+        false,
+        FormatConversion,
+        94,
+    ),
+    Case(
+        "remove-then-recreate-empty-substitutes",
+        true,
+        RemoveAndRecreate,
+        109,
+    ),
+    Case(
+        "archive-prefix-corruption-across-documents",
+        true,
+        BrokenArchive,
+        93,
+    ),
+    Case("truncate-single-file-to-zero", true, ShortWrite, 1),
+    Case(
+        "low-rate-related-deletions-in-two-roots",
+        true,
+        QuietCrossRoot,
+        41,
+    ),
+];
+
 fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
+    replay(
+        case,
+        DetectionPolicy {
+            analysis: tier,
+            minimum_files: minimum,
+            ..DetectionPolicy::legacy()
+        },
+    )
+}
+
+fn replay(case: &Case, policy: DetectionPolicy) -> Value {
     let Case(name, positive, shape, count) = *case;
-    let policy = DetectionPolicy {
-        analysis: tier,
-        minimum_files: minimum,
-        ..DetectionPolicy::default()
-    };
     let base = DirectoryId::new();
     let second = DirectoryId::new();
     let mut roots = [Model::new(&policy), Model::new(&policy)];
@@ -78,10 +266,16 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
     let mut detection = None;
     let mut best = 0;
     for index in 0..u64::from(count) {
-        let root = usize::from(matches!(shape, Parallel | CrossRoot) && index % 2 == 1);
+        let root =
+            usize::from(matches!(shape, Parallel | CrossRoot | QuietCrossRoot) && index % 2 == 1);
         let tick = match shape {
             Sustained => index * 155,
             Sparse => index * 920,
+            SpreadAcrossMinutes => index * 3450,
+            SmallGroups => index / 8 * 2000 + index % 8 * 15,
+            BurstAfterIdle => 61_000 + index * 18,
+            DistinctBursts => index / 18 * 4500 + index % 18 * 110,
+            QuietCrossRoot => index * 405,
             _ => index * 15,
         };
         let op = match shape {
@@ -91,21 +285,69 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
             Mixed if index % 3 == 0 => FileOperation::Remove,
             Build | Mixed if index % 3 == 1 => FileOperation::Create,
             Sustained | CrossRoot if index % 3 == 0 => FileOperation::Remove,
+            InitialWrites if index % 2 == 0 => FileOperation::Create,
+            StandardMoves | NestedRelocation | ExtensionMigration => FileOperation::Rename,
+            RenameAndCorrupt if index % 2 == 0 => FileOperation::Rename,
+            InterruptedDownload if index % 3 == 0 => FileOperation::Create,
+            InterruptedDownload if index % 3 == 2 => FileOperation::Remove,
+            RepeatedRemove | DirectoryRemoval | SpreadAcrossMinutes | MissingTelemetry
+            | SmallFolder | SmallGroups | BurstAfterIdle | LargePopulation | AttributedRemoval
+            | DistinctBursts | HiddenFolderCleanup | QuietCrossRoot => FileOperation::Remove,
+            MixedTurnover | PairedReplacement | WorkspaceRebuild | FormatConversion
+            | DatabaseCompaction
+                if index % 3 == 1 =>
+            {
+                FileOperation::Create
+            }
+            MixedTurnover | PairedReplacement | WorkspaceRebuild | FormatConversion
+            | DatabaseCompaction
+                if index % 3 == 0 =>
+            {
+                FileOperation::Remove
+            }
+            RemoveAndRecreate if index < u64::from(count) / 2 => FileOperation::Remove,
+            RemoveAndRecreate => FileOperation::Create,
             _ => FileOperation::Modify,
         };
-        if matches!(shape, Backup) {
+        if matches!(shape, Backup | PartialBackup) {
             continue;
         }
-        let fingerprint = if matches!(shape, RepeatedEdit) {
+        let fingerprint = if matches!(shape, RepeatedEdit | RepeatedRemove | RepeatedCorruption) {
             0
+        } else if matches!(
+            shape,
+            InitialWrites | PairedReplacement | DatabaseCompaction
+        ) {
+            index / if matches!(shape, InitialWrites) { 2 } else { 3 }
+        } else if matches!(shape, RemoveAndRecreate) {
+            index % (u64::from(count) / 2)
         } else {
             index
         };
         let mut event = event(tick, fingerprint, op);
         event.size_changed = Some(matches!(
             shape,
-            Image | ChangedSize | BadHeader | TinyBadHeader | Sustained | CrossRoot
+            Image
+                | ChangedSize
+                | BadHeader
+                | TinyBadHeader
+                | Sustained
+                | CrossRoot
+                | InitialWrites
+                | BrokenArchive
+                | UnreadableContent
+                | ShortWrite
+                | KnownImageHeaders
+                | FormatRecovery
+                | RestoreOverExisting
         ));
+        event.extension_changed =
+            matches!(shape, ExtensionMigration | RenameAndCorrupt) && op == FileOperation::Rename;
+        event.moved = matches!(shape, StandardMoves | NestedRelocation);
+        event.attributed = matches!(shape, AttributedRemoval);
+        if matches!(shape, DirectoryRemoval | NestedRelocation) {
+            event.object = fortress_core::ObjectKind::Directory;
+        }
         queue.push((tick, root, event));
     }
     let end = queue.last().map_or(0, |(tick, _, _)| *tick) + 500;
@@ -125,8 +367,12 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
                 directory: [base, second][root],
                 now: tick,
                 utc: tick as i64,
-                population: Some(185),
-                incomplete: false,
+                population: Some(match shape {
+                    SmallFolder => 14,
+                    LargePopulation => 8000,
+                    _ => 185,
+                }),
+                incomplete: matches!(shape, MissingTelemetry),
                 other_roots: usize::from(context[1 - root]),
                 content: sampled[root],
                 policy: &policy,
@@ -144,7 +390,19 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
                     BadHeader | TinyBadHeader => {
                         content::analyze("png", b"synthetic invalid header", true, Some(&png()))
                     }
-                    Image => content::analyze("png", &png(), true, None),
+                    RepeatedCorruption | RenameAndCorrupt | SameSizeCorrupt => {
+                        content::analyze("png", b"synthetic invalid header", true, Some(&png()))
+                    }
+                    BrokenArchive => content::analyze(
+                        "zip",
+                        b"synthetic invalid header",
+                        true,
+                        Some(b"PK\x05\x06"),
+                    ),
+                    Image | KnownImageHeaders | FormatRecovery => {
+                        content::analyze("png", &png(), true, None)
+                    }
+                    UnreadableContent => content::analyze("unknown", &[], false, None),
                     _ => content::analyze("text", b"generated ordinary text fixture", true, None),
                 };
                 content_bytes += report.bytes as u32;
@@ -157,11 +415,17 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
 }
 
 fn metrics(cases: &[Case], tier: AnalysisDepth, minimum: u16) -> Value {
+    summarize(cases, tier, minimum, |case| trace(case, tier, minimum))
+}
+
+fn summarize(
+    cases: &[Case],
+    tier: AnalysisDepth,
+    minimum: u16,
+    evaluate: impl Fn(&Case) -> Value,
+) -> Value {
     let began = std::time::Instant::now();
-    let rows = cases
-        .iter()
-        .map(|case| trace(case, tier, minimum))
-        .collect::<Vec<_>>();
+    let rows = cases.iter().map(evaluate).collect::<Vec<_>>();
     let (mut tp, mut tn, mut fp, mut fn_) = (0, 0, 0, 0);
     let mut detection_delays = Vec::new();
     let mut samples = 0;
@@ -194,6 +458,31 @@ fn metrics(cases: &[Case], tier: AnalysisDepth, minimum: u16) -> Value {
         "fpr":fraction(fp,fp+tn),"fnr":fraction(fn_,fn_+tp),"tp_delay_median_ms":delay,
         "tp_delay_max_ms":detection_delays.last(),"sample_bytes":samples,"wall_us":began.elapsed().as_micros() as u64,
         "ring_bytes_two_roots":2*Model::memory_bytes(),"cases":rows})
+}
+
+#[test]
+#[ignore = "replay in release and record results without tuning on the final set"]
+fn detection_study_v2() {
+    let evaluate = |cases: &[Case], policy: &DetectionPolicy| {
+        summarize(cases, policy.analysis, policy.minimum_files, |case| {
+            replay(case, policy.clone())
+        })
+    };
+    let compare = |cases: &[Case]| {
+        json!({
+            "legacy": evaluate(cases, &DetectionPolicy::legacy()),
+            "calibrated": evaluate(cases, &DetectionPolicy::default())
+        })
+    };
+    assert_eq!(DetectionPolicy::default().model, RiskModel::Calibrated);
+    println!(
+        "EVALUATION_V2_JSON={}",
+        json!({
+            "original_calibration":compare(CALIBRATION), "calibration":compare(CALIBRATION_V2),
+            "validation":compare(VALIDATION_V2), "final":compare(FINAL_V2), "regression_stage5":compare(HOLDOUT),
+            "distinct_named_scenarios":CALIBRATION.len()+CALIBRATION_V2.len()+VALIDATION_V2.len()+FINAL_V2.len()+HOLDOUT.len()
+        })
+    );
 }
 
 #[test]

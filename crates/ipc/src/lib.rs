@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod admin;
 mod backup;
 mod recovery;
 mod risk;
 mod transport;
 
+pub use admin::{AdminCommand, ClientIdentity, Password, Peer, SessionToken, TrustedOperation};
 pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
 pub use recovery::*;
 pub use risk::*;
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -26,6 +28,8 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 pub struct Request {
     pub protocol_version: u16,
     pub command: Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionToken>,
 }
 
 impl Request {
@@ -33,6 +37,7 @@ impl Request {
         Self {
             protocol_version: PROTOCOL_VERSION,
             command,
+            session: None,
         }
     }
 }
@@ -50,6 +55,8 @@ pub enum Command {
     List,
     Directory { id: DirectoryId },
     Diagnostics,
+    ProtectionCapabilities,
+    Admin(AdminCommand),
     Add(DirectoryOptions),
     Remove { id: DirectoryId },
     Pause { id: DirectoryId },
@@ -74,8 +81,37 @@ impl Command {
     }
 
     pub const fn requires_control(&self) -> bool {
-        matches!(self, Self::Backup(_) | Self::Recovery(_) | Self::Risk(_))
-            || self.changes_settings()
+        matches!(
+            self,
+            Self::Backup(_) | Self::Recovery(_) | Self::Risk(_) | Self::Admin(_)
+        ) || self.changes_settings()
+    }
+
+    pub fn requires_admin(&self) -> bool {
+        match self {
+            Self::Admin(command) => !matches!(
+                command,
+                AdminCommand::Status | AdminCommand::Enroll(_) | AdminCommand::Login(_)
+            ),
+            Self::Recovery(command) => matches!(
+                command,
+                RecoveryCommand::Start { .. }
+                    | RecoveryCommand::StartForIncident { .. }
+                    | RecoveryCommand::Cancel { .. }
+            ),
+            Self::Backup(command) => matches!(
+                command,
+                BackupCommand::SetPolicy { .. }
+                    | BackupCommand::Prune { dry_run: false }
+                    | BackupCommand::Pin { .. }
+                    | BackupCommand::Protect { .. }
+            ),
+            _ => self.changes_settings(),
+        }
+    }
+
+    pub(crate) fn sends_password(&self) -> bool {
+        matches!(self, Self::Admin(command) if command.sends_password())
     }
 }
 
@@ -97,6 +133,24 @@ pub struct ServiceStatus {
     pub directory_count: usize,
     pub active_count: usize,
     pub last_error: Option<ReplyError>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProtectionCapabilities {
+    pub platform: String,
+    pub monitoring: bool,
+    pub process_attribution: bool,
+    pub preventive_operations: Vec<String>,
+    pub audit_backend: String,
+    pub audit_backend_active: bool,
+    pub kernel_backend: String,
+    pub kernel_backend_connected: bool,
+    pub vault_available: bool,
+    pub recovery_available: bool,
+    pub administrative_auth_available: bool,
+    pub executable_integrity: String,
+    pub response_mode: String,
+    pub automatic_recovery: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -144,6 +198,9 @@ pub struct Diagnostics {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Payload {
     Status(ServiceStatus),
+    ProtectionCapabilities(ProtectionCapabilities),
+    Admin(serde_json::Value),
+    Session(SessionToken),
     Version(String),
     Directories(Vec<DirectorySummary>),
     Directory(Box<DirectoryStatus>),

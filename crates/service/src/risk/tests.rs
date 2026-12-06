@@ -92,7 +92,7 @@ fn windows_expire_on_monotonic_time_and_bound_distinct_memory() {
 
 #[test]
 fn incomplete_evidence_does_not_inflate_score() {
-    let policy = DetectionPolicy::default();
+    let policy = DetectionPolicy::legacy();
     let mut model = Model::new(&policy);
     for i in 0..64 {
         model.record(&event(5_000, i, FileOperation::Remove));
@@ -361,6 +361,12 @@ fn incident_registration_and_lease_roll_back_together_then_audit_resolution() {
     let id = created.id.parse().unwrap();
     let info = repository::info(&conn, id).unwrap();
     assert_eq!(info["state"], "awaiting_decision");
+    assert_eq!(
+        info["recovery_review"]["state"],
+        "expired_waiting_for_manual_decision"
+    );
+    assert_eq!(info["recovery_review"]["automatic_recovery"], false);
+    assert_eq!(info["decision"]["enforcement"]["eligible"], false);
     let versions = repository::versions(&conn, id, &Page::default()).unwrap();
     assert!(
         versions["items"]

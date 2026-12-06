@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use fortress_core::{DirectoryId, FileOperation, ObjectKind};
-use fortress_ipc::{AnalysisDepth, DetectionPolicy};
+use fortress_ipc::{AnalysisDepth, DetectionPolicy, RiskModel};
 use serde::Serialize;
 
 const SEGMENTS: usize = 11;
@@ -92,6 +92,7 @@ struct Slot {
     destructive: u32,
     attributed: u32,
     known: u32,
+    changed_sizes: u32,
     unique: [u64; MAP_WORDS],
     impacted: [u64; MAP_WORDS],
     first: Option<(u64, i64)>,
@@ -111,6 +112,7 @@ impl Default for Slot {
             destructive: 0,
             attributed: 0,
             known: 0,
+            changed_sizes: 0,
             unique: [0; MAP_WORDS],
             impacted: [0; MAP_WORDS],
             first: None,
@@ -148,6 +150,11 @@ impl Slot {
         self.known = self
             .known
             .saturating_add(u32::from(event.object != ObjectKind::Unknown));
+        self.changed_sizes = self.changed_sizes.saturating_add(u32::from(
+            impact > 0
+                && event.operation == FileOperation::Modify
+                && event.size_changed == Some(true),
+        ));
         if event.object != ObjectKind::Directory {
             insert(&mut self.unique, event.fingerprint);
         }
@@ -183,6 +190,7 @@ pub struct Window {
     pub events_with_pid: u64,
     pub pressure: u64,
     pub destructive: u64,
+    pub changed_sizes: u64,
     #[serde(skip)]
     first: Option<(u64, i64)>,
     #[serde(skip)]
@@ -254,6 +262,7 @@ impl Ring {
             result.extension_changes += u64::from(slot.extensions);
             result.pressure += u64::from(slot.pressure);
             result.destructive += u64::from(slot.destructive);
+            result.changed_sizes += u64::from(slot.changed_sizes);
             result.known_objects += u64::from(slot.known);
             result.events_with_pid += u64::from(slot.attributed);
             if let Some(start) = slot.first
@@ -375,10 +384,21 @@ impl Model {
                 .clamp(2, broadest);
             product(ratio(burst.estimated_affected, target), distinct)
         });
-        let operation = product(
+        let limit = u64::from(policy.pressure_units);
+        let mut operation = product(
             ratio(burst.destructive, u64::from(policy.pressure_units)),
             distinct,
         );
+        let calibrated = policy.model == RiskModel::Calibrated;
+        if calibrated {
+            // Creation-heavy turnover and resizing are ambiguous. Give stronger
+            // weight to displacement of existing names without replacement.
+            let turnover = burst.removes.min(burst.creates);
+            let displacement =
+                burst.removes.saturating_sub(turnover) * 4 + turnover + burst.extension_changes * 5;
+            let resized = ratio(burst.changed_sizes, limit).min(BASIS / 3);
+            operation = product(ratio(displacement, limit * 4).max(resized), distinct);
+        }
         let raised = intensity >= BASIS / 3 || operation >= BASIS / 3;
         let context = policy.analysis != AnalysisDepth::Fast && raised;
         let duration = context.then(|| {
@@ -390,7 +410,7 @@ impl Model {
                 distinct,
             )
         });
-        let features = [
+        let mut features = [
             Some(intensity),
             breadth,
             Some(operation),
@@ -399,6 +419,13 @@ impl Model {
             duration,
             context.then_some(if other_roots > 0 { BASIS } else { 0 }),
         ];
+        if calibrated {
+            // Breadth and duration describe the same burst as intensity. Scale
+            // their contributions by displacement rather than repeating intensity.
+            features[1] = breadth.map(|breadth| product(breadth, operation));
+            features[5] = duration.map(|duration| product(duration, operation));
+            features[6] = None;
+        }
         let (score, coverage, evidence) = weight(features, policy.weights);
         let level = self.hysteresis(score, now, policy);
         if !incomplete
@@ -419,11 +446,20 @@ impl Model {
             coverage,
             policy_version: version,
             incomplete,
+            model: policy.model,
             evidence,
-            windows,
             next_analysis: policy.analysis == AnalysisDepth::Full
-                && raised
-                && score >= policy.content_score,
+                && if calibrated {
+                    burst.changed_sizes != 0
+                        || burst.extension_changes != 0
+                        || (immediate.estimated_affected
+                            >= u64::from(policy.minimum_files).div_ceil(2)
+                            && immediate.modifies > immediate.creates.saturating_mul(2))
+                        || (!incomplete && raised && score >= policy.content_score)
+                } else {
+                    raised && score >= policy.content_score
+                },
+            windows,
             contextual: context,
             onset_utc,
         }
@@ -470,6 +506,7 @@ pub struct Assessment {
     pub coverage: u8,
     pub policy_version: i64,
     pub incomplete: bool,
+    pub model: RiskModel,
     pub evidence: [Evidence; 7],
     pub windows: [Window; 5],
     pub next_analysis: bool,

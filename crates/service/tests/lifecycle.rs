@@ -11,11 +11,24 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fortress_core::{DirectoryId, MonitoringState, ProtectionProfile, ServiceState};
-use fortress_ipc::{Client, Command, DirectoryOptions, DirectoryStatus, Payload, Request};
+use fortress_ipc::{
+    AdminCommand, Client, Command, DirectoryOptions, DirectoryStatus, Password, Payload, Request,
+};
+
+#[cfg(windows)]
+#[path = "lifecycle/profile.rs"]
+mod profile;
 
 struct Fixture {
     root: PathBuf,
     endpoint: String,
+    password: Password,
+}
+
+fn fixture_password() -> Password {
+    let mut random = zeroize::Zeroizing::new([0_u8; 16]);
+    getrandom::fill(random.as_mut()).unwrap();
+    Password::new(format!("{:032x}", u128::from_le_bytes(*random)))
 }
 
 #[test]
@@ -34,7 +47,7 @@ fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() 
         .unwrap();
     }
     let service = fixture.start(true);
-    let client = Client::new(fixture.endpoint.clone());
+    let client = fixture.administrator();
     let request = |command| match client.request(command).unwrap() {
         Payload::Backup(value) | Payload::Risk(value) => value,
         response => panic!("unexpected {response:?}"),
@@ -105,6 +118,15 @@ fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() 
             .map(|item| item["id"].as_str().unwrap().parse().unwrap())
     });
     let info = risk(RiskCommand::Incident { id });
+    assert_eq!(info["recovery_review"]["automatic_recovery"], false);
+    assert_eq!(
+        risk(RiskCommand::RefuseRecovery { id })["recovery_decision"],
+        "refused"
+    );
+    assert_eq!(
+        risk(RiskCommand::Incident { id })["recovery_review"]["state"],
+        "refused"
+    );
     assert_eq!(info["policy_version"], policy_revision);
     assert_eq!(info["decision"]["prevention_available"], false);
     let versions = risk(RiskCommand::Versions {
@@ -154,6 +176,11 @@ fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() 
     );
     service.stop();
     let service = fixture.start(true);
+    let client = fixture.administrator();
+    let risk = |command| match client.request(Command::Risk(command)).unwrap() {
+        Payload::Risk(value) => value,
+        response => panic!("unexpected response {response:?}"),
+    };
     assert_eq!(risk(RiskCommand::Incident { id })["state"], "open");
     assert_eq!(
         risk(RiskCommand::Resolve {
@@ -183,7 +210,7 @@ fn recovery_ipc_checks_control_and_restores_selected_files() {
     fs::write(source.join("файл.txt"), b"archived bytes").unwrap();
     fs::write(source.join("other.txt"), b"unselected").unwrap();
     let service = fixture.start(true);
-    let client = Client::new(fixture.endpoint.clone());
+    let client = fixture.administrator();
     let request = |command| match client.request(command).unwrap() {
         Payload::Backup(value) => value,
         reply => panic!("unexpected: {reply:?}"),
@@ -269,7 +296,7 @@ fn restart_reconciles_a_killed_recovery_worker_without_publishing_staging_bytes(
     fs::create_dir(&source).unwrap();
     fs::write(source.join("large.bin"), vec![9; 2 * 1024 * 1024]).unwrap();
     let mut service = fixture.start(true);
-    let client = Client::new(fixture.endpoint.clone());
+    let client = fixture.administrator();
     let request = |command| match client.request(command).unwrap() {
         Payload::Backup(value) => value,
         reply => panic!("unexpected: {reply:?}"),
@@ -319,6 +346,27 @@ fn restart_reconciles_a_killed_recovery_worker_without_publishing_staging_bytes(
 }
 
 impl Fixture {
+    fn administrator(&self) -> Client {
+        let mut client = Client::new(self.endpoint.clone());
+        if let Payload::Admin(value) = client
+            .request(Command::Admin(AdminCommand::Status))
+            .unwrap()
+            && value["enrolled"] == false
+        {
+            client
+                .request(Command::Admin(AdminCommand::Enroll(self.password.clone())))
+                .unwrap();
+        }
+        let Payload::Session(token) = client
+            .request(Command::Admin(AdminCommand::Login(self.password.clone())))
+            .unwrap()
+        else {
+            panic!("missing session")
+        };
+        client.set_session(token);
+        client
+    }
+
     fn new() -> Self {
         let id = DirectoryId::new();
         let root = std::env::temp_dir().join(format!("fortress-v2-{id}"));
@@ -327,7 +375,11 @@ impl Fixture {
         let endpoint = format!("test-{id}");
         #[cfg(target_os = "linux")]
         let endpoint = root.join("ipc.sock").to_str().unwrap().to_owned();
-        Self { root, endpoint }
+        Self {
+            root,
+            endpoint,
+            password: fixture_password(),
+        }
     }
 
     fn start(&self, allow_owner: bool) -> Service {
@@ -451,7 +503,6 @@ fn watching(client: &Client, id: DirectoryId) {
 #[test]
 fn directories_are_independent_persist_and_recover_after_unavailability() {
     let fixture = Fixture::new();
-    let client = Client::new(fixture.endpoint.clone());
     let first = fixture
         .root
         .join("long-".repeat(13))
@@ -463,6 +514,7 @@ fn directories_are_independent_persist_and_recover_after_unavailability() {
     fs::create_dir_all(&first).unwrap();
     fs::create_dir(&second).unwrap();
     let mut service = fixture.start(true);
+    let client = fixture.administrator();
     let a = add(&client, &first, true, vec!["ignored".into()]);
     let b = add(&client, &second, false, Vec::new());
     watching(&client, a);
@@ -557,6 +609,7 @@ fn directories_are_independent_persist_and_recover_after_unavailability() {
     );
     service.stop();
     service = fixture.start(true);
+    let client = fixture.administrator();
     assert_eq!(details(&client, a).summary.state, MonitoringState::Paused);
     watching(&client, b);
     assert_eq!(
@@ -694,7 +747,7 @@ fn links_are_not_traversed_and_cannot_be_configured_as_roots() {
         assert!(status.success(), "unable to create a fixture junction");
     }
     let service = fixture.start(true);
-    let client = Client::new(fixture.endpoint.clone());
+    let client = fixture.administrator();
     let id = add(&client, &first, true, Vec::new());
     watching(&client, id);
     assert_eq!(details(&client, id).indexed_entries, 1);
@@ -724,7 +777,7 @@ fn backup_ipc_preserves_authority_queries_during_jobs_and_joins_on_stop() {
     let source = fixture.root.join("source-backup");
     fs::create_dir(&source).unwrap();
     let mut service = fixture.start(true);
-    let client = Client::new(fixture.endpoint.clone());
+    let client = fixture.administrator();
     let backup = |command| match client.request(Command::Backup(command)).unwrap() {
         Payload::Backup(value) => value,
         other => panic!("unexpected reply {other:?}"),
@@ -779,6 +832,18 @@ fn backup_ipc_preserves_authority_queries_during_jobs_and_joins_on_stop() {
     service.stop();
     service = fixture.start(true);
     assert_eq!(
+        client
+            .request(Command::Admin(AdminCommand::Logout))
+            .unwrap_err()
+            .code,
+        "ADMIN_SESSION_INVALID"
+    );
+    let client = fixture.administrator();
+    let backup = |command| match client.request(Command::Backup(command)).unwrap() {
+        Payload::Backup(value) => value,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    assert_eq!(
         backup(BackupCommand::Job { id: job })["state"],
         "interrupted"
     );
@@ -818,5 +883,170 @@ fn backup_ipc_preserves_authority_queries_during_jobs_and_joins_on_stop() {
             })
             .then_some(())
     });
+    service.stop();
+}
+
+#[test]
+fn administrative_password_change_revokes_token_and_denials_are_audited() {
+    let fixture = Fixture::new();
+    let service = fixture.start(true);
+    let mut client = fixture.administrator();
+    let unprivileged = Client::new(fixture.endpoint.clone());
+    assert_eq!(
+        unprivileged
+            .request(Command::Admin(AdminCommand::SetIdle { seconds: 120 }))
+            .unwrap_err()
+            .code,
+        "ADMIN_SESSION_REQUIRED"
+    );
+    let replacement = fixture_password();
+    assert_eq!(
+        client
+            .request(Command::Admin(AdminCommand::Change(replacement.clone())))
+            .unwrap(),
+        Payload::Done
+    );
+    assert_eq!(
+        client
+            .request(Command::Admin(AdminCommand::Logout))
+            .unwrap_err()
+            .code,
+        "ADMIN_SESSION_INVALID"
+    );
+    let Payload::Session(session) = client
+        .request(Command::Admin(AdminCommand::Login(replacement.clone())))
+        .unwrap()
+    else {
+        panic!("missing new session")
+    };
+    client.set_session(session);
+    assert_eq!(
+        client
+            .request(Command::Admin(AdminCommand::Logout))
+            .unwrap(),
+        Payload::Done
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            client
+                .request(Command::Admin(AdminCommand::Login(Password::new(
+                    "bad".into()
+                ))))
+                .unwrap_err()
+                .code,
+            "ADMIN_LOGIN_DENIED"
+        );
+    }
+    assert_eq!(
+        client
+            .request(Command::Admin(AdminCommand::Login(replacement.clone())))
+            .unwrap_err()
+            .code,
+        "ADMIN_RATE_LIMITED"
+    );
+    let log = fs::read_to_string(fixture.root.join("state/logs/service.log")).unwrap();
+    assert!(log.contains("ADMIN_SESSION_REQUIRED") && log.contains("ADMIN_PASSWORD_CHANGED"));
+    assert!(!log.contains(std::str::from_utf8(replacement.bytes()).unwrap()));
+    service.stop();
+}
+
+#[test]
+fn maintenance_and_trust_are_scoped_and_integrity_failure_degrades_management() {
+    use fortress_ipc::TrustedOperation;
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("scope");
+    fs::create_dir(&source).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let directory = add(&client, &source, false, Vec::new());
+    watching(&client, directory);
+    let request = |action| client.request(Command::Admin(action)).unwrap();
+    assert_eq!(
+        request(AdminCommand::Maintenance {
+            directory,
+            seconds: 30
+        }),
+        Payload::Done
+    );
+    let Payload::Admin(status) = request(AdminCommand::Status) else {
+        panic!("missing admin status")
+    };
+    assert_eq!(status["maintenance"][0]["directory"], directory.to_string());
+    fs::write(source.join("audit.txt"), b"fixture").unwrap();
+    until(Duration::from_secs(4), || {
+        (details(&client, directory).counters.created > 0).then_some(())
+    });
+    assert_eq!(
+        request(AdminCommand::EndMaintenance { directory }),
+        Payload::Done
+    );
+
+    let path = fixture.root.join("synthetic-program.exe");
+    fs::write(&path, b"bytes for an executable identity test").unwrap();
+    let Payload::Admin(grant) = request(AdminCommand::Trust {
+        directory,
+        executable: path.to_str().unwrap().to_owned(),
+        operation: TrustedOperation::Modify,
+        seconds: 60,
+    }) else {
+        panic!("missing trust record")
+    };
+    let id = grant["id"].as_str().unwrap().parse().unwrap();
+    let Payload::Admin(verified) = request(AdminCommand::VerifyTrust { id }) else {
+        panic!("missing verification")
+    };
+    assert_eq!(verified["identity_verified"], true);
+    assert_eq!(verified["effective"], false);
+    fs::write(&path, b"changed bytes").unwrap();
+    let Payload::Admin(verified) = request(AdminCommand::VerifyTrust { id }) else {
+        panic!("missing verification")
+    };
+    assert_eq!(verified["identity_verified"], false);
+    service.stop();
+
+    fs::write(
+        fixture.root.join("state/admin/service.sha256"),
+        b"malformed",
+    )
+    .unwrap();
+    let service = fixture.start(true);
+    let Payload::ProtectionCapabilities(capabilities) =
+        client.request(Command::ProtectionCapabilities).unwrap()
+    else {
+        panic!("missing capabilities")
+    };
+    assert_eq!(capabilities.executable_integrity, "failed");
+    assert!(capabilities.preventive_operations.is_empty() && !capabilities.automatic_recovery);
+    assert_eq!(
+        client
+            .request(Command::Pause { id: directory })
+            .unwrap_err()
+            .code,
+        "MANAGEMENT_UNAVAILABLE"
+    );
+    watching(&client, directory);
+    service.stop();
+
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(env!("CARGO_BIN_EXE_fortress-service")).unwrap();
+    let hash = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    fs::write(fixture.root.join("state/admin/service.sha256"), hash).unwrap();
+    let service = fixture.start(true);
+    let Payload::ProtectionCapabilities(capabilities) =
+        client.request(Command::ProtectionCapabilities).unwrap()
+    else {
+        panic!("missing capabilities")
+    };
+    assert_eq!(
+        capabilities.executable_integrity,
+        "verified",
+        "{}",
+        fs::read_to_string(fixture.root.join("stderr.log")).unwrap()
+    );
+    assert!(capabilities.administrative_auth_available);
     service.stop();
 }

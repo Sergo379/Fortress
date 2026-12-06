@@ -1,0 +1,53 @@
+[Version]
+Signature = "$WINDOWS NT$"
+Class = ActivityMonitor
+ClassGuid = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider = %Provider%
+CatalogFile = FortressAudit.cat
+DriverVer = 12/06/2026,0.6.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+Fortress.Files = 13
+
+[DefaultInstall.NTamd64]
+CopyFiles = Fortress.Files
+
+[DefaultInstall.NTamd64.Services]
+AddService = FortressAudit,0x00000002,Fortress.Service
+
+[Fortress.Service]
+DisplayName = %Display%
+ServiceBinary = %13%\FortressAudit.sys
+Dependencies = FltMgr
+ServiceType = 2
+StartType = 3
+ErrorControl = 1
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg = @INSTANCE_REGISTRY@
+
+[Fortress.Instances]
+HKR,"Instances","DefaultInstance",0,%Instance%
+HKR,"Instances\%Instance%","Altitude",0,"@ASSIGNED_ALTITUDE@"
+HKR,"Instances\%Instance%","Flags",0x00010001,1
+
+[Fortress.ParametersInstances]
+HKR,"Parameters","SupportedFeatures",0x00010001,3
+HKR,"Parameters\Instances","DefaultInstance",0,%Instance%
+HKR,"Parameters\Instances\%Instance%","Altitude",0,"@ASSIGNED_ALTITUDE@"
+HKR,"Parameters\Instances\%Instance%","Flags",0x00010001,1
+
+[Fortress.Files]
+FortressAudit.sys
+
+[SourceDisksFiles]
+FortressAudit.sys = 1,,
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[Strings]
+Provider = "Fortress"
+Display = "Fortress audit minifilter"
+Instance = "Fortress audit instance"
+Disk = "Fortress audit package"

@@ -4,10 +4,11 @@ use std::thread;
 
 use fortress_core::{DirectoryId, MonitoringState, PlatformAdapter, ServiceState};
 use fortress_ipc::{
-    Command, Counters, Diagnostics, DirectoryStatus, DirectorySummary, Listener, PRODUCT_VERSION,
-    Payload, ReplyError, ServiceStatus,
+    AdminCommand, Command, Counters, Diagnostics, DirectoryStatus, DirectorySummary, Listener,
+    PRODUCT_VERSION, Payload, ProtectionCapabilities, ReplyError, ServiceStatus,
 };
 
+use crate::admin::Admin;
 use crate::backup::{self, Backup};
 use crate::queue::{self, Queue};
 use crate::risk::Risk;
@@ -24,6 +25,35 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         journal.write("ERROR", &error.code, None, error.os_error);
         io::Error::other(error)
     })?;
+    let admin = match Admin::open(store.root()) {
+        Ok(admin) => Some(admin),
+        Err(error) => {
+            journal.write(
+                "ERROR",
+                "ADMIN_STORAGE_UNAVAILABLE",
+                None,
+                error.raw_os_error(),
+            );
+            None
+        }
+    };
+    let admin_available = admin.is_some();
+    let integrity = match crate::integrity::check(store.root()) {
+        Ok(true) => "verified",
+        Ok(false) => "unprovisioned",
+        Err(error) => {
+            journal.write(
+                "ERROR",
+                "SERVICE_INTEGRITY_CHECK_FAILED",
+                None,
+                error.raw_os_error(),
+            );
+            eprintln!("SERVICE_INTEGRITY_CHECK_FAILED: {error}");
+            "failed"
+        }
+    };
+    let management_available = admin_available && integrity != "failed";
+    let admin = Mutex::new(admin);
     backup::validate_location(&options.storage, &settings.directories)?;
     let backup = match Backup::open(&options.storage, &settings.directories, &stop) {
         Ok(backup) => Some(Arc::new(backup)),
@@ -45,7 +75,15 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
     );
     let manager = Mutex::new(Manager {
         phase: ServiceState::Starting,
-        last_error: None,
+        last_error: if !admin_available {
+            Some(ReplyError::code("ADMIN_STORAGE_UNAVAILABLE"))
+        } else if !management_available {
+            Some(ReplyError::code("SERVICE_INTEGRITY_CHECK_FAILED"))
+        } else {
+            None
+        },
+        admin_available: management_available,
+        integrity,
         settings,
         store,
         queue: queue.clone(),
@@ -107,15 +145,50 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             let stage = &backup;
             let root = &state_root;
             let risk = &risk;
+            let admin = &admin;
+            let journal = &journal;
             servers.push(scope.spawn(move || {
                 let _wake_on_panic = WakeOnPanic(stop);
-                let result = listener.run(|command, owner| match command {
-                    Command::Recovery(command) => stage
-                        .as_ref()
-                        .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
-                        .recovery_command(command, owner, root),
-                    Command::Risk(command) => risk.handle(command),
-                    other => state.lock().expect("service state lock").handle(other),
+                let result = listener.run(|command, session, peer| {
+                    if !management_available && command.requires_admin() {
+                        journal.write("WARN", "MANAGEMENT_UNAVAILABLE", None, None);
+                        return Err(ReplyError::code("MANAGEMENT_UNAVAILABLE"));
+                    }
+                    if command.requires_admin() || matches!(command, Command::Admin(_)) {
+                        let mut auth = admin.lock().expect("administrative state");
+                        let auth = auth
+                            .as_mut()
+                            .ok_or_else(|| ReplyError::code("ADMIN_STORAGE_UNAVAILABLE"))?;
+                        if command.requires_admin() {
+                            auth.authorize(
+                                peer.identity,
+                                session.as_ref(),
+                                std::time::Instant::now(),
+                            )
+                            .inspect_err(|error| {
+                                journal.write("WARN", &error.code, None, None);
+                            })?;
+                        }
+                        if let Command::Admin(command) = command {
+                            if let AdminCommand::Maintenance { directory, .. }
+                            | AdminCommand::Trust { directory, .. } = &command
+                            {
+                                state
+                                    .lock()
+                                    .expect("service state lock")
+                                    .index(*directory)?;
+                            }
+                            return auth.handle(command, peer, session.as_ref(), journal);
+                        }
+                    }
+                    match command {
+                        Command::Recovery(command) => stage
+                            .as_ref()
+                            .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
+                            .recovery_command(command, peer.service_account, root),
+                        Command::Risk(command) => risk.handle(command),
+                        other => state.lock().expect("service state lock").handle(other),
+                    }
                 });
                 if let Err(error) = &result {
                     let mut manager = state.lock().expect("service state lock");
@@ -245,6 +318,8 @@ impl Entry {
 struct Manager {
     phase: ServiceState,
     last_error: Option<ReplyError>,
+    admin_available: bool,
+    integrity: &'static str,
     settings: Settings,
     store: Store,
     queue: Arc<Queue>,
@@ -257,7 +332,7 @@ struct Manager {
 
 impl Manager {
     fn status(&self) -> ServiceStatus {
-        let mut degraded = false;
+        let mut degraded = !self.admin_available || self.backup.is_none();
         let mut active_count = 0;
         for entry in &self.entries {
             match entry.health.lock().expect("directory health lock").state {
@@ -374,12 +449,42 @@ impl Manager {
                 self.entries[self.index(id)?].details(),
             ))),
             Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
+            Command::ProtectionCapabilities => {
+                Ok(Payload::ProtectionCapabilities(ProtectionCapabilities {
+                    platform: std::env::consts::OS.to_owned(),
+                    monitoring: NativeAdapter.capabilities().file_notifications,
+                    process_attribution: NativeAdapter.capabilities().process_attribution,
+                    preventive_operations: Vec::new(),
+                    audit_backend: if cfg!(windows) {
+                        "read_directory_changes"
+                    } else {
+                        "inotify"
+                    }
+                    .into(),
+                    audit_backend_active: self.status().active_count > 0,
+                    kernel_backend: if cfg!(windows) {
+                        "windows_minifilter"
+                    } else {
+                        "fanotify"
+                    }
+                    .into(),
+                    kernel_backend_connected: false,
+                    vault_available: self.backup.is_some(),
+                    recovery_available: self.backup.is_some(),
+                    administrative_auth_available: self.admin_available,
+                    executable_integrity: self.integrity.into(),
+                    response_mode: "audit".into(),
+                    automatic_recovery: false,
+                }))
+            }
             Command::Backup(command) => self
                 .backup
                 .as_ref()
                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                 .handle(command),
-            Command::Recovery(_) | Command::Risk(_) => Err(ReplyError::code("INVALID_REQUEST")),
+            Command::Recovery(_) | Command::Risk(_) | Command::Admin(_) => {
+                Err(ReplyError::code("INVALID_REQUEST"))
+            }
             Command::Add(mut options) => {
                 if self.entries.len() >= MAX_DIRECTORIES {
                     return Err(ReplyError::code("DIRECTORY_LIMIT"));

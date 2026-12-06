@@ -17,6 +17,9 @@ pub fn parse(group: &str, command: &str, args: &[String]) -> Parse<RiskCommand> 
             })
         }
         ("incidents", "info", [id]) => Ok(RiskCommand::Incident { id: typed(id)? }),
+        ("incidents", "refuse-recovery", [id]) => {
+            Ok(RiskCommand::RefuseRecovery { id: typed(id)? })
+        }
         ("incidents", "history", [id, rest @ ..]) => Ok(RiskCommand::History {
             id: typed(id)?,
             page: page(rest)?,

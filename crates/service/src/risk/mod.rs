@@ -422,6 +422,10 @@ impl Risk {
                         self.signals.refresh();
                         Ok(json!({"id":id,"state":"resolved"}))
                     }
+                    RiskCommand::RefuseRecovery { id } => {
+                        repository::refuse_recovery(&conn, id, now())?;
+                        Ok(json!({"id":id,"recovery_decision":"refused"}))
+                    }
                     RiskCommand::Policies(page) => repository::policies(&conn, &page),
                     RiskCommand::Policy { directory } => {
                         let (revision, policy) = repository::effective(&conn, directory)?;

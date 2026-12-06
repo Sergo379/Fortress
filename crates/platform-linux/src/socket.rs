@@ -70,6 +70,10 @@ pub struct Connection {
 }
 
 impl Connection {
+    pub fn extend_deadline(&mut self, timeout: Duration) {
+        self.deadline = Instant::now() + timeout;
+    }
+
     fn new(stream: UnixStream, timeout: Duration) -> Self {
         Self {
             stream,
@@ -123,6 +127,45 @@ impl Connection {
     }
 
     pub fn peer_uid(&self) -> io::Result<u32> {
+        Ok(self.credentials()?.uid)
+    }
+
+    pub fn client_identity(&self) -> io::Result<([u32; 3], u32, u64)> {
+        let peer = self.credentials()?;
+        let pid = u32::try_from(peer.pid).map_err(io::Error::other)?;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        // The comm field is parenthesized and may itself contain spaces or ')'.
+        let started = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+            .and_then(|value| value.parse().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(([peer.uid, peer.gid, 0], pid, started))
+    }
+
+    pub fn verify_server(&self, path: &Path) -> io::Result<()> {
+        let uid = self.peer_uid()?;
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let metadata = fs::symlink_metadata(parent)?;
+        let socket = fs::symlink_metadata(path)?;
+        use std::os::unix::fs::FileTypeExt;
+        let system = path == Path::new("/run/fortress/fortress.sock")
+            && fs::symlink_metadata("/run")
+                .is_ok_and(|run| run.is_dir() && run.uid() == 0 && run.mode() & 0o022 == 0);
+        if metadata.is_dir()
+            && metadata.uid() == uid
+            && metadata.mode() & 0o022 == 0
+            && socket.file_type().is_socket()
+            && socket.uid() == uid
+            && (system || uid == current_uid())
+        {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    fn credentials(&self) -> io::Result<libc::ucred> {
         let mut credentials = libc::ucred {
             pid: 0,
             uid: 0,
@@ -145,7 +188,7 @@ impl Connection {
         if length as usize != size_of::<libc::ucred>() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(credentials.uid)
+        Ok(credentials)
     }
 
     fn remaining(&self) -> io::Result<Duration> {

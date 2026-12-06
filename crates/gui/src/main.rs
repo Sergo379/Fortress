@@ -7,6 +7,7 @@ slint::slint! {
         in property <string> version;
         in property <string> connection-code;
         in property <string> service-status: "Connecting to service";
+        in property <string> protection-status;
         title: "Fortress";
         preferred-width: 460px;
         preferred-height: 230px;
@@ -32,6 +33,11 @@ slint::slint! {
                 color: #34445b;
                 font-size: 13px;
             }
+            Text {
+                text: root.protection-status;
+                color: #34445b;
+                font-size: 13px;
+            }
         }
     }
 }
@@ -41,9 +47,11 @@ fn main() -> Result<(), slint::PlatformError> {
     window.set_version(fortress_ipc::PRODUCT_VERSION.into());
     let weak = window.as_weak();
     std::thread::spawn(move || {
-        let result = fortress_ipc::Client::from_env().request(fortress_ipc::Command::Status);
+        use fortress_ipc::{Client, Command, Payload};
+        let client = Client::from_env();
+        let result = client.request(Command::Status);
         let (state, code) = match result {
-            Ok(fortress_ipc::Payload::Status(status)) => (
+            Ok(Payload::Status(status)) => (
                 format!(
                     "Service {:?} · {} active",
                     status.state, status.active_count
@@ -56,9 +64,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 "INVALID_RESPONSE".to_owned(),
             ),
         };
+        let protection = match client.request(Command::ProtectionCapabilities) {
+            Ok(Payload::ProtectionCapabilities(features)) => format!(
+                "{} mode · {}",
+                features.response_mode,
+                if features.kernel_backend_connected {
+                    "Kernel backend connected"
+                } else {
+                    "Kernel backend disconnected"
+                }
+            ),
+            _ => String::new(),
+        };
         let _ = weak.upgrade_in_event_loop(move |window| {
             window.set_service_status(state.into());
             window.set_connection_code(code.into());
+            window.set_protection_status(protection.into());
         });
     });
     window.run()

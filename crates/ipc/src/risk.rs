@@ -35,6 +35,9 @@ pub enum RiskCommand {
         id: IncidentId,
         outcome: ReviewOutcome,
     },
+    RefuseRecovery {
+        id: IncidentId,
+    },
     Policies(Page),
     Policy {
         directory: Option<DirectoryId>,
@@ -48,7 +51,10 @@ pub enum RiskCommand {
 
 impl RiskCommand {
     pub const fn mutates(&self) -> bool {
-        matches!(self, Self::Resolve { .. } | Self::Update { .. })
+        matches!(
+            self,
+            Self::Resolve { .. } | Self::RefuseRecovery { .. } | Self::Update { .. }
+        )
     }
 }
 
@@ -67,9 +73,18 @@ pub enum AnalysisDepth {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskModel {
+    #[default]
+    Legacy,
+    Calibrated,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectionPolicy {
+    pub model: RiskModel,
     /// Intensity, breadth, operation impact, content, context, duration, cross-root.
     pub weights: [u8; 7],
     pub thresholds: [u8; 3],
@@ -109,7 +124,7 @@ pub enum DefaultResponse {
 impl Default for RecoveryAdvice {
     fn default() -> Self {
         Self {
-            wait_seconds: 300,
+            wait_seconds: 60,
             minimum_score: 80,
             default_action: DefaultResponse::AwaitDecision,
             require_candidate: true,
@@ -122,7 +137,8 @@ impl Default for RecoveryAdvice {
 impl Default for DetectionPolicy {
     fn default() -> Self {
         Self {
-            weights: [20, 15, 20, 20, 10, 10, 5],
+            model: RiskModel::Calibrated,
+            weights: [8, 8, 52, 24, 3, 5, 0],
             thresholds: [30, 60, 80],
             windows_seconds: [1, 10, 60, 900, 86_400],
             hysteresis_points: 5,
@@ -143,6 +159,18 @@ impl Default for DetectionPolicy {
 }
 
 impl DetectionPolicy {
+    pub fn legacy() -> Self {
+        Self {
+            model: RiskModel::Legacy,
+            weights: [20, 15, 20, 20, 10, 10, 5],
+            response: RecoveryAdvice {
+                wait_seconds: 300,
+                ..RecoveryAdvice::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.weights
             .iter()

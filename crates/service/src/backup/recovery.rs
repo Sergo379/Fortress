@@ -100,13 +100,21 @@ impl Backup {
                 let job = planner::plan(&mut conn, &self.store, &roots, state_root, request)?;
                 status(&conn, &job, &Page::default())
             }
-            RecoveryCommand::Start { plan } => {
+            RecoveryCommand::Start { plan } | RecoveryCommand::StartForIncident { plan, .. } => {
                 let id = plan.to_string();
-                let conn = db::open(&self.store.root, false)?;
-                if conn.execute("UPDATE recovery_jobs SET state='pending' WHERE id=?1 AND state='planned' AND created>=?2",
-                    params![id, now()-planner::PLAN_MS]).map_err(sql)? != 1 {
+                let mut conn = db::open(&self.store.root, false)?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                let started = now();
+                if tx.execute("UPDATE recovery_jobs SET state='pending' WHERE id=?1 AND state='planned' AND created>=?2",
+                    params![id, started-planner::PLAN_MS]).map_err(sql)? != 1 {
                     return Err(io::ErrorKind::NotFound.into());
                 }
+                if let RecoveryCommand::StartForIncident { incident, .. } = command {
+                    crate::risk::repository::approve_recovery(&tx, incident, &id, started)?;
+                }
+                tx.commit().map_err(sql)?;
                 self.recovery.notify();
                 Ok(json!({"job":plan}))
             }

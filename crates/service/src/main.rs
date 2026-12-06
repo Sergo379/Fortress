@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod admin;
 mod backup;
+mod integrity;
 mod journal;
 mod queue;
 mod risk;
@@ -56,6 +58,11 @@ fn main_result() -> io::Result<()> {
                 "Usage: fortress-service run [--state-dir ABSOLUTE_PATH] [--storage-dir ABSOLUTE_PATH] [--endpoint NAME] [--owner-control] [--stop-on-eof]"
             );
             println!("       fortress-service --status | --version | --watch ABSOLUTE_PATH");
+            println!("       fortress-service admin reset ABSOLUTE_STATE_PATH");
+            println!("       fortress-service integrity pin ABSOLUTE_STATE_PATH EXPECTED_SHA256");
+            println!(
+                "       fortress-service keys export|import VAULT_PATH CONTAINER_PATH STATE_DIR"
+            );
             #[cfg(windows)]
             println!(
                 "       fortress-service --service [--state-dir ABSOLUTE_PATH] [--storage-dir ABSOLUTE_PATH]"
@@ -63,12 +70,40 @@ fn main_result() -> io::Result<()> {
             Ok(())
         }
         [flag, root] if flag == "--watch" => legacy_watch(root.into()),
-        [command, operation, vault, envelope] if command == "keys" => {
+        [command, operation, state] if command == "admin" && operation == "reset" => {
+            admin::reset(Path::new(state))
+        }
+        [command, action, state, digest] if command == "integrity" && action == "pin" => {
+            integrity::pin(
+                Path::new(state),
+                digest.to_str().ok_or_else(invalid_arguments)?,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        [command, root, arguments @ ..] if command == "fanotify-lab" => {
+            let test_file = match arguments {
+                [] => None,
+                [flag, name] if flag == "--deny-open-for-30s" => Some((
+                    name.to_str().ok_or_else(invalid_arguments)?,
+                    std::time::Duration::from_secs(30),
+                )),
+                _ => return Err(invalid_arguments()),
+            };
+            let stop = Stop::new()?;
+            let signal = stop.clone();
+            ctrlc::set_handler(move || signal.signal()).map_err(io::Error::other)?;
+            let audit = fortress_platform_linux::fanotify::Audit::open(Path::new(root), test_file)?;
+            println!("FANOTIFY_LAB_READY");
+            println!("{:?}", audit.run(&stop)?);
+            Ok(())
+        }
+        [command, operation, vault, envelope, state] if command == "keys" => {
             let export = match operation.to_str() {
                 Some("export") => true,
                 Some("import") => false,
                 _ => return Err(invalid_arguments()),
             };
+            let _guard = admin::authenticate_offline(Path::new(state))?;
             backup::key_recovery::console(export, Path::new(vault), Path::new(envelope))
         }
         [command, args @ ..] if command == "run" => {
