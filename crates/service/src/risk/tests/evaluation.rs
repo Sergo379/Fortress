@@ -3,6 +3,9 @@ use fortress_ipc::{AnalysisDepth, DetectionPolicy, RiskModel};
 use serde_json::{Value, json};
 
 use super::{AssessmentInput, DirectoryId, FileOperation, Model, content, event, png};
+use crate::risk::model::Observation;
+
+mod holdout_v3;
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -254,17 +257,12 @@ fn trace(case: &Case, tier: AnalysisDepth, minimum: u16) -> Value {
 }
 
 fn replay(case: &Case, policy: DetectionPolicy) -> Value {
+    historical_trace(case, &policy, 500)
+}
+
+fn historical_trace(case: &Case, policy: &DetectionPolicy, quiet_ms: u64) -> Value {
     let Case(name, positive, shape, count) = *case;
-    let base = DirectoryId::new();
-    let second = DirectoryId::new();
-    let mut roots = [Model::new(&policy), Model::new(&policy)];
     let mut queue = Vec::new();
-    let mut content_bytes = 0_u32;
-    let mut context = [false; 2];
-    let mut sampled = [None; 2];
-    let mut available = [false; 2];
-    let mut detection = None;
-    let mut best = 0;
     for index in 0..u64::from(count) {
         let root =
             usize::from(matches!(shape, Parallel | CrossRoot | QuietCrossRoot) && index % 2 == 1);
@@ -345,12 +343,77 @@ fn replay(case: &Case, policy: DetectionPolicy) -> Value {
             matches!(shape, ExtensionMigration | RenameAndCorrupt) && op == FileOperation::Rename;
         event.moved = matches!(shape, StandardMoves | NestedRelocation);
         event.attributed = matches!(shape, AttributedRemoval);
+        event.truncated = matches!(shape, ShortWrite);
         if matches!(shape, DirectoryRemoval | NestedRelocation) {
             event.object = fortress_core::ObjectKind::Directory;
         }
         queue.push((tick, root, event));
     }
-    let end = queue.last().map_or(0, |(tick, _, _)| *tick) + 500;
+    let population = match shape {
+        SmallFolder => 14,
+        LargePopulation => 8000,
+        _ => 185,
+    };
+    evaluate(
+        &Trace {
+            name,
+            positive,
+            queue,
+            population: [population; 2],
+            gap: matches!(shape, MissingTelemetry),
+        },
+        policy,
+        quiet_ms,
+        || match shape {
+            BadHeader | TinyBadHeader | RepeatedCorruption | RenameAndCorrupt | SameSizeCorrupt => {
+                content::analyze("png", b"synthetic invalid header", true, Some(&png()))
+            }
+            BrokenArchive => content::analyze(
+                "zip",
+                b"synthetic invalid header",
+                true,
+                Some(b"PK\x05\x06"),
+            ),
+            Image | KnownImageHeaders | FormatRecovery => {
+                content::analyze("png", &png(), true, None)
+            }
+            UnreadableContent => content::analyze("unknown", &[], false, None),
+            _ => content::analyze("text", b"generated ordinary text fixture", true, None),
+        },
+    )
+}
+
+struct Trace<'a> {
+    name: &'a str,
+    positive: bool,
+    queue: Vec<(u64, usize, Observation)>,
+    population: [u64; 2],
+    gap: bool,
+}
+
+fn evaluate(
+    trace: &Trace<'_>,
+    policy: &DetectionPolicy,
+    quiet_ms: u64,
+    sample: impl Fn() -> content::Report,
+) -> Value {
+    let Trace {
+        name,
+        positive,
+        queue,
+        population,
+        gap,
+    } = trace;
+    let ids = [DirectoryId::new(), DirectoryId::new()];
+    let mut roots = [Model::new(policy), Model::new(policy)];
+    let mut content_bytes = 0_u32;
+    let mut context = [false; 2];
+    let mut sampled = [None; 2];
+    let mut available = [false; 2];
+    let mut detection = None;
+    let mut best = 0;
+    let mut reasons = [None; 4];
+    let end = queue.last().map_or(0, |(tick, _, _)| *tick) + quiet_ms;
     let mut current = 0;
     let mut evaluations = 0;
     for tick in (0..=end).step_by(125) {
@@ -364,65 +427,52 @@ fn replay(case: &Case, policy: DetectionPolicy) -> Value {
         }
         for root in 0..2 {
             let assessed = roots[root].assess(AssessmentInput {
-                directory: [base, second][root],
+                directory: ids[root],
                 now: tick,
                 utc: tick as i64,
-                population: Some(match shape {
-                    SmallFolder => 14,
-                    LargePopulation => 8000,
-                    _ => 185,
-                }),
-                incomplete: matches!(shape, MissingTelemetry),
+                population: Some(population[root]),
+                incomplete: *gap,
                 other_roots: usize::from(context[1 - root]),
                 content: sampled[root],
-                policy: &policy,
+                policy,
                 version: 1,
                 incident: false,
             });
             evaluations += 1;
             context[root] = assessed.contextual;
             best = best.max(assessed.score);
-            if assessed.score >= policy.thresholds[0] {
+            let crossed = if policy.model == RiskModel::Sequential {
+                assessed.incident_candidate
+            } else {
+                assessed.score >= policy.thresholds[0]
+            };
+            if crossed && detection.is_none() {
                 detection.get_or_insert(tick);
+                reasons = assessed.incident_signals;
             }
             if assessed.next_analysis && sampled[root].is_none() && available[root] {
-                let report = match shape {
-                    BadHeader | TinyBadHeader => {
-                        content::analyze("png", b"synthetic invalid header", true, Some(&png()))
-                    }
-                    RepeatedCorruption | RenameAndCorrupt | SameSizeCorrupt => {
-                        content::analyze("png", b"synthetic invalid header", true, Some(&png()))
-                    }
-                    BrokenArchive => content::analyze(
-                        "zip",
-                        b"synthetic invalid header",
-                        true,
-                        Some(b"PK\x05\x06"),
-                    ),
-                    Image | KnownImageHeaders | FormatRecovery => {
-                        content::analyze("png", &png(), true, None)
-                    }
-                    UnreadableContent => content::analyze("unknown", &[], false, None),
-                    _ => content::analyze("text", b"generated ordinary text fixture", true, None),
-                };
+                let report = sample();
                 content_bytes += report.bytes as u32;
                 sampled[root] = report.feature_bp;
             }
         }
     }
     json!({"case":name,"positive":positive,"detected":detection.is_some(),"peak":best,"delay_ms":detection,
-        "sample_bytes":content_bytes,"evaluations":evaluations})
+        "sample_bytes":content_bytes,"evaluations":evaluations,"signals":reasons})
 }
 
 fn metrics(cases: &[Case], tier: AnalysisDepth, minimum: u16) -> Value {
-    summarize(cases, tier, minimum, |case| trace(case, tier, minimum))
+    summarize(cases, &DetectionPolicy::legacy(), tier, minimum, |case| {
+        trace(case, tier, minimum)
+    })
 }
 
-fn summarize(
-    cases: &[Case],
+fn summarize<T>(
+    cases: &[T],
+    policy: &DetectionPolicy,
     tier: AnalysisDepth,
     minimum: u16,
-    evaluate: impl Fn(&Case) -> Value,
+    evaluate: impl Fn(&T) -> Value,
 ) -> Value {
     let began = std::time::Instant::now();
     let rows = cases.iter().map(evaluate).collect::<Vec<_>>();
@@ -457,30 +507,95 @@ fn summarize(
         "precision":fraction(tp,tp+fp),"recall":fraction(tp,tp+fn_),"f1":fraction(2*tp,2*tp+fp+fn_),
         "fpr":fraction(fp,fp+tn),"fnr":fraction(fn_,fn_+tp),"tp_delay_median_ms":delay,
         "tp_delay_max_ms":detection_delays.last(),"sample_bytes":samples,"wall_us":began.elapsed().as_micros() as u64,
-        "ring_bytes_two_roots":2*Model::memory_bytes(),"cases":rows})
+        "ring_bytes_two_roots":2*Model::memory_bytes(policy.model),"cases":rows})
 }
 
 #[test]
 #[ignore = "replay in release and record results without tuning on the final set"]
 fn detection_study_v2() {
     let evaluate = |cases: &[Case], policy: &DetectionPolicy| {
-        summarize(cases, policy.analysis, policy.minimum_files, |case| {
-            replay(case, policy.clone())
-        })
+        summarize(
+            cases,
+            policy,
+            policy.analysis,
+            policy.minimum_files,
+            |case| replay(case, policy.clone()),
+        )
     };
     let compare = |cases: &[Case]| {
         json!({
             "legacy": evaluate(cases, &DetectionPolicy::legacy()),
-            "calibrated": evaluate(cases, &DetectionPolicy::default())
+            "calibrated": evaluate(cases, &DetectionPolicy::calibrated())
         })
     };
-    assert_eq!(DetectionPolicy::default().model, RiskModel::Calibrated);
     println!(
         "EVALUATION_V2_JSON={}",
         json!({
             "original_calibration":compare(CALIBRATION), "calibration":compare(CALIBRATION_V2),
             "validation":compare(VALIDATION_V2), "final":compare(FINAL_V2), "regression_stage5":compare(HOLDOUT),
             "distinct_named_scenarios":CALIBRATION.len()+CALIBRATION_V2.len()+VALIDATION_V2.len()+FINAL_V2.len()+HOLDOUT.len()
+        })
+    );
+}
+
+#[test]
+#[ignore = "run once on the frozen final v3 set after selecting model parameters"]
+fn detection_study_v3() {
+    use holdout_v3::Prefix;
+    let policies = [
+        DetectionPolicy::legacy(),
+        DetectionPolicy::calibrated(),
+        DetectionPolicy::default(),
+    ];
+    let regression = |cases: &[Case]| {
+        policies.each_ref().map(|policy| {
+            summarize(
+                cases,
+                policy,
+                policy.analysis,
+                policy.minimum_files,
+                |case| historical_trace(case, policy, 2000),
+            )
+        })
+    };
+    let final_results = policies.each_ref().map(|policy| {
+        summarize(
+            holdout_v3::FINAL,
+            policy,
+            policy.analysis,
+            policy.minimum_files,
+            |case| {
+                evaluate(
+                    &Trace {
+                        name: case.name,
+                        positive: case.positive,
+                        queue: case.events(),
+                        population: case.size,
+                        gap: case.gap,
+                    },
+                    policy,
+                    2000,
+                    || match case.prefix {
+                        Prefix::Valid => content::analyze("png", &png(), true, Some(&png())),
+                        Prefix::BrokenWithValidBefore => {
+                            content::analyze("png", b"invalid synthetic prefix", true, Some(&png()))
+                        }
+                        Prefix::UnknownBefore => {
+                            content::analyze("png", b"invalid synthetic prefix", true, None)
+                        }
+                        Prefix::Unavailable => content::analyze("unknown", &[], false, None),
+                    },
+                )
+            },
+        )
+    });
+    println!(
+        "EVALUATION_V3_JSON={}",
+        json!({
+            "models":["0.5.0", "0.6.0", "0.6.1"],
+            "historical_calibration":regression(CALIBRATION_V2), "historical_validation":regression(VALIDATION_V2),
+            "regression_stage5":regression(HOLDOUT), "regression_stage6":regression(FINAL_V2),
+            "final":final_results, "quiet_tail_ms":2000, "final_cases":holdout_v3::FINAL.len()
         })
     );
 }

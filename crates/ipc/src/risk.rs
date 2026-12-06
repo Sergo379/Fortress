@@ -79,6 +79,7 @@ pub enum RiskModel {
     #[default]
     Legacy,
     Calibrated,
+    Sequential,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -101,7 +102,28 @@ pub struct DetectionPolicy {
     pub analysis: AnalysisDepth,
     pub mode: Option<ProtectionProfile>,
     pub history_days: u16,
+    pub decision_thresholds: DecisionThresholds,
     pub response: RecoveryAdvice,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecisionThresholds {
+    pub incident: u8,
+    pub notify: u8,
+    pub preserve: u8,
+    pub contain: u8,
+}
+
+impl Default for DecisionThresholds {
+    fn default() -> Self {
+        Self {
+            incident: 30,
+            notify: 60,
+            preserve: 55,
+            contain: 80,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,6 +135,7 @@ pub struct RecoveryAdvice {
     pub require_candidate: bool,
     pub require_integrity: bool,
     pub require_confirmed_containment: bool,
+    pub allow_automatic_recovery: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -130,6 +153,7 @@ impl Default for RecoveryAdvice {
             require_candidate: true,
             require_integrity: true,
             require_confirmed_containment: true,
+            allow_automatic_recovery: false,
         }
     }
 }
@@ -137,7 +161,7 @@ impl Default for RecoveryAdvice {
 impl Default for DetectionPolicy {
     fn default() -> Self {
         Self {
-            model: RiskModel::Calibrated,
+            model: RiskModel::Sequential,
             weights: [8, 8, 52, 24, 3, 5, 0],
             thresholds: [30, 60, 80],
             windows_seconds: [1, 10, 60, 900, 86_400],
@@ -153,12 +177,20 @@ impl Default for DetectionPolicy {
             analysis: AnalysisDepth::Full,
             mode: None,
             history_days: 90,
+            decision_thresholds: DecisionThresholds::default(),
             response: RecoveryAdvice::default(),
         }
     }
 }
 
 impl DetectionPolicy {
+    pub fn calibrated() -> Self {
+        Self {
+            model: RiskModel::Calibrated,
+            ..Self::default()
+        }
+    }
+
     pub fn legacy() -> Self {
         Self {
             model: RiskModel::Legacy,
@@ -196,6 +228,14 @@ impl DetectionPolicy {
             && (1..=3650).contains(&self.history_days)
             && (5..=86_400).contains(&self.response.wait_seconds)
             && (60..=100).contains(&self.response.minimum_score)
+            && (1..=100).contains(&self.decision_thresholds.incident)
+            && [
+                self.decision_thresholds.notify,
+                self.decision_thresholds.preserve,
+                self.decision_thresholds.contain,
+            ]
+            .into_iter()
+            .all(|threshold| (self.decision_thresholds.incident..=100).contains(&threshold))
             && self.response.require_candidate
             && self.response.require_integrity
             && self.response.require_confirmed_containment

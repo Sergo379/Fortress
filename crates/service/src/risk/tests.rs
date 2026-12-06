@@ -21,6 +21,7 @@ fn event(tick: u64, fingerprint: u64, operation: FileOperation) -> Observation {
         extension_changed: false,
         moved: false,
         size_changed: Some(false),
+        truncated: false,
         attributed: false,
         path: None,
         known_before: false,
@@ -56,6 +57,54 @@ fn one_repeated_file_keeps_low_risk_and_pid_unavailable() {
 }
 
 #[test]
+fn sequential_content_can_register_an_incident_below_the_action_thresholds() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    model.record(&event(100, 9, FileOperation::Modify));
+    assert!(evaluate(&mut model, &policy, 110, 40).next_analysis);
+    let score = model.assess(AssessmentInput {
+        directory: DirectoryId::new(),
+        now: 300,
+        utc: 300,
+        population: Some(40),
+        incomplete: false,
+        other_roots: 0,
+        content: Some(10_000),
+        policy: &policy,
+        version: 1,
+        incident: false,
+    });
+    let decision = policy::decide(
+        &score,
+        false,
+        fortress_core::ProtectionProfile::Active,
+        &policy,
+    );
+    assert!(decision.register_incident && decision.investigation);
+    assert!(score.score < policy.decision_thresholds.incident);
+    assert!(!decision.notify && !decision.protect_previous && !decision.prevention_available);
+    assert!(
+        score
+            .incident_signals
+            .contains(&Some("RISK_VERIFIED_PREFIX_REGRESSION"))
+    );
+}
+
+#[test]
+fn recreated_paths_are_not_counted_as_unreplaced_files() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for id in 1..=13 {
+        model.record(&event(100 + id, id, FileOperation::Remove));
+        model.record(&event(140 + id, id, FileOperation::Create));
+    }
+    let output = serde_json::to_value(evaluate(&mut model, &policy, 2000, 36)).unwrap();
+    assert_eq!(output["sequence"]["unreplaced_short"], 0);
+    assert_eq!(output["sequence"]["paired_replacements"], 13);
+    assert_eq!(output["incident_candidate"], false);
+}
+
+#[test]
 fn initial_writes_to_new_files_remain_visible_without_an_edit_burst() {
     let policy = DetectionPolicy::default();
     let mut model = Model::new(&policy);
@@ -85,7 +134,7 @@ fn windows_expire_on_monotonic_time_and_bound_distinct_memory() {
     assert!(assessed.windows[1].removes > 90);
     assert_eq!(assessed.windows[2].removes, 120);
     assert!(assessed.score >= policy.thresholds[1]);
-    assert!(Model::memory_bytes() < 32 * 1024);
+    assert!(Model::memory_bytes(policy.model) < 32 * 1024);
     assert_eq!(model.windows(120_000)[2].removes, 0);
     assert_eq!(model.windows(86_500_000)[4].removes, 0);
 }
@@ -366,7 +415,25 @@ fn incident_registration_and_lease_roll_back_together_then_audit_resolution() {
         "expired_waiting_for_manual_decision"
     );
     assert_eq!(info["recovery_review"]["automatic_recovery"], false);
+    let preflight = &info["recovery_review"]["automatic_preflight"];
+    assert_eq!(preflight["eligible"], false);
+    assert_eq!(preflight["held_candidate"], true);
+    assert!(
+        preflight["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "NO_VERIFIED_CONTAINMENT")
+    );
     assert_eq!(info["decision"]["enforcement"]["eligible"], false);
+    let mut later_policy = policy.clone();
+    later_policy.response.allow_automatic_recovery = true;
+    repository::update(&conn, Some(directory), &later_policy, 10_700).unwrap();
+    let first_policy = repository::info(&conn, id).unwrap();
+    assert_eq!(
+        first_policy["recovery_review"]["automatic_preflight"]["allowed_by_policy"],
+        false
+    );
     let versions = repository::versions(&conn, id, &Page::default()).unwrap();
     assert!(
         versions["items"]

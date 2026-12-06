@@ -8,11 +8,14 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn counters(pid: u32) -> Value {
+fn counters(pid: u32, volume: char) -> Value {
     let script = format!(
         "$p=Get-Process -Id {pid}; $m=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
-         @{{cpu=$p.CPU;ws=$p.WorkingSet64;peak_ws=$p.PeakWorkingSet64;private=$p.PrivateMemorySize64;\
-         read=$m.ReadTransferCount;write=$m.WriteTransferCount; cpus=[Environment]::ProcessorCount}} | ConvertTo-Json -Compress"
+         $disk=Get-CimInstance Win32_PerfRawData_PerfDisk_LogicalDisk -Filter 'Name=''{volume}:'''; \
+         @{{cpu=$p.CPU; ws=$p.WorkingSet64; peak_ws=$p.PeakWorkingSet64; \
+         private=$p.PrivateMemorySize64; read=$m.ReadTransferCount; write=$m.WriteTransferCount; \
+         disk_read=$disk.DiskReadBytesPersec; disk_write=$disk.DiskWriteBytesPersec; \
+         cpus=[Environment]::ProcessorCount}} | ConvertTo-Json -Compress"
     );
     let child = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -20,17 +23,18 @@ fn counters(pid: u32) -> Value {
         .unwrap();
     assert!(
         child.status.success(),
-        "Windows process counters unavailable"
+        "Windows process counters unavailable: {}",
+        String::from_utf8_lossy(&child.stderr)
     );
     serde_json::from_slice(&child.stdout).unwrap()
 }
 
-fn phase(name: &str, pid: u32, work: impl FnOnce()) {
-    let before = counters(pid);
+fn phase(name: &str, pid: u32, volume: char, work: impl FnOnce()) {
+    let before = counters(pid, volume);
     let start = Instant::now();
     work();
     let elapsed = start.elapsed().as_secs_f64();
-    let after = counters(pid);
+    let after = counters(pid, volume);
     let difference = |key: &str| {
         after[key]
             .as_u64()
@@ -43,7 +47,8 @@ fn phase(name: &str, pid: u32, work: impl FnOnce()) {
         json!({
             "phase":name,"elapsed_s":elapsed,"cpu_s":cpu,"cpu_percent_estimate":cpu*100.0/(elapsed*after["cpus"].as_f64().unwrap()),
             "ws_bytes":after["ws"],"peak_ws_bytes":after["peak_ws"],"private_bytes":after["private"],
-            "read_transfer_bytes":difference("read"),"write_transfer_bytes":difference("write")
+        "read_transfer_bytes":difference("read"),"write_transfer_bytes":difference("write"),
+        "volume_read_bytes":difference("disk_read"),"volume_write_bytes":difference("disk_write")
         })
     );
 }
@@ -54,6 +59,14 @@ fn stage6_profile() {
     let fixture = Fixture::new();
     let source = fixture.root.join("profile");
     fs::create_dir(&source).unwrap();
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = source.components().next() else {
+        panic!("missing Windows fixture drive")
+    };
+    let volume = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
+        _ => panic!("fixture needs a local disk"),
+    };
     let data = vec![0x57_u8; 32 * 1024];
     let generate = |offset: usize, count: usize| {
         for index in offset..offset + count {
@@ -69,11 +82,11 @@ fn stage6_profile() {
 
     let service = fixture.start(true);
     let pid = service.0.as_ref().unwrap().id();
-    phase("empty_service_idle", pid, || {
+    phase("empty_service_idle", pid, volume, || {
         thread::sleep(Duration::from_secs(3))
     });
     let mut client = None;
-    phase("admin_enrollment_and_login", pid, || {
+    phase("admin_enrollment_and_login", pid, volume, || {
         client = Some(fixture.administrator())
     });
     let client = client.unwrap();
@@ -98,27 +111,35 @@ fn stage6_profile() {
         });
     };
     backup_now();
-    phase("protected_root_idle", pid, || {
+    phase("protected_root_idle", pid, volume, || {
         thread::sleep(Duration::from_secs(3))
     });
-    phase("observed_create_128_and_backup", pid, || {
+    phase("observed_create_128_and_backup", pid, volume, || {
         generate(128, 128);
         backup_now();
     });
-    phase("content_sampling_and_ordinary_resize", pid, || {
+    phase("content_sampling_and_ordinary_resize", pid, volume, || {
+        let prior = request(Command::Risk(RiskCommand::Diagnostics))["inspections"]
+            .as_u64()
+            .unwrap();
         for index in 128..180 {
             fs::write(source.join(format!("{index}.txt")), &data[..4096]).unwrap();
         }
         until(Duration::from_secs(8), || {
             let state = request(Command::Risk(RiskCommand::Directory { id: directory }));
-            state["content"]
-                .as_array()
-                .is_some_and(|reports| !reports.is_empty())
-                .then_some(())
+            let inspections = request(Command::Risk(RiskCommand::Diagnostics))["inspections"]
+                .as_u64()
+                .unwrap();
+            (inspections > prior
+                && state["assessment"]["windows"][1]["changed_sizes"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0)
+            .then_some(())
         });
     });
     let mut incident = None;
-    phase("incident_from_synthetic_removals", pid, || {
+    phase("incident_from_synthetic_removals", pid, volume, || {
         for index in 32..102 {
             fs::remove_file(source.join(format!("{index}.txt"))).unwrap();
         }
@@ -151,7 +172,7 @@ fn stage6_profile() {
             .as_u64()
             .expect("incident has no retained previous snapshot") as u32;
     };
-    phase("manual_restore_and_verify", pid, || {
+    phase("manual_restore_and_verify", pid, volume, || {
         use sha2::{Digest, Sha256};
         let plan = request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
             source: RestoreSource::Snapshot {
@@ -274,12 +295,25 @@ fn stage6_benign_workloads() {
     };
     let git = latest(repo_id);
     let build = latest(build_id);
+    let mut max_scores = [0; 2];
+    let mut incidents = [false; 2];
+    let observation = Instant::now();
+    while observation.elapsed() < Duration::from_secs(3) {
+        for (index, id) in [repo_id, build_id].into_iter().enumerate() {
+            let value = latest(id);
+            max_scores[index] =
+                max_scores[index].max(value["assessment"]["score"].as_u64().unwrap());
+            incidents[index] |= value["incident"].is_string();
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
     println!(
         "STAGE6_BENIGN={}",
         json!({
             "branch_switch_ms":branch_switch_ms,"compile_ms":compile_ms,
             "branch_switch_score":git["assessment"]["score"],"compile_score":build["assessment"]["score"],
-            "branch_switch_telemetry":git["telemetry"],"compiler_telemetry":build["telemetry"]
+            "branch_switch_telemetry":git["telemetry"],"compiler_telemetry":build["telemetry"],
+            "peak_git_and_compile":max_scores,"incidents_git_and_compile":incidents
         })
     );
     service.stop();

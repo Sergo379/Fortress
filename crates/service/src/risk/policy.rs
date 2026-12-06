@@ -1,5 +1,5 @@
 use fortress_core::ProtectionProfile;
-use fortress_ipc::DetectionPolicy;
+use fortress_ipc::{DetectionPolicy, RiskModel};
 use serde::Serialize;
 
 use super::model::{Assessment, Level};
@@ -9,6 +9,7 @@ pub struct Decision {
     pub mode: ProtectionProfile,
     pub recommendation: &'static str,
     pub investigation: bool,
+    pub register_incident: bool,
     pub protect_previous: bool,
     pub mark_later: bool,
     pub notify: bool,
@@ -44,6 +45,8 @@ pub fn decide(
     let level = score.level;
     let mode = policy.mode.unwrap_or(inherited);
     let high = level >= Level::High;
+    let sequential = policy.model == RiskModel::Sequential;
+    let thresholds = &policy.decision_thresholds;
     let confidence = if gap || score.incomplete || score.windows[1].bitmap_saturated || !high {
         DecisionConfidence::Insufficient
     } else if score.evidence[3]
@@ -70,19 +73,38 @@ pub fn decide(
     if !matches!(mode, ProtectionProfile::Active | ProtectionProfile::Strict) {
         reasons.push("POLICY_DOES_NOT_ALLOW_ENFORCEMENT");
     }
-    let investigation = level >= Level::Suspicious || gap;
-    let preserve = gap
-        || high
-        || (matches!(mode, ProtectionProfile::Active | ProtectionProfile::Strict)
-            && level >= Level::Suspicious);
-    let notify = high || (mode == ProtectionProfile::Strict && level >= Level::Suspicious);
-    let review = level == Level::Critical && score.score >= policy.response.minimum_score;
+    if sequential && score.score < thresholds.contain {
+        reasons.push("RISK_BELOW_CONTAINMENT_THRESHOLD");
+    }
+    let register_incident = score.incident_candidate || gap;
+    let investigation = register_incident || (sequential && score.next_analysis);
+    let (preserve, notify, mark_later) = if sequential {
+        (
+            gap || (register_incident && score.score >= thresholds.preserve),
+            register_incident && score.score >= thresholds.notify,
+            register_incident && score.score >= thresholds.preserve,
+        )
+    } else {
+        (
+            gap || high
+                || (matches!(mode, ProtectionProfile::Active | ProtectionProfile::Strict)
+                    && level >= Level::Suspicious),
+            high || (mode == ProtectionProfile::Strict && level >= Level::Suspicious),
+            high,
+        )
+    };
+    let review = register_incident
+        && level == Level::Critical
+        && score.score >= policy.response.minimum_score;
     let mut audit_plan = vec!["observe"];
     for (condition, action) in [
         (investigation, "investigate"),
         (notify, "notify"),
         (preserve, "preserve_versions"),
-        (level == Level::Critical, "await_decision"),
+        (
+            register_incident && level == Level::Critical,
+            "await_decision",
+        ),
     ] {
         if condition {
             audit_plan.push(action);
@@ -95,11 +117,13 @@ pub fn decide(
             (Level::High, _) => "RISK_REVIEW_INCIDENT",
             (_, true) => "RISK_RECONCILE_AND_REVIEW_GAP",
             (Level::Suspicious, _) => "RISK_INVESTIGATE_ANOMALY",
+            (_, _) if score.incident_candidate => "RISK_INVESTIGATE_SEQUENCE",
             _ => "RISK_OBSERVE",
         },
         investigation,
+        register_incident,
         protect_previous: preserve,
-        mark_later: high,
+        mark_later,
         notify,
         candidate_review: review,
         prevention_available: false,

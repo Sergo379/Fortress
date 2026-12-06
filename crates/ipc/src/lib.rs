@@ -145,12 +145,25 @@ pub struct ProtectionCapabilities {
     pub audit_backend_active: bool,
     pub kernel_backend: String,
     pub kernel_backend_connected: bool,
+    #[serde(default)]
+    pub kernel_audit: KernelAuditStatus,
     pub vault_available: bool,
     pub recovery_available: bool,
     pub administrative_auth_available: bool,
     pub executable_integrity: String,
     pub response_mode: String,
     pub automatic_recovery: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct KernelAuditStatus {
+    pub directory: Option<DirectoryId>,
+    pub state: String,
+    pub native_error: Option<i32>,
+    pub opened: u64,
+    pub overflow: u64,
+    /// Write opens, writes, size changes, renames, disposition changes and moves outside.
+    pub minifilter_counts: Option<[u64; 6]>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

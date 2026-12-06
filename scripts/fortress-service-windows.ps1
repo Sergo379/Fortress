@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('Install', 'Remove', 'Start', 'Stop', 'Restart', 'Status')]
     [string] $Action,
-    [string] $BinaryPath
+    [string] $BinaryPath,
+    [guid] $KernelAuditDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,11 @@ $service = 'Fortress'
 $program = Join-Path $env:ProgramFiles 'Fortress'
 $data = Join-Path $env:ProgramData 'Fortress'
 $state = Join-Path $data 'state'
+
+if ($PSBoundParameters.ContainsKey('KernelAuditDirectory') -and
+    ($Action -ne 'Install' -or $KernelAuditDirectory -eq [guid]::Empty)) {
+    throw 'KernelAuditDirectory needs Install and a nonempty directory UUID.'
+}
 
 function Invoke-Sc([string[]] $Arguments) {
     & sc.exe @Arguments
@@ -80,6 +86,9 @@ switch ($Action) {
         }
         Copy-Item -LiteralPath $binary.FullName -Destination $installed -Force
         $launch = '"{0}" --service --state-dir "{1}"' -f $installed, $state
+        if ($PSBoundParameters.ContainsKey('KernelAuditDirectory')) {
+            $launch += " --kernel-audit $KernelAuditDirectory"
+        }
         Invoke-Sc @('create', $service, 'binPath=', $launch, 'start=', 'auto',
             'obj=', 'NT AUTHORITY\LocalService', 'DisplayName=', 'Fortress')
         try {

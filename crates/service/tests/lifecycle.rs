@@ -34,7 +34,8 @@ fn fixture_password() -> Password {
 #[test]
 fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() {
     use fortress_ipc::{
-        BackupCommand, BackupMode, BackupPolicy, DetectionPolicy, Page, ReviewOutcome, RiskCommand,
+        BackupCommand, BackupMode, BackupPolicy, DecisionThresholds, DetectionPolicy, Page,
+        ReviewOutcome, RiskCommand,
     };
     let fixture = Fixture::new();
     let source = fixture.root.join("risk-fixture");
@@ -57,6 +58,12 @@ fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() 
     let settings = DetectionPolicy {
         mode: Some(ProtectionProfile::Active),
         thresholds: [22, 42, 80],
+        decision_thresholds: DecisionThresholds {
+            incident: 22,
+            notify: 42,
+            preserve: 42,
+            contain: 80,
+        },
         ..DetectionPolicy::default()
     };
     #[cfg(windows)]
@@ -383,6 +390,10 @@ impl Fixture {
     }
 
     fn start(&self, allow_owner: bool) -> Service {
+        self.start_with(allow_owner, &[])
+    }
+
+    fn start_with(&self, allow_owner: bool, args: &[&str]) -> Service {
         let output = self.root.join("stdout.log");
         let errors = self.root.join("stderr.log");
         let mut command = Process::new(env!("CARGO_BIN_EXE_fortress-service"));
@@ -393,6 +404,7 @@ impl Fixture {
         if allow_owner {
             command.arg("--owner-control");
         }
+        command.args(args);
         let child = command
             .stdin(Stdio::piped())
             .stdout(File::create(&output).unwrap())
@@ -412,6 +424,45 @@ impl Fixture {
         });
         service
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn unavailable_minifilter_does_not_stop_monitoring_or_grant_enforcement() {
+    let fixture = Fixture::new();
+    let root = fixture.root.join("kernel-audit-scope");
+    fs::create_dir(&root).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let id = add(&client, &root, false, Vec::new());
+    watching(&client, id);
+    service.stop();
+
+    let service = fixture.start_with(true, &["--kernel-audit", &id.to_string()]);
+    let client = fixture.administrator();
+    until(Duration::from_secs(8), || {
+        let Payload::ProtectionCapabilities(caps) =
+            client.request(Command::ProtectionCapabilities).ok()?
+        else {
+            return None;
+        };
+        assert!(!caps.kernel_backend_connected && !caps.automatic_recovery);
+        assert!(caps.preventive_operations.is_empty());
+        (caps.kernel_audit.state == "unavailable").then_some(())
+    });
+    watching(&client, id);
+    fs::write(root.join("still-observed.txt"), b"fixture").unwrap();
+    until(Duration::from_secs(5), || {
+        (details(&client, id).counters.created > 0).then_some(())
+    });
+    client.request(Command::Pause { id }).unwrap();
+    let Payload::ProtectionCapabilities(caps) =
+        client.request(Command::ProtectionCapabilities).unwrap()
+    else {
+        panic!("missing capabilities")
+    };
+    assert_eq!(caps.kernel_audit.state, "stopped");
+    service.stop();
 }
 
 impl Drop for Fixture {

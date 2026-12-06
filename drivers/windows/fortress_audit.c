@@ -10,6 +10,17 @@ static WCHAR Scope[FORTRESS_SCOPE_CHARS];
 static USHORT ScopeBytes;
 static ULONGLONG ScopeUntil;
 static DECLSPEC_ALIGN(8) volatile LONG64 Completed[FORTRESS_OPERATION_COUNT];
+/* NT SERVICE\Fortress, as returned by sc.exe showsid Fortress.
+ * The SCM adds this SID to the dedicated service token. */
+static const struct {
+    UCHAR Revision;
+    UCHAR Count;
+    SID_IDENTIFIER_AUTHORITY Authority;
+    ULONG SubAuthority[6];
+} FortressServiceSid = {
+    SID_REVISION, 6, SECURITY_NT_AUTHORITY,
+    {SECURITY_SERVICE_ID_BASE_RID, 3318791657UL, 1262190564UL, 4234053146UL, 1978626958UL, 1704359907UL}
+};
 
 static VOID ClearScope(VOID)
 {
@@ -271,7 +282,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
     SECURITY_DESCRIPTOR descriptor;
-    DECLSPEC_ALIGN(4) UCHAR storage[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+    DECLSPEC_ALIGN(4) UCHAR storage[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)];
     PACL acl = (PACL)storage;
     UNICODE_STRING name = RTL_CONSTANT_STRING(FORTRESS_PORT_NAME);
     OBJECT_ATTRIBUTES attributes;
@@ -288,6 +299,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
     if (NT_SUCCESS(status)) {
         status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_CONNECT, SeExports->SeLocalSystemSid);
+    }
+    if (NT_SUCCESS(status)) {
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_CONNECT, (PSID)&FortressServiceSid);
     }
     if (NT_SUCCESS(status)) {
         status = RtlSetDaclSecurityDescriptor(&descriptor, TRUE, acl, FALSE);

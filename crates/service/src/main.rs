@@ -4,6 +4,7 @@ mod admin;
 mod backup;
 mod integrity;
 mod journal;
+mod kernel_audit;
 mod queue;
 mod risk;
 mod runtime;
@@ -34,6 +35,7 @@ struct Options {
     endpoint: String,
     owner_control: bool,
     stop_on_eof: bool,
+    kernel_audit: Option<DirectoryId>,
 }
 
 fn main() -> ExitCode {
@@ -58,6 +60,7 @@ fn main_result() -> io::Result<()> {
                 "Usage: fortress-service run [--state-dir ABSOLUTE_PATH] [--storage-dir ABSOLUTE_PATH] [--endpoint NAME] [--owner-control] [--stop-on-eof]"
             );
             println!("       fortress-service --status | --version | --watch ABSOLUTE_PATH");
+            println!("       Optional run/SCM flag: --kernel-audit DIRECTORY_UUID");
             println!("       fortress-service admin reset ABSOLUTE_STATE_PATH");
             println!("       fortress-service integrity pin ABSOLUTE_STATE_PATH EXPECTED_SHA256");
             println!(
@@ -70,6 +73,10 @@ fn main_result() -> io::Result<()> {
             Ok(())
         }
         [flag, root] if flag == "--watch" => legacy_watch(root.into()),
+        #[cfg(windows)]
+        [flag, root] if flag == "--minifilter-audit-child" => {
+            kernel_audit::child_sample(Path::new(root))
+        }
         [command, operation, state] if command == "admin" && operation == "reset" => {
             admin::reset(Path::new(state))
         }
@@ -153,6 +160,7 @@ fn options(args: &[OsString], system: bool) -> io::Result<Options> {
     let mut endpoint = fortress_ipc::default_endpoint();
     let mut owner_control = false;
     let mut stop_on_eof = false;
+    let mut kernel_audit = None;
     let mut args = args.iter();
     while let Some(option) = args.next() {
         match option.to_str() {
@@ -171,6 +179,14 @@ fn options(args: &[OsString], system: bool) -> io::Result<Options> {
             }
             Some("--owner-control") if !system => owner_control = true,
             Some("--stop-on-eof") if !system => stop_on_eof = true,
+            Some("--kernel-audit") if kernel_audit.is_none() => {
+                kernel_audit = Some(
+                    args.next()
+                        .and_then(|value| value.to_str())
+                        .and_then(|value| value.parse().ok())
+                        .ok_or_else(invalid_arguments)?,
+                );
+            }
             _ => return Err(invalid_arguments()),
         }
     }
@@ -188,6 +204,7 @@ fn options(args: &[OsString], system: bool) -> io::Result<Options> {
         endpoint,
         owner_control,
         stop_on_eof,
+        kernel_audit,
     })
 }
 

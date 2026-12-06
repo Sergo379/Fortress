@@ -10,6 +10,7 @@ use fortress_ipc::{
 
 use crate::admin::Admin;
 use crate::backup::{self, Backup};
+use crate::kernel_audit::KernelAudit;
 use crate::queue::{self, Queue};
 use crate::risk::Risk;
 use crate::settings::{MAX_DIRECTORIES, SavedDirectory, Settings, Store, normalize};
@@ -64,6 +65,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         }
     };
     let risk = Arc::new(Risk::new(backup.as_deref(), &settings.directories));
+    let kernel = Arc::new(KernelAudit::new(options.kernel_audit, &settings)?);
     let listeners = Listener::bind(&options.endpoint, options.owner_control, stop.clone())
         .inspect_err(|error| {
             journal.write("ERROR", "IPC_BIND_FAILED", None, error.raw_os_error());
@@ -91,6 +93,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         journal: journal.clone(),
         backup: backup.clone(),
         risk: risk.clone(),
+        kernel: kernel.clone(),
         storage: options.storage,
     });
     thread::scope(|scope| {
@@ -129,6 +132,12 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         let consumer = scope.spawn(|| {
             let _wake_on_panic = WakeOnPanic(&stop);
             queue::process(&queue);
+        });
+        let audit_worker = kernel.requested().then(|| {
+            scope.spawn(|| {
+                let _wake_on_panic = WakeOnPanic(&stop);
+                kernel.run(&journal);
+            })
         });
         {
             let mut manager = manager.lock().expect("service state lock");
@@ -211,6 +220,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         report(ServiceState::Stopping);
         journal.write("INFO", "SERVICE_STOPPING", None, None);
         stop.signal();
+        kernel.stop();
         if let Some(backup) = &backup {
             backup.signals.close();
             backup.recovery.notify();
@@ -225,6 +235,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         queue.close();
         risk.signals.close();
         let mut stopped_cleanly = consumer.join().is_ok() && workers_ok;
+        if let Some(worker) = audit_worker {
+            stopped_cleanly &= worker.join().is_ok();
+        }
         stopped_cleanly &= risk_worker.join().unwrap_or(false);
         if let Some(worker) = backup_worker {
             stopped_cleanly &= worker.join().is_ok();
@@ -327,12 +340,18 @@ struct Manager {
     journal: Journal,
     backup: Option<Arc<Backup>>,
     risk: Arc<Risk>,
+    kernel: Arc<KernelAudit>,
     storage: std::path::PathBuf,
 }
 
 impl Manager {
     fn status(&self) -> ServiceStatus {
-        let mut degraded = !self.admin_available || self.backup.is_none();
+        let mut degraded = !self.admin_available
+            || self.backup.is_none()
+            || matches!(
+                self.kernel.status().state.as_str(),
+                "invalid_scope" | "unavailable"
+            );
         let mut active_count = 0;
         for entry in &self.entries {
             match entry.health.lock().expect("directory health lock").state {
@@ -450,6 +469,7 @@ impl Manager {
             ))),
             Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
             Command::ProtectionCapabilities => {
+                let kernel_audit = self.kernel.status();
                 Ok(Payload::ProtectionCapabilities(ProtectionCapabilities {
                     platform: std::env::consts::OS.to_owned(),
                     monitoring: NativeAdapter.capabilities().file_notifications,
@@ -468,7 +488,8 @@ impl Manager {
                         "fanotify"
                     }
                     .into(),
-                    kernel_backend_connected: false,
+                    kernel_backend_connected: kernel_audit.state == "observing",
+                    kernel_audit,
                     vault_available: self.backup.is_some(),
                     recovery_available: self.backup.is_some(),
                     administrative_auth_available: self.admin_available,
@@ -509,6 +530,7 @@ impl Manager {
                 let mut settings = self.settings.clone();
                 settings.directories.remove(index);
                 self.persist(settings)?;
+                self.kernel.cancel_scope(id);
                 let mut entry = self.entries.remove(index);
                 if !entry.stop() {
                     self.last_error = Some(ReplyError::code("WORKER_STOP_FAILED"));
@@ -535,6 +557,7 @@ impl Manager {
         let entry = &mut self.entries[index];
         entry.saved.paused = paused;
         if paused {
+            self.kernel.cancel_scope(id);
             if !entry.stop() {
                 self.last_error = Some(ReplyError::code("WORKER_STOP_FAILED"));
                 self.journal

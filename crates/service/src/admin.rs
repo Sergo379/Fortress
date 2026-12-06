@@ -494,4 +494,36 @@ mod tests {
             "ADMIN_SESSION_INVALID"
         );
     }
+
+    #[test]
+    fn scoped_trust_and_maintenance_disappear_at_the_deadline() {
+        let now = Instant::now();
+        let directory = DirectoryId::new();
+        let rule = DirectoryId::new();
+        let expiry = now + Duration::from_secs(30);
+        let mut state = Admin {
+            root: PathBuf::new(),
+            credential: None,
+            sessions: Vec::new(),
+            attempt_window: now,
+            attempts: 0,
+            maintenance: HashMap::from([(directory, expiry)]),
+            trusted: HashMap::from([(
+                rule,
+                Trusted {
+                    directory,
+                    executable: PathBuf::new(),
+                    identity: String::new(),
+                    digest: String::new(),
+                    principal: [0; 3],
+                    operation: TrustedOperation::Modify,
+                    expires: expiry,
+                },
+            )]),
+        };
+        state.reap(expiry - Duration::from_millis(1));
+        assert!(state.maintenance.contains_key(&directory) && state.trusted.contains_key(&rule));
+        state.reap(expiry);
+        assert!(state.maintenance.is_empty() && state.trusted.is_empty());
+    }
 }

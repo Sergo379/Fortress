@@ -4,7 +4,7 @@ Class = ActivityMonitor
 ClassGuid = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider = %Provider%
 CatalogFile = FortressAudit.cat
-DriverVer = 12/06/2026,0.6.0.0
+DriverVer = 12/06/2026,0.6.1.0
 PnpLockdown = 1
 
 [DestinationDirs]

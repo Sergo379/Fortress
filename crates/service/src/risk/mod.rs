@@ -232,6 +232,8 @@ impl Signals {
                     .file_size
                     .zip(event.previous_file_size)
                     .map(|(size, before)| size != before),
+                truncated: event.file_size == Some(0)
+                    && event.previous_file_size.is_some_and(|size| size != 0),
                 attributed: event.process_id.is_some(),
                 path: sample,
                 known_before: event.previous_file_size.is_some(),
@@ -255,6 +257,7 @@ struct Live {
     maximum_evaluation_us: u64,
     maximum_registration_us: u64,
     persistence_errors: u64,
+    ring_bytes: usize,
 }
 
 pub struct Risk {
@@ -380,7 +383,7 @@ impl Risk {
                         .filter_map(|entry|entry["incident"].as_str()).collect::<std::collections::HashSet<_>>().len(),
                     "database_available":live.database_ok,"prevention_available":false,
                     "queue_capacity":CAPACITY,"queue_depth":input.events.len(),"queue_high_water":input.high_water,
-                    "ring_bytes":Model::memory_bytes()*live.entries.len(),
+                    "ring_bytes":live.ring_bytes,
                     "inspections":live.inspections,"content_bytes":live.content_bytes,"analysis_limits":live.content_budget_limited,
                     "evaluations":live.evaluations,"maximum_queue_ms":live.maximum_queue_ms,
                     "maximum_evaluation_us":live.maximum_evaluation_us,"maximum_registration_us":live.maximum_registration_us,
@@ -604,7 +607,7 @@ impl Risk {
                     && (recent
                         || root.reviewed_event.is_none()
                         || root.latest > root.reviewed_event)
-                    && (decision.investigation || (root.recorded.is_some() && reconciled))
+                    && (decision.register_incident || (root.recorded.is_some() && reconciled))
                     && (upgrade || recent || reconciled || tick >= root.next_write)
                     && let Some(conn) = conn
                 {
@@ -673,7 +676,14 @@ impl Risk {
                 live.maximum_registration_us = live.maximum_registration_us.max(write_us);
                 live.persistence_errors += u64::from(failed);
             }
-            self.live.lock().expect("risk status").entries = latest;
+            {
+                let mut live = self.live.lock().expect("risk status");
+                live.ring_bytes = roots
+                    .values()
+                    .map(|root| Model::memory_bytes(root.policy.model))
+                    .sum();
+                live.entries = latest;
+            }
             if let Some((id, onset)) = content_due
                 && let Some(view) = roots.get_mut(&id)
             {

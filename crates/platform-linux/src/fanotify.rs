@@ -11,8 +11,9 @@ use crate::{Stop, inotify, native::Ready};
 const HEADER: usize = size_of::<libc::fanotify_event_metadata>();
 const VERSION: u8 = 3;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Statistics {
+    pub notifications: u64,
     pub allowed: u64,
     pub denied: u64,
     pub overflows: u64,
@@ -32,6 +33,18 @@ struct DenyOpen {
 
 impl Audit {
     pub fn open(root: &Path, test_file: Option<(&str, Duration)>) -> io::Result<Self> {
+        Self::mark(root, test_file, true)
+    }
+
+    pub fn open_notifications(root: &Path) -> io::Result<Self> {
+        Self::mark(root, None, false)
+    }
+
+    fn mark(
+        root: &Path,
+        test_file: Option<(&str, Duration)>,
+        permission: bool,
+    ) -> io::Result<Self> {
         let directory = inotify::open_without_links(root)?;
         crate::vault::ensure_local(root)?;
         let path = format!("/proc/self/fd/{}", directory.as_raw_fd());
@@ -65,10 +78,15 @@ impl Audit {
                 })
             })
             .transpose()?;
-        // SAFETY: flags are documented for fanotify permission groups and event fds.
+        let (class, event) = if permission {
+            (libc::FAN_CLASS_CONTENT, libc::FAN_OPEN_PERM)
+        } else {
+            (libc::FAN_CLASS_NOTIF, libc::FAN_OPEN)
+        };
+        // SAFETY: flags select a documented fanotify group and event descriptors.
         let fd = unsafe {
             libc::fanotify_init(
-                libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | libc::FAN_CLASS_CONTENT,
+                libc::FAN_CLOEXEC | libc::FAN_NONBLOCK | class,
                 (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32,
             )
         };
@@ -83,7 +101,7 @@ impl Audit {
             libc::fanotify_mark(
                 fd,
                 libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR,
-                libc::FAN_OPEN_PERM | libc::FAN_EVENT_ON_CHILD,
+                event | libc::FAN_EVENT_ON_CHILD,
                 libc::AT_FDCWD,
                 path.as_ptr(),
             )
@@ -99,7 +117,15 @@ impl Audit {
     }
 
     /// Consumes the group. Closing it on cancellation or error releases outstanding permissions.
-    pub fn run(mut self, stop: &Stop) -> io::Result<Statistics> {
+    pub fn run(self, stop: &Stop) -> io::Result<Statistics> {
+        self.run_observed(stop, |_| {})
+    }
+
+    pub fn run_observed(
+        mut self,
+        stop: &Stop,
+        mut update: impl FnMut(Statistics),
+    ) -> io::Result<Statistics> {
         let mut stats = Statistics::default();
         let mut buffer = [0_u8; HEADER * 32];
         while let Ready::Io = stop.wait_with(Some(self.group.as_raw_fd()), None)? {
@@ -117,6 +143,7 @@ impl Audit {
                 Err(error) => return Err(error),
             };
             self.respond(&buffer[..count], &mut stats)?;
+            update(stats);
         }
         Ok(stats)
     }
@@ -159,6 +186,9 @@ impl Audit {
                 continue;
             };
             if event.mask & libc::FAN_OPEN_PERM == 0 {
+                if event.mask & libc::FAN_OPEN != 0 {
+                    stats.notifications += 1;
+                }
                 continue;
             }
             let denied = self.rule.as_ref().is_some_and(|rule| {

@@ -17,6 +17,22 @@ use windows_service::service_dispatcher;
 use crate::Stop;
 
 pub const NAME: &str = "Fortress";
+pub(crate) const SID: &str = "S-1-5-80-3318791657-1262190564-4234053146-1978626958-1704359907";
+
+pub(crate) fn running_pid() -> Option<u32> {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let manager =
+        ServiceManager::local_computer(None::<&std::ffi::OsStr>, ServiceManagerAccess::CONNECT)
+            .ok()?;
+    let service = manager
+        .open_service(NAME, ServiceAccess::QUERY_STATUS)
+        .ok()?;
+    let status = service.query_status().ok()?;
+    status
+        .process_id
+        .filter(|_| status.current_state == ServiceState::Running)
+}
 
 type Run = Box<dyn FnOnce(Stop, &mut dyn FnMut(Lifecycle)) -> io::Result<()> + Send>;
 static RUN: OnceLock<RunSlot> = OnceLock::new();

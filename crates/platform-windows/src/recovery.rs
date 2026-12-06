@@ -110,6 +110,30 @@ impl Directory {
         file_identity(&self.file)
     }
 
+    pub(crate) fn nt_name(&self) -> io::Result<Vec<u16>> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+        };
+        let mut name = vec![0; 512];
+        // SAFETY: the directory handle and writable UTF-16 buffer live through the call.
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                self.file.as_raw_handle(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NT,
+            )
+        } as usize;
+        if count == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count >= name.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        name.truncate(count);
+        Ok(name)
+    }
+
     pub fn existing(&self, name: &OsStr) -> io::Result<File> {
         self.open_at(
             name,
@@ -300,4 +324,54 @@ pub fn file_identity(file: &File) -> io::Result<String> {
         "{}:{}:{}",
         info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    #[test]
+    fn native_share_guard_refuses_writes_to_one_fixture_and_releases_on_close() {
+        let path = std::env::temp_dir().join(format!(
+            "fortress-share-{}",
+            fortress_core::DirectoryId::new()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let target = path.join("selected.txt");
+        let neighbor = path.join("neighbor.txt");
+        std::fs::write(&target, b"protected fixture").unwrap();
+        std::fs::write(&neighbor, b"control fixture").unwrap();
+        let root = Directory::open(&path).unwrap();
+        // Deny new write/delete opens only for this file while this handle lives.
+        let held = root
+            .open_at(
+                OsStr::new("selected.txt"),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                FILE_OPEN,
+                FILE_NON_DIRECTORY_FILE,
+                false,
+            )
+            .unwrap();
+        let write = || OpenOptions::new().append(true).open(&target);
+        assert_eq!(
+            write().unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        assert_eq!(
+            std::fs::rename(&target, path.join("renamed.txt"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        std::fs::write(&neighbor, b"updated").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"protected fixture");
+        drop(held);
+        assert!(write().is_ok());
+        drop(root);
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_file(neighbor).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
 }

@@ -41,7 +41,7 @@ impl Listener {
         stop: Stop,
     ) -> io::Result<Self> {
         let name = name(instance, control)?;
-        let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)");
+        let mut sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})", crate::scm::SID);
         if owner_control {
             sddl.push_str("(A;;GA;;;OW)");
         }
@@ -350,9 +350,11 @@ impl Client {
         // SAFETY: owner is a SID in the allocated descriptor and remains live here.
         let trusted = !owner.is_null()
             && unsafe {
-                IsWellKnownSid(owner, WinLocalServiceSid) != 0
-                    || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                IsWellKnownSid(owner, WinLocalSystemSid) != 0
                     || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+                    || (system
+                        && IsWellKnownSid(owner, WinLocalServiceSid) != 0
+                        && self.is_running_service())
                     || (!system
                         && current_token().is_some_and(|token| {
                             let mut buffer = [0_usize; 32];
@@ -371,6 +373,15 @@ impl Client {
         // SAFETY: GetSecurityInfo allocated the descriptor with LocalAlloc.
         unsafe { LocalFree(descriptor) };
         trusted
+    }
+
+    fn is_running_service(&self) -> bool {
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        let mut server = 0;
+        // SAFETY: the connected client handle and the writable PID output are live.
+        let connected =
+            unsafe { GetNamedPipeServerProcessId(self.handle.as_raw_handle(), &mut server) } != 0;
+        connected && crate::scm::running_pid() == Some(server)
     }
 
     fn io(&self) -> PipeIo<'_> {

@@ -210,7 +210,7 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
         .optional()
         .map_err(sql)?;
     let onset = score.onset_utc.min(score.utc);
-    let guard = decision.protect_previous && (!reconciled || score.level >= Level::Suspicious);
+    let guard = decision.protect_previous && (!reconciled || score.incident_candidate);
     tx.execute(
         "INSERT INTO incident_roots(incident,directory,onset,last_utc,protect,gap_pending)
         VALUES(?1,?2,?3,?4,?5,?6)
@@ -287,7 +287,7 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
     } else {
         false
     };
-    if reconciled && score.level == Level::Normal {
+    if reconciled && !score.incident_candidate {
         tx.execute(
             "UPDATE incident_points SET leased=0 WHERE incident=?1 AND directory=?2",
             params![id, directory],
@@ -583,11 +583,64 @@ pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
     let wait = policy["response"]["wait_seconds"].as_i64().unwrap_or(60);
     let deadline =
         decision_started.map(|started| started.saturating_add(wait.saturating_mul(1000)));
+    let mut auto_blockers = vec![
+        "NO_VERIFIED_CONTAINMENT",
+        "NO_FRESH_OBJECT_INTEGRITY_PROOF",
+        "NO_VERIFIED_AUTOMATIC_PLAN",
+        "NO_FRESH_CONFLICT_OR_SCOPE_CHECK",
+    ];
+    let mut permitted = false;
+    if let [root] = roots.as_slice()
+        && let Some(directory) = root["directory"]
+            .as_str()
+            .and_then(|value| value.parse().ok())
+    {
+        if let Ok((_, current)) = effective(conn, Some(directory)) {
+            permitted = current.response.allow_automatic_recovery
+                && policy["response"]["allow_automatic_recovery"] == true;
+            if item["peak"].as_u64().unwrap_or(0) < u64::from(current.response.minimum_score) {
+                auto_blockers.push("RISK_BELOW_AUTOMATIC_RECOVERY_THRESHOLD");
+            }
+        } else {
+            auto_blockers.push("CURRENT_RECOVERY_POLICY_UNAVAILABLE");
+        }
+        if root["gap_pending"] == true {
+            auto_blockers.push("RECONCILIATION_PENDING");
+        }
+    } else {
+        auto_blockers.push("UNVERIFIED_SINGLE_DIRECTORY_SCOPE");
+    }
+    if !permitted {
+        auto_blockers.push("AUTOMATIC_RECOVERY_NOT_AUTHORIZED");
+    }
+    if item["decision"]["confidence"] != "corroborated" || item["incomplete"] == true {
+        auto_blockers.push("INSUFFICIENT_DECISION_CONFIDENCE");
+    }
+    if approved.is_some() || refused || item["state"] != "awaiting_decision" {
+        auto_blockers.push("INCIDENT_NOT_AWAITING_AUTOMATIC_DECISION");
+    }
+    let now = super::now();
+    if deadline.is_none_or(|deadline| now < deadline) {
+        auto_blockers.push("MANUAL_DECISION_DEADLINE_NOT_REACHED");
+    }
+    let previous: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM incident_points p JOIN snapshots s ON s.id=p.snapshot
+         WHERE p.incident=?1 AND p.relation='previous' AND p.leased=1
+           AND s.state='completed' AND s.integrity!='damaged' AND s.risk_suspect=0)",
+            [&id],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if !previous {
+        auto_blockers.push("NO_HELD_PREVIOUS_SNAPSHOT");
+    }
     item["recovery_review"] = json!({
         "state": if item["state"] == "resolved" { "closed" } else if approved.is_some() { "manual_approved" } else if refused { "refused" } else if let Some(deadline) = deadline {
-            if super::now() >= deadline { "expired_waiting_for_manual_decision" } else { "awaiting_decision" }
+            if now >= deadline { "expired_waiting_for_manual_decision" } else { "awaiting_decision" }
         } else { "not_requested" },
         "deadline_utc":deadline,"approved_plan":approved,"confirmed_containment":false,"automatic_recovery":false,
+        "automatic_preflight":{"eligible":false,"allowed_by_policy":permitted,"held_candidate":previous,"blockers":auto_blockers},
     });
     item["policy"] = policy;
     Ok(item)

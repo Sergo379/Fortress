@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod minifilter;
 mod monitor;
 mod native;
 pub mod pipe;

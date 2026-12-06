@@ -10,6 +10,8 @@ const MAP_BITS: usize = MAP_WORDS * u64::BITS as usize;
 const BASIS: u16 = 10_000;
 const RECENT_CREATIONS: usize = 256;
 const INITIAL_WRITE_MS: u64 = 750;
+const RECENT_CHANGES: usize = 128;
+const REPLACEMENT_MS: u64 = 1500;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +55,7 @@ pub struct Observation {
     pub extension_changed: bool,
     pub moved: bool,
     pub size_changed: Option<bool>,
+    pub truncated: bool,
     pub attributed: bool,
     pub path: Option<String>,
     pub known_before: bool,
@@ -297,6 +300,80 @@ pub struct Model {
     last_level: Level,
     lower_since: Option<u64>,
     created: Box<[Option<(u64, u64)>]>,
+    changes: Box<[Option<RecentChange>]>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Removed,
+    Replaced,
+    Truncated,
+}
+
+#[derive(Clone, Copy)]
+struct RecentChange {
+    path: u64,
+    tick: u64,
+    change: Change,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct Sequence {
+    unreplaced_short: u64,
+    unreplaced_context: u64,
+    paired_replacements: u64,
+    truncated: u64,
+    oldest_loss_age_ms: u64,
+}
+
+impl Sequence {
+    fn collect(changes: &[Option<RecentChange>], now: u64) -> Self {
+        let mut sequence = Self::default();
+        for entry in changes.iter().flatten() {
+            let age = now.saturating_sub(entry.tick);
+            match entry.change {
+                Change::Removed if age <= 60_000 => {
+                    sequence.unreplaced_context += 1;
+                    sequence.unreplaced_short += u64::from(age <= 10_000);
+                    sequence.oldest_loss_age_ms = sequence.oldest_loss_age_ms.max(age);
+                }
+                Change::Replaced if age <= 10_000 => sequence.paired_replacements += 1,
+                Change::Truncated if age <= 10_000 => sequence.truncated += 1,
+                _ => {}
+            }
+        }
+        sequence
+    }
+
+    fn reasons(
+        &self,
+        burst: &Window,
+        population: Option<u64>,
+        content: Option<u16>,
+    ) -> [Option<&'static str>; 4] {
+        let loss_has_settled = self.oldest_loss_age_ms >= REPLACEMENT_MS;
+        let material_share =
+            population.is_some_and(|files| self.unreplaced_short.saturating_mul(4) >= files.max(1));
+        let short_loss =
+            self.unreplaced_short >= 12 && (material_share || self.unreplaced_short >= 24);
+        let recurring_loss = self.unreplaced_context >= 16
+            && self.unreplaced_short >= 4
+            && self
+                .unreplaced_context
+                .saturating_sub(self.unreplaced_short)
+                >= 4;
+        [
+            (content == Some(BASIS)).then_some("RISK_VERIFIED_PREFIX_REGRESSION"),
+            (self.truncated >= 2).then_some("RISK_MULTIPLE_TRUNCATIONS"),
+            (loss_has_settled && (short_loss || recurring_loss))
+                .then_some("RISK_UNREPLACED_PATH_LOSS"),
+            (loss_has_settled
+                && self.unreplaced_short >= 5
+                && burst.changed_sizes >= 10
+                && burst.estimated_affected >= 16)
+                .then_some("RISK_DELETIONS_WITH_RESIZING"),
+        ]
+    }
 }
 
 impl Model {
@@ -309,6 +386,11 @@ impl Model {
             last_level: Level::Normal,
             lower_since: None,
             created: vec![None; RECENT_CREATIONS].into_boxed_slice(),
+            changes: if policy.model == RiskModel::Sequential {
+                vec![None; RECENT_CHANGES].into_boxed_slice()
+            } else {
+                Box::default()
+            },
         }
     }
 
@@ -318,6 +400,29 @@ impl Model {
             identity == event.fingerprint && event.tick.saturating_sub(tick) <= INITIAL_WRITE_MS
         });
         let initial_write = event.operation == FileOperation::Modify && known_creation;
+        if !self.changes.is_empty() && event.object == ObjectKind::File {
+            let entry = &mut self.changes[event.fingerprint as usize % RECENT_CHANGES];
+            let removed_recently = entry.is_some_and(|previous| {
+                previous.path == event.fingerprint
+                    && previous.change == Change::Removed
+                    && event.tick.saturating_sub(previous.tick) <= REPLACEMENT_MS
+            });
+            let change = match event.operation {
+                FileOperation::Remove if !known_creation => Some(Change::Removed),
+                FileOperation::Create if removed_recently => Some(Change::Replaced),
+                FileOperation::Modify if event.truncated && !initial_write => {
+                    Some(Change::Truncated)
+                }
+                _ => None,
+            };
+            if let Some(change) = change {
+                *entry = Some(RecentChange {
+                    path: event.fingerprint,
+                    tick: event.tick,
+                    change,
+                });
+            }
+        }
         match event.operation {
             FileOperation::Create if event.object == ObjectKind::File && !event.known_before => {
                 *slot = Some((event.fingerprint, event.tick));
@@ -335,10 +440,15 @@ impl Model {
         }
     }
 
-    pub fn memory_bytes() -> usize {
+    pub fn memory_bytes(model: RiskModel) -> usize {
         size_of::<Self>()
             + 5 * SEGMENTS * size_of::<Slot>()
             + RECENT_CREATIONS * size_of::<Option<(u64, u64)>>()
+            + if model == RiskModel::Sequential {
+                RECENT_CHANGES * size_of::<Option<RecentChange>>()
+            } else {
+                0
+            }
     }
 
     pub fn windows(&self, now: u64) -> [Window; 5] {
@@ -389,7 +499,8 @@ impl Model {
             ratio(burst.destructive, u64::from(policy.pressure_units)),
             distinct,
         );
-        let calibrated = policy.model == RiskModel::Calibrated;
+        let calibrated = policy.model != RiskModel::Legacy;
+        let sequential = policy.model == RiskModel::Sequential;
         if calibrated {
             // Creation-heavy turnover and resizing are ambiguous. Give stronger
             // weight to displacement of existing names without replacement.
@@ -428,8 +539,18 @@ impl Model {
         }
         let (score, coverage, evidence) = weight(features, policy.weights);
         let level = self.hysteresis(score, now, policy);
+        let sequence = sequential.then(|| Sequence::collect(&self.changes, now));
+        let signals = sequence.as_ref().map_or([None; 4], |sequence| {
+            sequence.reasons(burst, population.filter(|_| !incomplete), features[3])
+        });
+        let incident_candidate = if sequential {
+            score >= policy.decision_thresholds.incident || signals.iter().any(Option::is_some)
+        } else {
+            level >= Level::Suspicious
+        };
         if !incomplete
             && !incident
+            && !incident_candidate
             && level == Level::Normal
             && now.saturating_sub(self.last_baseline) >= 60_000
         {
@@ -447,11 +568,15 @@ impl Model {
             policy_version: version,
             incomplete,
             model: policy.model,
+            incident_candidate,
+            incident_signals: signals,
+            sequence,
             evidence,
             next_analysis: policy.analysis == AnalysisDepth::Full
                 && if calibrated {
                     burst.changed_sizes != 0
                         || burst.extension_changes != 0
+                        || (sequential && immediate.modifies != 0 && immediate.known_objects != 0)
                         || (immediate.estimated_affected
                             >= u64::from(policy.minimum_files).div_ceil(2)
                             && immediate.modifies > immediate.creates.saturating_mul(2))
@@ -507,6 +632,9 @@ pub struct Assessment {
     pub policy_version: i64,
     pub incomplete: bool,
     pub model: RiskModel,
+    pub incident_candidate: bool,
+    pub incident_signals: [Option<&'static str>; 4],
+    sequence: Option<Sequence>,
     pub evidence: [Evidence; 7],
     pub windows: [Window; 5],
     pub next_analysis: bool,
