@@ -6,5 +6,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+fortress-core.workspace = true
 fortress-ipc.workspace = true
 slint.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono = "0.4"
+zeroize.workspace = true
+arboard = { version = "3.7", default-features = false }
+
+[dev-dependencies]
+sha2.workspace = true

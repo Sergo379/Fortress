@@ -417,6 +417,7 @@ impl Risk {
                     RiskCommand::Incidents { active, page } => {
                         repository::list(&conn, active, &page)
                     }
+                    RiskCommand::SearchIncidents(filter) => repository::filtered(&conn, &filter),
                     RiskCommand::Incident { id } => repository::info(&conn, id),
                     RiskCommand::History { id, page } => repository::actions(&conn, id, &page),
                     RiskCommand::Versions { id, page } => repository::versions(&conn, id, &page),

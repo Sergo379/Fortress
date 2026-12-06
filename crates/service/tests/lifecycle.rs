@@ -352,6 +352,59 @@ fn restart_reconciles_a_killed_recovery_worker_without_publishing_staging_bytes(
     service.stop();
 }
 
+#[test]
+fn gui_reads_filtered_journal_and_checks_session_on_the_control_channel() {
+    use fortress_ipc::JournalFilter;
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("gui-fixture");
+    fs::create_dir(&source).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let directory = add(&client, &source, true, Vec::new());
+    watching(&client, directory);
+
+    let status = || Command::Admin(AdminCommand::SessionStatus);
+    assert!(matches!(client.request(status()).unwrap(), Payload::Done));
+    let filter = JournalFilter {
+        directory: Some(directory),
+        search: Some("directory".into()),
+        page: fortress_ipc::Page {
+            offset: 0,
+            limit: Some(1),
+        },
+        ..JournalFilter::default()
+    };
+    let read = || Command::Journal(filter.clone());
+    #[cfg(windows)]
+    assert_eq!(
+        client
+            .exchange(Request::new(read()), false)
+            .unwrap_err()
+            .code,
+        "ACCESS_DENIED"
+    );
+    let Payload::Journal(data) = client.request(read()).unwrap() else {
+        panic!("expected a filtered journal result")
+    };
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["directory"], directory.to_string());
+    assert_eq!(items[0]["category"], "monitoring");
+    assert!(
+        matches!(client.request(Command::DirectoryDashboard).unwrap(),
+        Payload::DirectoryDashboard(rows) if rows.len() == 1 && rows[0].summary.id == directory)
+    );
+    client
+        .request(Command::Admin(AdminCommand::Logout))
+        .unwrap();
+    assert_eq!(
+        client.request(status()).unwrap_err().code,
+        "ADMIN_SESSION_INVALID"
+    );
+    service.stop();
+}
+
 impl Fixture {
     fn administrator(&self) -> Client {
         let mut client = Client::new(self.endpoint.clone());

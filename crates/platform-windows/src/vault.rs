@@ -34,6 +34,25 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(path.into_iter().chain([0]).collect())
 }
 
+pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    let path = wide(path)?;
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated and available is writable for the duration of the call.
+    let success = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if success == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
     let path = wide(path)?;
     let descriptor: Vec<_> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"

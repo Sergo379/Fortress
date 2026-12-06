@@ -535,6 +535,36 @@ fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     )
 }
 
+pub fn filtered(conn: &Connection, filter: &fortress_ipc::IncidentFilter) -> io::Result<Value> {
+    if filter.state.as_ref().is_some_and(|value| value.len() > 30)
+        || filter.level.as_ref().is_some_and(|value| value.len() > 30)
+        || matches!((filter.earliest, filter.latest), (Some(a), Some(b)) if a > b)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    browser::select(
+        conn,
+        &format!(
+            "{INCIDENT_LIST} WHERE (?1 IS NULL OR state=?1 OR (?1='active' AND state!='resolved'))
+         AND (?2 IS NULL OR level=?2) AND (?3 IS NULL OR EXISTS(
+          SELECT 1 FROM incident_roots r WHERE r.incident=incidents.id AND r.directory=?3))
+         AND (?4 IS NULL OR first_utc>=?4) AND (?5 IS NULL OR first_utc<=?5)
+         ORDER BY first_utc DESC,id DESC LIMIT ?6 OFFSET ?7"
+        ),
+        params![
+            filter.state,
+            filter.level,
+            filter.directory.map(|id| id.to_string()),
+            filter.earliest,
+            filter.latest,
+            browser::limit(&filter.page)?,
+            filter.page.offset
+        ],
+        &filter.page,
+        incident_row,
+    )
+}
+
 pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
     let id = id.to_string();
     let mut item = conn

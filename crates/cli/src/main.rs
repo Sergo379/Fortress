@@ -346,10 +346,16 @@ fn display(payload: Payload, json: bool) -> serde_json::Result<()> {
                 }
             }
             Payload::Directory(details) => println!("{}", serde_json::to_string_pretty(&details)?),
+            Payload::DirectoryDashboard(details) => {
+                println!("{}", serde_json::to_string_pretty(&details)?)
+            }
             Payload::Diagnostics(diagnostics) => {
                 println!("{}", serde_json::to_string_pretty(&diagnostics)?)
             }
-            Payload::Backup(value) | Payload::Risk(value) | Payload::Admin(value) => {
+            Payload::Backup(value)
+            | Payload::Risk(value)
+            | Payload::Admin(value)
+            | Payload::Journal(value) => {
                 println!("{}", serde_json::to_string_pretty(&value)?)
             }
             Payload::ProtectionCapabilities(value) => {

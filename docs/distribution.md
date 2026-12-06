@@ -1,8 +1,10 @@
 # Установка и распространение
 
-Приложение использует встроенную SQLite 3.54.1 и Zstandard. RustCrypto AES-GCM, BLAKE3 и Argon2id входят в бинарник службы. Поставляйте CLI и службу рядом для автономных операций с переносимым ключом. Обновляйте службу, CLI и GUI совместно до IPC v6. Пакет ядра имеет отдельный маршрут проверки и подписи. [Ключи](key-recovery.md) · [Windows Minifilter](windows-minifilter.md) · [Linux](linux-protection.md)
+Приложение использует встроенную SQLite 3.54.1 и Zstandard. RustCrypto AES-GCM, BLAKE3 и Argon2id входят в бинарник службы. Поставляйте CLI и службу рядом для автономных операций с переносимым ключом. Обновляйте службу, CLI и GUI совместно до IPC v7. Пакет ядра имеет отдельный маршрут проверки и подписи. [Ключи](key-recovery.md) · [Windows Minifilter](windows-minifilter.md) · [Linux](linux-protection.md)
 
 ## Windows EXE
+
+В пользовательском сеансе запускается `fortress-gui.exe`. Для отдельной консольной службы укажите её адрес в `FORTRESS_ENDPOINT`. Настройки интерфейса хранятся в каталоге `Fortress UI` профиля пользователя. [Руководство](user-guide.md)
 
 У всех трёх release-бинарников `dumpbin /dependents` обнаружил `VCRUNTIME140.dll` и системные DLL Windows, включая контракты Universal CRT. Служба дополнительно импортирует системную `Crypt32.dll` для DPAPI. У GUI используются системные компоненты окна и рендеринга, включая User32, GDI32, DirectWrite, DWM и COM. В прямых импортах отсутствуют отдельные DLL для SQLite, Zstandard, криптографических библиотек, Slint, Rust и Python. Полный перечень для поставки включает динамические загрузки и проверяется на чистой VM.
 

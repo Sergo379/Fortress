@@ -56,6 +56,10 @@ impl Client {
         self.session = Some(session);
     }
 
+    pub fn clear_session(&mut self) {
+        self.session = None;
+    }
+
     /// Explicit endpoint selection lets a transport test exercise the read-only ACL.
     pub fn exchange(&self, request: Request, control: bool) -> Result<Payload, ReplyError> {
         let verify = request.session.is_some() || request.command.sends_password();

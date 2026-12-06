@@ -142,11 +142,22 @@ impl Admin {
         ))
     }
 
-    pub fn authorize(
+    #[cfg(test)]
+    fn authorize(
         &mut self,
         peer: Option<ClientIdentity>,
         token: Option<&SessionToken>,
         now: Instant,
+    ) -> Result<(), ReplyError> {
+        self.check_session(peer, token, now, true)
+    }
+
+    pub fn check_session(
+        &mut self,
+        peer: Option<ClientIdentity>,
+        token: Option<&SessionToken>,
+        now: Instant,
+        refresh: bool,
     ) -> Result<(), ReplyError> {
         self.reap(now);
         let idle = self.idle();
@@ -158,7 +169,9 @@ impl Admin {
             .iter_mut()
             .find(|session| session.peer == peer && equal(session.token.bytes(), token.bytes()))
             .ok_or_else(|| ReplyError::code("ADMIN_SESSION_INVALID"))?;
-        session.idle_until = now + idle;
+        if refresh {
+            session.idle_until = now + idle;
+        }
         Ok(())
     }
 
@@ -172,6 +185,7 @@ impl Admin {
         let now = Instant::now();
         self.reap(now);
         match command {
+            AdminCommand::SessionStatus => Ok(Payload::Done),
             AdminCommand::Status => Ok(Payload::Admin(json!({
                 "available":true,"enrolled":self.credential.is_some(),"idle_seconds":self.idle().as_secs(),
                 "session_limit":MAX_SESSIONS, "trusted_rules":self.trusted.len(), "maintenance":self.maintenance.iter().map(|(id, expiry)|

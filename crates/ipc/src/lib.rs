@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -53,9 +53,11 @@ pub enum Command {
     Status,
     Version,
     List,
+    DirectoryDashboard,
     Directory { id: DirectoryId },
     Diagnostics,
     ProtectionCapabilities,
+    Journal(JournalFilter),
     Admin(AdminCommand),
     Add(DirectoryOptions),
     Remove { id: DirectoryId },
@@ -83,7 +85,7 @@ impl Command {
     pub const fn requires_control(&self) -> bool {
         matches!(
             self,
-            Self::Backup(_) | Self::Recovery(_) | Self::Risk(_) | Self::Admin(_)
+            Self::Backup(_) | Self::Recovery(_) | Self::Risk(_) | Self::Admin(_) | Self::Journal(_)
         ) || self.changes_settings()
     }
 
@@ -113,6 +115,18 @@ impl Command {
     pub(crate) fn sends_password(&self) -> bool {
         matches!(self, Self::Admin(command) if command.sends_password())
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JournalFilter {
+    pub page: Page,
+    pub search: Option<String>,
+    pub category: Option<String>,
+    pub level: Option<String>,
+    pub directory: Option<DirectoryId>,
+    pub earliest: Option<u64>,
+    pub latest: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -213,10 +227,12 @@ pub enum Payload {
     Status(ServiceStatus),
     ProtectionCapabilities(ProtectionCapabilities),
     Admin(serde_json::Value),
+    Journal(serde_json::Value),
     Session(SessionToken),
     Version(String),
     Directories(Vec<DirectorySummary>),
     Directory(Box<DirectoryStatus>),
+    DirectoryDashboard(Vec<DirectoryStatus>),
     Diagnostics(Diagnostics),
     Added { id: DirectoryId },
     Done,

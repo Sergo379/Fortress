@@ -297,7 +297,31 @@ impl Backup {
                 let db = self.db.lock().expect("backup query lock");
                 let mut value = database::status(&db, self.unknown_files)?;
                 value["last_check"] = json!(maintenance::check_summary(&db)?);
+                #[cfg(windows)]
+                {
+                    value["free_disk_bytes"] = json!(
+                        fortress_platform_windows::vault::available_bytes(self.vault_path()).ok()
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    value["free_disk_bytes"] = json!(
+                        fortress_platform_linux::vault::available_bytes(self.vault_path()).ok()
+                    );
+                }
                 Ok(value)
+            }
+            BackupCommand::DirectorySummary { directory } => {
+                let db = self.db.lock().expect("backup query lock");
+                let (count, latest): (i64, Option<i64>) = db
+                    .query_row(
+                        "SELECT count(*), max(CASE WHEN state='completed' THEN created_utc_ms END) \
+                     FROM snapshots WHERE directory_id=?1 AND state IN ('completed','partial')",
+                        [directory.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(sql)?;
+                Ok(json!({"snapshots":count,"last_complete_utc_ms":latest}))
             }
             BackupCommand::Create { directory } => {
                 self.enqueue(Action::Capture(directory, "manual"))

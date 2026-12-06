@@ -1,0 +1,377 @@
+import { CheckBox, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Design, ActionButton, StatusMark } from "design.slint";
+export { Design }
+
+export struct Entry {
+    id: string, name: string, summary: string, value: string, state: string,
+    tone: int, selected: bool, checkable: bool, folder: bool,
+}
+export struct Action { id: string, label: string, emphasis: bool, enabled: bool }
+export struct Metric { label: string, value: string, foot: string }
+export struct Modal {
+    kind: string, title: string, body: string, field: string, second: string,
+    choices: [string], submit: string, cancel: string,
+}
+export struct Screen {
+    page: int, title: string, summary: string, service: string, service-tone: int,
+    mode: string, coverage: string, signed-in: bool, is-overview: bool,
+    hero-title: string, hero-body: string, headline: string,
+    actions: [Action], tabs: [Action], rows: [Entry], metrics: [Metric],
+    detail-title: string, detail: string, detail-actions: [Action], detail-rows: [Entry],
+    searchable: bool, query: string, search-label: string, filter-options: [string],
+    filter: int, empty: string, paging: bool, previous: bool, next: bool,
+    page-label: string, progress: float, progress-label: string, path: string,
+}
+
+component Record inherits Rectangle {
+    in property <Entry> item;
+    in property <bool> with-value: true;
+    callback activated(string);
+    callback toggled(string);
+    min-height: 54px;
+    preferred-height: 54px;
+    background: item.selected || hit.has-hover ? Design.selected : Design.paper;
+    border-color: focus.has-focus ? Design.accent : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    accessible-role: list-item;
+    accessible-label: item.name + " " + item.state;
+    accessible-action-default => { root.activated(root.item.id); }
+    Rectangle { y: parent.height - 1px; height: 1px; x: 12px; width: parent.width - 24px; background: Design.border; }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return) { root.activated(root.item.id); return accept; }
+            if (event.text == " " && root.item.checkable) { root.toggled(root.item.id); return accept; }
+            return reject;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 11px;
+        if root.item.checkable: CheckBox {
+            width: 26px;
+            checked: root.item.selected;
+            toggled => { root.toggled(root.item.id); }
+            accessible-label: Design.tr("Select ", "Выбрать ") + root.item.name;
+        }
+        if root.item.folder: Image {
+            width: 18px; height: 18px; y: (parent.height - self.height)/2;
+            source: @image-url("icons/folder.svg"); colorize: Design.accent;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.item.name; color: Design.ink; font-size: 14px; font-weight: 650; overflow: elide; }
+            if root.item.summary != "": Text { text: root.item.summary; color: Design.muted; font-size: 12px; overflow: elide; }
+        }
+        if root.with-value && root.item.value != "": Text {
+            min-width: 58px; max-width: 128px;
+            text: root.item.value; color: Design.ink; font-size: 12px; vertical-alignment: center; overflow: elide;
+        }
+        if root.item.state != "": StatusMark { min-width: 84px; max-width: 160px; label: root.item.state; tone: root.item.tone; }
+    }
+    hit := TouchArea {
+        x: root.item.checkable ? 40px : 0px;
+        width: root.width - self.x;
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.activated(root.item.id); }
+    }
+}
+
+export component FortressWindow inherits Window {
+    title: "Fortress";
+    icon: @image-url("icons/shield.svg");
+    preferred-width: 1160px;
+    preferred-height: 680px;
+    min-width: 740px;
+    min-height: 540px;
+    background: Design.window;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+    in property <string> version;
+    in property <Screen> screen;
+    in property <Modal> modal;
+    in-out property <string> first-value;
+    in-out property <string> second-value;
+    in-out property <int> selection;
+    in-out property <string> search-text;
+    in property <string> notice;
+    in property <bool> notice-error;
+    in property <bool> busy;
+    callback action(string, string, int);
+    callback submit(string, string, int);
+    private property <bool> narrow: root.width < 1000px;
+    private property <[string]> labels: [
+        Design.tr("Overview", "Обзор"), Design.tr("Directories", "Директории"),
+        Design.tr("Backups", "Резервные копии"), Design.tr("Recovery", "Восстановление"),
+        Design.tr("Incidents", "Инциденты"), Design.tr("Journal", "Журнал"),
+        Design.tr("Settings", "Настройки")
+    ];
+    private property <[image]> icons: [
+        @image-url("icons/overview.svg"), @image-url("icons/folder.svg"), @image-url("icons/backup.svg"),
+        @image-url("icons/restore.svg"), @image-url("icons/incident.svg"), @image-url("icons/journal.svg"),
+        @image-url("icons/settings.svg")
+    ];
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        Rectangle {
+            width: root.narrow ? 62px : 206px;
+            background: Design.sidebar;
+            VerticalLayout {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                padding-left: root.narrow ? 8px : 14px;
+                padding-right: root.narrow ? 8px : 14px;
+                padding-top: 20px;
+                padding-bottom: 15px;
+                spacing: 6px;
+                HorizontalLayout {
+                    height: 51px; spacing: 11px; padding-left: root.narrow ? 4px : 6px;
+                    Rectangle {
+                        y: 3px; width: 36px; height: 36px; border-radius: 8px; background: #294e86;
+                        Image { x: 7px; y: 7px; width: 22px; height: 22px; source: @image-url("icons/shield.svg"); colorize: #eef5ff; }
+                    }
+                    if !root.narrow: Text { text: "Fortress"; color: #ffffff; font-size: 21px; font-weight: 740; vertical-alignment: center; }
+                }
+                for label[index] in root.labels: ActionButton {
+                    nav: true; compact: root.narrow; label: label;
+                    icon: root.icons[index]; show-icon: true; selected: root.screen.page == index;
+                    clicked => { root.action("page", "", index); }
+                }
+                Rectangle { vertical-stretch: 1; }
+                ActionButton {
+                    nav: true; compact: root.narrow; show-icon: true;
+                    icon: @image-url("icons/lock.svg");
+                    label: root.screen.signed-in ? Design.tr("Lock session", "Завершить сеанс") : Design.tr("Admin sign-in", "Вход администратора");
+                    clicked => { root.action("admin", "", 0); }
+                }
+                if !root.narrow: Rectangle { height: 1px; background: #364967; }
+                if !root.narrow: Text {
+                    text: root.screen.service; color: #dce8ff; font-size: 12px; overflow: elide;
+                }
+                if !root.narrow: Text { text: "v" + root.version; color: Design.sidebar-muted; font-size: 11px; }
+            }
+        }
+        VerticalLayout {
+            padding: 22px;
+            spacing: Design.space;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                height: 50px;
+                VerticalLayout {
+                    horizontal-stretch: 1; spacing: 3px;
+                    Text { text: root.screen.title; color: Design.ink; font-size: 27px; font-weight: 740; overflow: elide; }
+                    Text { text: root.screen.summary; color: Design.muted; font-size: 12px; overflow: elide; }
+                }
+                StatusMark { label: root.screen.service; tone: root.screen.service-tone; min-width: 124px; max-width: 205px; }
+            }
+            if root.notice != "": Rectangle {
+                height: 38px; border-radius: Design.corner; background: Design.paper;
+                border-width: 1px; border-color: root.notice-error ? Design.danger : Design.border;
+                HorizontalLayout {
+                    padding-left: 11px; spacing: 8px;
+                    Text {
+                        text: root.notice; color: root.notice-error ? Design.danger : Design.ink;
+                        horizontal-stretch: 1; vertical-alignment: center; overflow: elide;
+                    }
+                    ActionButton { label: Design.tr("Dismiss", "Закрыть"); clicked => { root.action("dismiss", "", 0); } }
+                }
+            }
+            if root.screen.is-overview: Rectangle {
+                height: 126px; background: Design.dark ? #263d61 : #193962; border-radius: 9px;
+                HorizontalLayout {
+                    padding: 17px; spacing: 17px;
+                    Rectangle {
+                        width: 57px; height: 57px; y: (parent.height - 57px)/2; border-radius: 9px;
+                        background: #365789;
+                        Image { x: 12px; y: 12px; width: 33px; height: 33px; source: @image-url("icons/shield.svg"); colorize: #e0edff; }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: 7px; horizontal-stretch: 1;
+                        Text { text: root.screen.hero-title; color: #f1f6ff; font-size: 22px; font-weight: 700; overflow: elide; }
+                        Text { text: root.screen.hero-body; color: #d5e3f8; font-size: 13px; wrap: word-wrap; }
+                    }
+                    if !root.narrow && root.screen.mode != "": Rectangle {
+                        preferred-width: 130px; height: 33px; y: (parent.height - 33px)/2; border-radius: 6px;
+                        background: #294d7c;
+                        Text { text: root.screen.mode; color: #e3efff; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                    }
+                }
+            }
+            if root.screen.metrics.length > 0: HorizontalLayout {
+                spacing: 9px; height: 82px;
+                for metric in root.screen.metrics: Rectangle {
+                    horizontal-stretch: 1;
+                    border-width: 1px; border-color: Design.border; background: Design.paper; border-radius: Design.corner;
+                    VerticalLayout {
+                        padding: 9px; spacing: 3px; alignment: center;
+                        Text { text: metric.label; color: Design.muted; font-size: 11px; overflow: elide; }
+                        Text { text: metric.value; color: Design.ink; font-size: 20px; font-weight: 730; overflow: elide; }
+                        Text { text: metric.foot; color: Design.muted; font-size: 11px; overflow: elide; }
+                    }
+                }
+            }
+            if root.screen.tabs.length > 0: HorizontalLayout {
+                spacing: 6px; height: 36px; alignment: start;
+                for a in root.screen.tabs: ActionButton {
+                    label: a.label; selected: a.emphasis; enabled: a.enabled;
+                    clicked => { root.action(a.id, "", 0); }
+                }
+            }
+            if root.screen.actions.length > 0 || root.screen.searchable: HorizontalLayout {
+                spacing: 7px; min-height: 36px;
+                if root.screen.searchable: LineEdit {
+                    text <=> root.search-text;
+                    placeholder-text: root.screen.search-label;
+                    input-type: search;
+                    min-width: 95px; horizontal-stretch: 1;
+                    accepted => { root.action("search", root.search-text, 0); }
+                }
+                if root.screen.searchable: ActionButton {
+                    label: Design.tr("Find", "Найти"); icon: @image-url("icons/search.svg"); show-icon: true;
+                    clicked => { root.action("search", root.search-text, 0); }
+                }
+                if root.screen.filter-options.length > 0: ComboBox {
+                    model: root.screen.filter-options; current-index: root.screen.filter;
+                    min-width: 120px; max-width: 200px; accessible-label: Design.tr("Filter", "Фильтр");
+                    selected => { root.action("filter", "", self.current-index); }
+                }
+                for a in root.screen.actions: ActionButton {
+                    label: a.label; emphasis: a.emphasis; enabled: a.enabled;
+                    clicked => { root.action(a.id, "", 0); }
+                }
+                if !root.screen.searchable: Rectangle { horizontal-stretch: 1; }
+            }
+            if root.screen.path != "": Text {
+                text: root.screen.path; color: Design.muted; font-size: 12px; overflow: elide;
+            }
+            if root.screen.progress-label != "": HorizontalLayout {
+                height: 25px; spacing: 12px;
+                Text { text: root.screen.progress-label; color: Design.ink; font-size: 12px; vertical-alignment: center; }
+                ProgressIndicator {
+                    horizontal-stretch: 1; progress: root.screen.progress;
+                    indeterminate: root.screen.progress < 0;
+                }
+            }
+            HorizontalLayout {
+                spacing: 13px;
+                Rectangle {
+                    horizontal-stretch: 1; vertical-stretch: 1; background: Design.paper;
+                    border-color: Design.border; border-width: 1px; border-radius: Design.corner; clip: true;
+                    VerticalLayout {
+                        if root.screen.headline != "": Rectangle {
+                            height: 39px; background: Design.quiet;
+                            Text { x: 13px; width: parent.width - 26px; text: root.screen.headline; color: Design.ink; font-weight: 650; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                        }
+                        if root.screen.rows.length > 0: ListView {
+                            vertical-stretch: 1;
+                            for row in root.screen.rows: Record {
+                                item: row; with-value: !root.narrow || root.screen.detail-title == "";
+                                activated(key) => { root.action("row", key, 0); }
+                                toggled(key) => { root.action("toggle", key, 0); }
+                            }
+                        }
+                        if root.screen.rows.length == 0: Rectangle {
+                            vertical-stretch: 1;
+                            Text {
+                                x: 18px; width: parent.width - 36px; height: parent.height;
+                                text: !root.busy ? root.screen.empty : Design.tr("Loading…", "Загрузка…");
+                                color: Design.muted; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                            }
+                        }
+                        if root.screen.paging: HorizontalLayout {
+                            padding: 5px; spacing: 6px; height: 46px; alignment: end;
+                            ActionButton { label: Design.tr("Previous", "Назад"); enabled: root.screen.previous; clicked => { root.action("previous", "", 0); } }
+                            Text { text: root.screen.page-label; color: Design.muted; font-size: 12px; vertical-alignment: center; }
+                            ActionButton { label: Design.tr("Next", "Далее"); enabled: root.screen.next; clicked => { root.action("next", "", 0); } }
+                        }
+                    }
+                }
+                if root.screen.detail-title != "": Rectangle {
+                    width: root.narrow ? 248px : 320px;
+                    background: Design.paper; border-color: Design.border; border-width: 1px; border-radius: Design.corner; clip: true;
+                    VerticalLayout {
+                        padding: 12px; spacing: 8px;
+                        Text { text: root.screen.detail-title; color: Design.ink; font-size: 16px; font-weight: 700; overflow: elide; }
+                        if root.screen.detail != "": details := ScrollView {
+                            vertical-stretch: 1;
+                            content-width: self.width;
+                            content-height: detail-text.preferred-height;
+                            detail-text := Text {
+                                x: 0px; y: 0px; width: max(0px, details.width - 12px);
+                                text: root.screen.detail; color: Design.muted; font-size: 13px;
+                                wrap: word-wrap; vertical-alignment: top;
+                            }
+                        }
+                        if root.screen.detail-rows.length > 0: ListView {
+                            vertical-stretch: 1;
+                            for row in root.screen.detail-rows: Record {
+                                item: row; with-value: false;
+                                activated(key) => { root.action("detail-row", key, 0); }
+                            }
+                        }
+                        for a in root.screen.detail-actions: ActionButton {
+                            label: a.label; emphasis: a.emphasis; enabled: a.enabled; clicked => { root.action(a.id, "", 0); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.modal.kind != "": Rectangle {
+        background: Design.scrim;
+        TouchArea { }
+        Rectangle {
+            width: min(530px, parent.width - 32px);
+            height: panel.preferred-height;
+            x: (parent.width - self.width)/2;
+            y: (parent.height - self.height)/2;
+            background: Design.paper;
+            border-radius: 10px; border-width: 1px; border-color: Design.border;
+            panel := VerticalLayout {
+                padding: 20px; spacing: 12px;
+                Text { text: root.modal.title; color: Design.ink; font-size: 22px; font-weight: 720; wrap: word-wrap; }
+                if root.modal.body != "": Text { text: root.modal.body; color: Design.muted; wrap: word-wrap; }
+                if root.notice-error && root.notice != "": Text { text: root.notice; color: Design.danger; wrap: word-wrap; }
+                if root.modal.field != "": HorizontalLayout {
+                    spacing: 7px;
+                    LineEdit {
+                        text <=> root.first-value;
+                        placeholder-text: root.modal.field;
+                        input-type: root.modal.kind == "password" || root.modal.kind == "enroll" ? password : text;
+                        accessible-label: root.modal.field;
+                        input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
+                    }
+                    if root.modal.kind == "folder": ActionButton {
+                        label: Design.tr("Browse…", "Обзор…");
+                        clicked => { root.action("pick", "", 0); }
+                    }
+                }
+                if root.modal.second != "": LineEdit {
+                    text <=> root.second-value; placeholder-text: root.modal.second;
+                    input-type: root.modal.kind == "enroll" ? password : text;
+                    accessible-label: root.modal.second;
+                    input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
+                }
+                if root.modal.choices.length > 0: ComboBox {
+                    model: root.modal.choices; current-index <=> root.selection;
+                }
+                HorizontalLayout {
+                    alignment: end; spacing: 8px;
+                    ActionButton { label: root.modal.cancel; clicked => { root.first-value = ""; root.second-value = ""; root.action("cancel-dialog", "", 0); } }
+                    if root.modal.submit != "": ActionButton {
+                        label: root.modal.submit; emphasis: true; enabled: !root.busy;
+                        clicked => {
+                            root.submit(root.first-value, root.second-value, root.selection);
+                            if (root.modal.kind == "password" || root.modal.kind == "enroll") { root.first-value = ""; root.second-value = ""; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

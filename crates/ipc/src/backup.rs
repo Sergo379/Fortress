@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 )]
 pub enum BackupCommand {
     Status,
+    DirectorySummary {
+        directory: DirectoryId,
+    },
     Create {
         directory: DirectoryId,
     },

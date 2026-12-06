@@ -2,7 +2,20 @@
 
 Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
 
-## Fortress v0.6.1
+## Fortress v0.7.0
+
+Fortress GUI объединяет обзор, директории, резервные копии, восстановление, инциденты, журнал и настройки. Доступны русский и английский языки, системная, светлая и тёмная темы, мастер первого запуска и вход администратора. [Руководство](docs/user-guide.md) · [Снимки интерфейса](docs/screenshots/README.md) · [Проверки этапа 7](docs/test-results/stage-7.md)
+
+Запустите консольную службу из раздела Windows ниже. Во втором PowerShell укажите тот же адрес IPC.
+
+~~~powershell
+$env:FORTRESS_ENDPOINT = 'demo'
+cargo run --locked -p fortress-gui
+~~~
+
+Служба, CLI и GUI используют IPC v7. Обновляйте их вместе.
+
+## Аудит и защита
 
 Штатная сборка работает в режиме аудита. Risk Engine v3 различает исчезновение пути, быструю замену и потерю ранее проверенного формата. Слабое подозрение может зарегистрировать инцидент без полномочий на блокировку. Восстановление запускается по проверенному плану с явным подтверждением. Опциональный ядерный аудит предназначен для отдельных стендов. [Отчёт этапа 6.1](docs/test-results/stage-6.1.md) · [Подготовка стендов](docs/test-environments.md)
 
@@ -13,7 +26,7 @@ fortress-cli admin enroll
 fortress-cli admin run directories add C:\Data\Documents --recursive
 ~~~
 
-Управляющий IPC использует протокол v6. Обновите CLI, GUI и службу вместе. Для команд изменения политик, остановки наблюдения, очистки, запуска восстановления и закрытия инцидентов нужен `admin run`. Пароль вводится в терминале. [Авторизация](docs/administrative-auth.md) · [Возможности платформ](docs/platform-capabilities.md) · [Испытания этапа 6](docs/test-results/stage-6.md)
+Для операций с административными полномочиями войдите в GUI или используйте `admin run` в CLI. [Авторизация](docs/administrative-auth.md) · [Возможности платформ](docs/platform-capabilities.md) · [Испытания этапа 6](docs/test-results/stage-6.md)
 
 ## Обнаружение угроз
 
@@ -28,7 +41,7 @@ fortress-cli incidents versions INCIDENT_ID
 fortress-cli policies show global
 ~~~
 
-Команды используют управляющий канал IPC v6. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Сравнение моделей](docs/test-results/detection-evaluation-v2.md)
+Команды используют управляющий канал IPC. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Сравнение моделей](docs/test-results/detection-evaluation-v2.md)
 
 ## Восстановление v0.4.0
 

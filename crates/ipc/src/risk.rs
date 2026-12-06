@@ -20,6 +20,7 @@ pub enum RiskCommand {
         active: bool,
         page: Page,
     },
+    SearchIncidents(IncidentFilter),
     Incident {
         id: IncidentId,
     },
@@ -47,6 +48,17 @@ pub enum RiskCommand {
         directory: Option<DirectoryId>,
         policy: DetectionPolicy,
     },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IncidentFilter {
+    pub page: Page,
+    pub state: Option<String>,
+    pub level: Option<String>,
+    pub directory: Option<DirectoryId>,
+    pub earliest: Option<i64>,
+    pub latest: Option<i64>,
 }
 
 impl RiskCommand {

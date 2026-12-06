@@ -1,0 +1,115 @@
+import { Palette } from "std-widgets.slint";
+
+export global Design {
+    in property <int> theme: 0; // system, light, dark
+    in property <bool> ru: false;
+    changed theme => {
+        Palette.color-scheme = self.theme == 1 ? ColorScheme.light :
+            self.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+    }
+    private property <color> widget-background: Palette.background;
+    out property <bool> dark: theme == 2 || (theme == 0 && widget-background.red < 128);
+    public pure function tr(en: string, ru: string) -> string { return self.ru ? ru : en; }
+    out property <color> window: dark ? #141b29 : #f3f6fb;
+    out property <color> paper: dark ? #1d2738 : #ffffff;
+    out property <color> quiet: dark ? #232e40 : #f5f8fc;
+    out property <color> border: dark ? #324157 : #dce4ef;
+    out property <color> ink: dark ? #edf3ff : #172842;
+    out property <color> muted: dark ? #aabbd3 : #50647e;
+    out property <color> sidebar: #14213a;
+    out property <color> sidebar-muted: #a9bddb;
+    out property <color> sidebar-on: #263b60;
+    out property <color> accent: dark ? #9dbfff : #245ab1;
+    out property <color> primary: #285eb9;
+    out property <color> selected: dark ? #293e5f : #e9f1ff;
+    out property <color> good: dark ? #8bdfb7 : #156849;
+    out property <color> warn: dark ? #ffd493 : #8b500d;
+    out property <color> danger: dark ? #ffabb0 : #a9283e;
+    out property <color> scrim: #0b142a99;
+    out property <length> corner: 7px;
+    out property <length> space: 14px;
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> show-icon: false;
+    in property <bool> emphasis: false;
+    in property <bool> selected: false;
+    in property <bool> nav: false;
+    in property <bool> compact: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    border-radius: Design.corner;
+    border-width: focus.has-focus ? 2px : (nav || emphasis ? 0px : 1px);
+    border-color: focus.has-focus ? Design.accent : Design.border;
+    background: !enabled ? Design.quiet : nav ? (selected || tap.has-hover ? Design.sidebar-on : transparent) :
+        emphasis ? (tap.has-hover ? #326bc7 : Design.primary) :
+        (selected || tap.has-hover ? Design.selected : Design.paper);
+    min-height: nav ? 44px : 36px;
+    min-width: layout.min-width;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { root.clicked(); } }
+
+    layout := HorizontalLayout {
+        spacing: 9px;
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: compact ? center : start;
+        if show-icon: Image {
+            source: root.icon;
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            colorize: !root.enabled ? Design.muted : root.nav ? (root.selected ? #e5eeff : Design.sidebar-muted) :
+                root.emphasis ? white : Design.accent;
+        }
+        if !compact: Text {
+            text: root.label;
+            font-size: 13px;
+            color: !root.enabled ? Design.muted : root.nav ? (root.selected ? #ffffff : #d7e2f5) :
+                root.emphasis ? white : Design.ink;
+            font-weight: root.selected || root.emphasis ? 700 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked(); return accept;
+            }
+            return reject;
+        }
+    }
+    tap := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+}
+
+export component StatusMark inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> tone;
+    spacing: 7px;
+    Rectangle {
+        width: 7px;
+        height: 7px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 4px;
+        background: root.tone == 2 ? Design.danger : root.tone == 1 ? Design.warn :
+            root.tone == 0 ? Design.good : Design.muted;
+    }
+    Text {
+        text: root.label;
+        color: root.tone == 2 ? Design.danger : root.tone == 1 ? Design.warn :
+            root.tone == 0 ? Design.good : Design.muted;
+        vertical-alignment: center;
+        font-size: 12px;
+        overflow: elide;
+    }
+}

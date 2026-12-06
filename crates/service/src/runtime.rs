@@ -169,10 +169,11 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                             .as_mut()
                             .ok_or_else(|| ReplyError::code("ADMIN_STORAGE_UNAVAILABLE"))?;
                         if command.requires_admin() {
-                            auth.authorize(
+                            auth.check_session(
                                 peer.identity,
                                 session.as_ref(),
                                 std::time::Instant::now(),
+                                !matches!(command, Command::Admin(AdminCommand::SessionStatus)),
                             )
                             .inspect_err(|error| {
                                 journal.write("WARN", &error.code, None, None);
@@ -196,6 +197,10 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                             .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                             .recovery_command(command, peer.service_account, root),
                         Command::Risk(command) => risk.handle(command),
+                        Command::Journal(filter) => journal
+                            .read(&filter)
+                            .map(Payload::Journal)
+                            .map_err(|error| ReplyError::io("JOURNAL_READ_FAILED", &error)),
                         other => state.lock().expect("service state lock").handle(other),
                     }
                 });
@@ -467,6 +472,9 @@ impl Manager {
             Command::Directory { id } => Ok(Payload::Directory(Box::new(
                 self.entries[self.index(id)?].details(),
             ))),
+            Command::DirectoryDashboard => Ok(Payload::DirectoryDashboard(
+                self.entries.iter().map(Entry::details).collect(),
+            )),
             Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
             Command::ProtectionCapabilities => {
                 let kernel_audit = self.kernel.status();
@@ -503,7 +511,7 @@ impl Manager {
                 .as_ref()
                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                 .handle(command),
-            Command::Recovery(_) | Command::Risk(_) | Command::Admin(_) => {
+            Command::Recovery(_) | Command::Risk(_) | Command::Admin(_) | Command::Journal(_) => {
                 Err(ReplyError::code("INVALID_REQUEST"))
             }
             Command::Add(mut options) => {

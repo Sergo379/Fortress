@@ -69,6 +69,7 @@ pub enum AdminCommand {
     Enroll(Password),
     Login(Password),
     Logout,
+    SessionStatus,
     Change(Password),
     SetIdle {
         seconds: u16,
