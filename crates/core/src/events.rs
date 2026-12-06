@@ -145,6 +145,7 @@ pub struct FileEvent {
     pub object: ObjectKind,
     pub source: EventSource,
     pub file_size: Option<u64>,
+    pub previous_file_size: Option<u64>,
     pub modified_at: Option<SystemTime>,
     pub is_link: bool,
 }
@@ -160,6 +161,7 @@ impl FileEvent {
             object: ObjectKind::Unknown,
             source: EventSource::Unknown,
             file_size: None,
+            previous_file_size: None,
             modified_at: None,
             is_link: false,
         }

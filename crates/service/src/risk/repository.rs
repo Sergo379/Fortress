@@ -1,0 +1,547 @@
+use std::io;
+
+use fortress_core::{DirectoryId, IncidentId};
+use fortress_ipc::{DetectionPolicy, Page, ReviewOutcome};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+use super::{
+    model::{Assessment, Level},
+    policy::Decision,
+};
+use crate::backup::{browser, database::sql};
+
+const HOUR_MS: i64 = 3_600_000;
+const GROUP_MS: i64 = 10_000;
+const HISTORY_PER_INCIDENT: i64 = 96;
+
+pub fn effective(
+    conn: &Connection,
+    directory: Option<DirectoryId>,
+) -> io::Result<(i64, DetectionPolicy)> {
+    let scoped = directory.map(|id| id.to_string());
+    let row = conn
+        .query_row(
+            "SELECT revision,body FROM risk_policies WHERE scope='global' OR scope=?1
+        ORDER BY CASE WHEN scope='global' THEN 1 ELSE 0 END LIMIT 1",
+            [scoped],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    if let Some((version, body)) = row {
+        let policy: DetectionPolicy = serde_json::from_str(&body).map_err(io::Error::other)?;
+        if !policy.valid() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok((version, policy))
+    } else {
+        Ok((1, DetectionPolicy::default()))
+    }
+}
+
+pub fn update(
+    conn: &Connection,
+    directory: Option<DirectoryId>,
+    policy: &DetectionPolicy,
+    now: i64,
+) -> io::Result<i64> {
+    if !policy.valid() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let scope = directory.map_or_else(|| "global".into(), |id| id.to_string());
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
+    let revision: i64 = tx
+        .query_row(
+            "SELECT max(1,coalesce(max(revision),1))+1 FROM risk_policies",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    tx.execute("INSERT INTO risk_policies VALUES(?1,?2,?3,?4)
+        ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,body=excluded.body,updated_utc=excluded.updated_utc",
+        params![scope,revision,encode(policy)?,now]).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(revision)
+}
+
+fn encode(value: &impl serde::Serialize) -> io::Result<String> {
+    serde_json::to_string(value).map_err(io::Error::other)
+}
+
+fn value(data: &str) -> rusqlite::Result<Value> {
+    serde_json::from_str(data).map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+pub fn active(conn: &Connection, directory: DirectoryId) -> io::Result<Option<String>> {
+    conn.query_row(
+        "SELECT i.id FROM incidents i JOIN incident_roots r ON r.incident=i.id
+        WHERE r.directory=?1 AND i.state!='resolved' ORDER BY i.id DESC LIMIT 1",
+        [directory.to_string()],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql)
+}
+
+pub struct Registration<'a> {
+    pub score: &'a Assessment,
+    pub policy: &'a DetectionPolicy,
+    pub decision: &'a Decision,
+    pub gap: bool,
+    pub reconciled: bool,
+    pub content: &'a [super::content::Report],
+}
+
+pub struct Registered {
+    pub id: String,
+    pub changed: bool,
+    pub leased: bool,
+}
+
+pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result<Registered> {
+    let Registration {
+        score,
+        policy,
+        decision,
+        gap,
+        reconciled,
+        content,
+    } = registration;
+    let directory = score.directory.to_string();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
+    let own = active(&tx, score.directory)?;
+    let shared = if own.is_none()
+        && score.contextual
+        && score.level >= Level::Suspicious
+        && score.evidence[6].normalized_bp == Some(10_000)
+        && score.evidence[2].normalized_bp.is_some_and(|bp| bp >= 5000)
+    {
+        tx.query_row(
+            "SELECT id FROM incidents WHERE state!='resolved' AND updated_utc BETWEEN ?1 AND ?2
+            AND json_extract(evidence,'$.assessment.evidence[2].normalized_bp')>=5000
+            ORDER BY updated_utc DESC LIMIT 1",
+            params![score.utc.saturating_sub(GROUP_MS), score.utc],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql)?
+    } else {
+        None
+    };
+    let previous = own.or(shared);
+    let id = previous
+        .clone()
+        .unwrap_or_else(|| IncidentId::new().to_string());
+    let feature_data = encode(&json!({"assessment":score,"content":content}))?;
+    let proposed = encode(decision)?;
+    let level = encode(&score.level)?.trim_matches('"').to_owned();
+    let target = match score.level {
+        Level::Critical => "awaiting_decision",
+        Level::High => "open",
+        _ => "investigating",
+    };
+    let mut changed = false;
+    if previous.is_none() {
+        tx.execute("INSERT INTO incidents(id,first_utc,updated_utc,state,level,peak,coverage,incomplete,affected,revision,policy,evidence,recommendation)
+            VALUES(?1,?2,?2,'investigating',?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![id,score.utc,level,score.score,score.coverage,score.incomplete,score.windows[1].estimated_affected as i64,
+                score.policy_version,encode(policy)?,feature_data,proposed]).map_err(sql)?;
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INCIDENT_DETECTED",
+            json!({"directory":directory,"phase":"investigating"}),
+        )?;
+        changed = true;
+    }
+    let (state, peak): (String, u8) = tx
+        .query_row(
+            "SELECT state,peak FROM incidents WHERE id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(sql)?;
+    let transition = promote(&state, target);
+    if transition != state {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INCIDENT_STATE_CHANGED",
+            json!({"from":state,"to":transition}),
+        )?;
+        changed = true;
+    }
+    tx.execute(
+        "UPDATE incidents SET updated_utc=max(updated_utc,?2),state=?3,
+        level=CASE WHEN ?5>=peak THEN ?4 ELSE level END,peak=max(peak,?5),coverage=?6,
+        incomplete=incomplete OR ?7,affected=max(affected,?8),
+        evidence=CASE WHEN ?5>=peak OR ?7 THEN ?9 ELSE evidence END,
+        recommendation=CASE WHEN ?5>=peak OR ?7 THEN ?10 ELSE recommendation END
+        WHERE id=?1 AND state!='resolved'",
+        params![
+            id,
+            score.utc,
+            transition,
+            level,
+            score.score,
+            score.coverage,
+            score.incomplete,
+            score.windows[1].estimated_affected as i64,
+            feature_data,
+            proposed
+        ],
+    )
+    .map_err(sql)?;
+    let old_gap: Option<bool> = tx
+        .query_row(
+            "SELECT gap_pending FROM incident_roots WHERE incident=?1 AND directory=?2",
+            params![id, directory],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let onset = score.onset_utc.min(score.utc);
+    let guard = decision.protect_previous && (!reconciled || score.level >= Level::Suspicious);
+    tx.execute(
+        "INSERT INTO incident_roots(incident,directory,onset,last_utc,protect,gap_pending)
+        VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(incident,directory) DO UPDATE SET onset=min(onset,excluded.onset),
+            last_utc=max(last_utc,excluded.last_utc),protect=protect OR excluded.protect,
+            gap_pending=CASE WHEN ?7 THEN 0 ELSE gap_pending OR excluded.gap_pending END",
+        params![
+            id,
+            directory,
+            onset,
+            score.utc,
+            guard,
+            gap && !reconciled,
+            reconciled
+        ],
+    )
+    .map_err(sql)?;
+    if old_gap.is_none() {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INCIDENT_DIRECTORY_LINKED",
+            json!({"directory":directory}),
+        )?;
+    }
+    if gap && old_gap != Some(true) {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "OBSERVATION_GAP",
+            json!({"history_complete":false,"reconciled":reconciled}),
+        )?;
+    }
+    if reconciled && (gap || old_gap == Some(true)) {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INDEX_RECONCILED",
+            json!({"history_complete":false}),
+        )?;
+    }
+    let leased = if guard {
+        let candidate:Option<String>=tx.query_row("SELECT s.id FROM snapshots s JOIN incident_roots r
+            ON r.directory=s.directory_id AND r.incident=?1 WHERE s.directory_id=?2 AND s.state='completed'
+            AND s.created_utc_ms<r.onset AND s.integrity!='damaged' AND s.risk_suspect=0
+            ORDER BY s.created_utc_ms DESC,s.id DESC LIMIT 1",params![id,directory],|row|row.get(0)).optional().map_err(sql)?;
+        let mut found = false;
+        if let Some(snapshot) = candidate {
+            found = true;
+            if tx
+                .execute(
+                    "INSERT OR IGNORE INTO incident_points VALUES(?1,?2,?3,'previous',1)",
+                    params![id, snapshot, directory],
+                )
+                .map_err(sql)?
+                == 1
+            {
+                history(
+                    &tx,
+                    &id,
+                    score.utc,
+                    "INCIDENT_PREVIOUS_POINT_PROTECTED",
+                    json!({"snapshot":snapshot}),
+                )?;
+            }
+            tx.execute("UPDATE incident_points SET leased=1 WHERE incident=?1 AND snapshot=?2 AND relation='previous'",params![id,snapshot]).map_err(sql)?;
+        } else if old_gap.is_none() || changed {
+            history(&tx, &id, score.utc, "INCIDENT_NO_PREVIOUS_POINT", json!({}))?;
+        }
+        found
+    } else {
+        false
+    };
+    if reconciled && score.level == Level::Normal {
+        tx.execute(
+            "UPDATE incident_points SET leased=0 WHERE incident=?1 AND directory=?2",
+            params![id, directory],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "UPDATE incident_roots SET protect=0 WHERE incident=?1 AND directory=?2",
+            params![id, directory],
+        )
+        .map_err(sql)?;
+    }
+    if decision.mark_later {
+        let updated = tx
+            .execute(
+                "UPDATE snapshots SET risk_suspect=1 WHERE directory_id=?1 AND created_utc_ms>=?2
+            AND state IN ('completed','partial') AND risk_suspect=0",
+                params![directory, onset],
+            )
+            .map_err(sql)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO incident_points(incident,snapshot,directory,relation,leased)
+            SELECT ?1,id,?2,'later',0 FROM snapshots WHERE directory_id=?2 AND created_utc_ms>=?3
+            AND state IN ('completed','partial') ORDER BY id DESC LIMIT 128",
+            params![id, directory, onset],
+        )
+        .map_err(sql)?;
+        if updated != 0 {
+            history(
+                &tx,
+                &id,
+                score.utc,
+                "INCIDENT_LATER_POINTS_MARKED",
+                json!({"count":updated}),
+            )?;
+        }
+    }
+    if decision.notify && (changed || score.score > peak) {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INCIDENT_NOTIFICATION_JOURNALED",
+            json!({"level":level}),
+        )?;
+    }
+    if decision.candidate_review && changed {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "RECOVERY_REVIEW_REQUIRED",
+            json!({
+                "candidate":leased,"automatic_write":false,"containment_confirmed":false,"conditions":policy.response
+            }),
+        )?;
+    }
+    tx.commit().map_err(sql)?;
+    Ok(Registered {
+        id,
+        changed,
+        leased,
+    })
+}
+
+fn promote<'a>(from: &'a str, to: &'a str) -> &'a str {
+    match (from, to) {
+        ("investigating", "open" | "awaiting_decision") | ("open", "awaiting_decision") => to,
+        _ => from,
+    }
+}
+
+fn history(conn: &Connection, id: &str, utc: i64, code: &str, detail: Value) -> io::Result<()> {
+    conn.execute(
+        "INSERT INTO incident_history(incident,utc,code,detail) VALUES(?1,?2,?3,?4)",
+        params![id, utc, code, encode(&detail)?],
+    )
+    .map_err(sql)?;
+    conn.execute("DELETE FROM incident_history WHERE incident=?1
+        AND seq NOT IN (SELECT seq FROM incident_history WHERE incident=?1 ORDER BY seq DESC LIMIT ?2)
+        AND seq!=(SELECT min(seq) FROM incident_history WHERE incident=?1)",
+        params![id,HISTORY_PER_INCIDENT-1]).map_err(sql)?;
+    Ok(())
+}
+
+pub fn mark_snapshot(
+    tx: &Transaction<'_>,
+    snapshot: &str,
+    directory: DirectoryId,
+) -> io::Result<()> {
+    let inserted=tx.execute("INSERT OR IGNORE INTO incident_points(incident,snapshot,directory,relation,leased)
+        SELECT i.id,s.id,r.directory,'later',0 FROM snapshots s JOIN incident_roots r ON s.directory_id=r.directory
+        JOIN incidents i ON i.id=r.incident WHERE s.id=?1 AND r.directory=?2 AND i.state IN ('open','awaiting_decision')
+        AND r.protect=1 AND s.created_utc_ms>=r.onset",params![snapshot,directory.to_string()]).map_err(sql)?;
+    if inserted > 0 {
+        tx.execute(
+            "UPDATE snapshots SET risk_suspect=1 WHERE id=?1",
+            [snapshot],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+pub fn resolve(
+    conn: &Connection,
+    id: IncidentId,
+    outcome: ReviewOutcome,
+    utc: i64,
+) -> io::Result<()> {
+    let id = id.to_string();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
+    let state = tx
+        .query_row("SELECT state FROM incidents WHERE id=?1", [&id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    if state == "resolved" {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let pending: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM incident_roots WHERE incident=?1 AND gap_pending=1)",
+            [&id],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if pending {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    tx.execute(
+        "UPDATE incidents SET state='resolved',result=?2,resolved_utc=?3 WHERE id=?1",
+        params![id, encode(&outcome)?, utc],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "UPDATE incident_points SET leased=0 WHERE incident=?1",
+        [&id],
+    )
+    .map_err(sql)?;
+    history(
+        &tx,
+        &id,
+        utc,
+        "INCIDENT_ADMIN_REVIEW",
+        json!({"from":state,"to":"resolved","outcome":outcome}),
+    )?;
+    tx.commit().map_err(sql)
+}
+
+pub fn rotate(conn: &Connection, now: i64, days: u16) -> io::Result<()> {
+    conn.execute(
+        "DELETE FROM incidents WHERE id IN (SELECT id FROM incidents
+        WHERE state='resolved' AND resolved_utc<?1 ORDER BY id LIMIT 64)",
+        [now.saturating_sub(i64::from(days) * 24 * HOUR_MS)],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+const INCIDENT_LIST: &str = "SELECT id,first_utc,updated_utc,state,level,peak,coverage,incomplete,affected,revision,result FROM incidents";
+
+pub fn list(conn: &Connection, unresolved: bool, page: &Page) -> io::Result<Value> {
+    browser::select(
+        conn,
+        &format!(
+            "{INCIDENT_LIST} WHERE (?1=0 OR state!='resolved') ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+        ),
+        params![unresolved, browser::limit(page)?, page.offset],
+        page,
+        incident_row,
+    )
+}
+
+fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id":r.get::<_,String>(0)?,"first_utc":r.get::<_,i64>(1)?,"updated_utc":r.get::<_,i64>(2)?,
+        "state":r.get::<_,String>(3)?,"level":r.get::<_,String>(4)?,"peak_score":r.get::<_,u8>(5)?,"coverage":r.get::<_,u8>(6)?,
+        "incomplete":r.get::<_,bool>(7)?,"affected":r.get::<_,i64>(8)?,"policy_version":r.get::<_,i64>(9)?,
+        "result":r.get::<_,Option<String>>(10)?.as_deref().map(value).transpose()?}),
+    )
+}
+
+pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
+    let id = id.to_string();
+    let mut item = conn
+        .query_row(&format!("{INCIDENT_LIST} WHERE id=?1"), [&id], incident_row)
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let (evidence, decision, policy) = conn
+        .query_row(
+            "SELECT evidence,recommendation,policy FROM incidents WHERE id=?1",
+            [&id],
+            |r| {
+                Ok((
+                    value(&r.get::<_, String>(0)?)?,
+                    value(&r.get::<_, String>(1)?)?,
+                    value(&r.get::<_, String>(2)?)?,
+                ))
+            },
+        )
+        .map_err(sql)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT directory,onset,protect,gap_pending FROM incident_roots
+        WHERE incident=?1 ORDER BY directory LIMIT 16",
+        )
+        .map_err(sql)?;
+    let roots = stmt
+        .query_map([&id], |r| {
+            Ok(
+                json!({"directory":r.get::<_,String>(0)?,"onset":r.get::<_,i64>(1)?,
+        "protection_requested":r.get::<_,bool>(2)?,"gap_pending":r.get::<_,bool>(3)?}),
+            )
+        })
+        .map_err(sql)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql)?;
+    item["directories"] = json!(roots);
+    item["evidence"] = evidence;
+    item["decision"] = decision;
+    item["policy"] = policy;
+    Ok(item)
+}
+
+pub fn actions(conn: &Connection, id: IncidentId, page: &Page) -> io::Result<Value> {
+    browser::select(
+        conn,
+        "SELECT seq,utc,code,detail FROM incident_history WHERE incident=?1
+        ORDER BY seq DESC LIMIT ?2 OFFSET ?3",
+        params![id.to_string(), browser::limit(page)?, page.offset],
+        page,
+        |r| {
+            Ok(
+                json!({"sequence":r.get::<_,i64>(0)?,"utc":r.get::<_,i64>(1)?,"code":r.get::<_,String>(2)?,
+        "result":value(&r.get::<_,String>(3)?)?}),
+            )
+        },
+    )
+}
+
+pub fn versions(conn: &Connection, id: IncidentId, page: &Page) -> io::Result<Value> {
+    browser::select(conn,"SELECT p.snapshot,p.directory,p.relation,p.leased,e.path,e.version_id,o.state,s.integrity
+        FROM incident_points p JOIN snapshots s ON s.id=p.snapshot
+        LEFT JOIN snapshot_entries e ON e.snapshot_id=p.snapshot
+        LEFT JOIN file_versions v ON v.id=e.version_id LEFT JOIN storage_objects o ON o.id=v.object_id
+        WHERE p.incident=?1 AND (e.version_id IS NOT NULL OR s.files=0)
+        ORDER BY p.snapshot DESC,e.path LIMIT ?2 OFFSET ?3",
+        params![id.to_string(),browser::limit(page)?,page.offset],page,
+        |r|Ok(json!({"snapshot":r.get::<_,String>(0)?,"directory":r.get::<_,String>(1)?,
+        "relation":r.get::<_,String>(2)?,"retention_protected":r.get::<_,bool>(3)?,
+        "path":r.get::<_,Option<String>>(4)?,"version":r.get::<_,Option<String>>(5)?,
+        "object_state":r.get::<_,Option<String>>(6)?,"snapshot_integrity":r.get::<_,String>(7)?})))
+}
+
+pub fn policies(conn: &Connection, page: &Page) -> io::Result<Value> {
+    browser::select(conn,"SELECT scope,revision,updated_utc FROM risk_policies
+        UNION ALL SELECT 'global',1,0 WHERE NOT EXISTS(SELECT 1 FROM risk_policies WHERE scope='global')
+        ORDER BY 1 LIMIT ?1 OFFSET ?2",params![browser::limit(page)?,page.offset],page,
+        |r|Ok(json!({"scope":r.get::<_,String>(0)?,"version":r.get::<_,i64>(1)?,"updated_utc":r.get::<_,i64>(2)?})))
+}

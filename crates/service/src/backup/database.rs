@@ -70,7 +70,7 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
                 .map_err(sql)?;
             tx.pragma_update(None, "user_version", 1).map_err(sql)?;
             tx.commit().map_err(sql)?;
-        } else if !(1..=2).contains(&version) {
+        } else if !(1..=3).contains(&version) {
             return Err(invalid("unsupported database schema version"));
         }
         if version < 2 {
@@ -80,6 +80,15 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
             tx.execute("INSERT INTO schema_migrations VALUES (2,?1)", [now()])
                 .map_err(sql)?;
             tx.pragma_update(None, "user_version", 2).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+        }
+        if version < 3 {
+            let tx = db.transaction().map_err(sql)?;
+            tx.execute_batch(include_str!("../risk/schema.sql"))
+                .map_err(sql)?;
+            tx.execute("INSERT INTO schema_migrations VALUES (3,?1)", [now()])
+                .map_err(sql)?;
+            tx.pragma_update(None, "user_version", 3).map_err(sql)?;
             tx.commit().map_err(sql)?;
         }
         let check: String = db
@@ -239,7 +248,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Value> {
 
 pub fn snap_status(db: &Connection, id: SnapshotId) -> Result<Value> {
     db.query_row(
-        "SELECT id,directory_id,kind,state,created_utc_ms,files,changed,skipped,logical,physical_added,integrity,pinned FROM snapshots WHERE id=?1",
+        "SELECT id,directory_id,kind,state,created_utc_ms,files,changed,skipped,logical,physical_added,integrity,pinned,risk_suspect FROM snapshots WHERE id=?1",
         [id.to_string()], snap_row).map_err(sql)
 }
 
@@ -250,7 +259,7 @@ pub fn snaps(
     limit: u16,
 ) -> Result<Value> {
     let mut stmt = db.prepare_cached(
-        "SELECT id,directory_id,kind,state,created_utc_ms,files,changed,skipped,logical,physical_added,integrity,pinned FROM snapshots \
+        "SELECT id,directory_id,kind,state,created_utc_ms,files,changed,skipped,logical,physical_added,integrity,pinned,risk_suspect FROM snapshots \
         WHERE (?1 IS NULL OR directory_id=?1) AND (?2 IS NULL OR id<?2) ORDER BY id DESC LIMIT ?3").map_err(sql)?;
     let values = stmt
         .query_map(
@@ -283,7 +292,8 @@ fn snap_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "created_utc_ms": row.get::<_,i64>(4)?, "files": row.get::<_,i64>(5)?,
         "changed": row.get::<_,i64>(6)?, "skipped": row.get::<_,i64>(7)?,
         "logical_bytes": row.get::<_,i64>(8)?, "added_bytes": row.get::<_,i64>(9)?,
-        "integrity": row.get::<_,String>(10)?, "pinned": row.get::<_,bool>(11)?
+        "integrity": row.get::<_,String>(10)?, "pinned": row.get::<_,bool>(11)?,
+        "risk_suspect":row.get::<_,bool>(12)?
     }))
 }
 

@@ -2,6 +2,21 @@
 
 Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
 
+## Обнаружение угроз v0.5.0
+
+Fortress оценивает файловые изменения в защищаемых каталогах и сохраняет причины оценки. При инциденте поддерживаемая защита относится к резервным версиям. Служба может удержать предшествующую точку от очистки и пометить более поздние точки для проверки. Операции записи исходных файлов выполняются через прежний ручной план восстановления.
+
+~~~powershell
+fortress-cli risk status
+fortress-cli risk explain DIRECTORY_ID
+fortress-cli incidents list --active
+fortress-cli incidents info INCIDENT_ID
+fortress-cli incidents versions INCIDENT_ID
+fortress-cli policies show global
+~~~
+
+Новым командам нужен управляющий канал IPC v5. Обновляйте CLI, GUI и службу совместно. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Испытания](docs/test-results/stage-5.md)
+
 ## Восстановление v0.4.0
 
 CLI показывает состав точек и историю файлов. Запуск восстановления требует явного подтверждения запланированных действий. Для альтернативного расположения добавьте каталог через `directories add` и передайте его UUID в `--to-directory`. Пример восстановления одного файла:
@@ -69,6 +84,7 @@ cargo test --workspace --locked
 cargo build --workspace --locked
 cargo build --workspace --release --locked
 pwsh -NoProfile -File scripts/benchmark-stage4-windows.ps1 -BinaryDirectory target/release
+pwsh -NoProfile -File scripts/benchmark-stage5-windows.ps1 -BinaryDirectory target/release
 ~~~
 
 Тесты и бенчмарк создают уникальные тестовые каталоги. Для межпроцессного теста Windows нужен обычный сеанс пользователя с доступом к Named Pipes. Rust и Cargo 1.100.1 с Edition 2024 остаются эталонной средой сборки.

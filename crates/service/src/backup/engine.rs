@@ -226,6 +226,7 @@ pub fn capture(
     let state = if skipped == 0 { "completed" } else { "partial" };
     tx.execute("UPDATE snapshots SET state=?2,files=?3,changed=?4,skipped=?5,logical=?6,physical_added=?7,manifest=?8 WHERE id=?1",
         params![snapshot,state,db::integer(files)?,db::integer(changed)?,db::integer(skipped)?,db::integer(logical)?,db::integer(physical)?,manifest]).map_err(sql)?;
+    crate::risk::repository::mark_snapshot(&tx, &snapshot, id)?;
     tx.execute(
         "UPDATE backup_jobs SET snapshot_id=?2,processed_files=total_files WHERE id=?1",
         params![request.job.to_string(), snapshot],

@@ -89,6 +89,8 @@ fn snapshots(db: &Connection, filter: &SnapshotFilter) -> io::Result<Value> {
                (SELECT count(*) FROM snapshot_entries e WHERE e.snapshot_id=s.id AND e.version_id IS NULL),
                EXISTS(SELECT 1 FROM snapshot_entries e JOIN file_versions v ON v.id=e.version_id
                    WHERE e.snapshot_id=s.id AND v.protected=1)
+                OR EXISTS(SELECT 1 FROM incident_points p WHERE p.snapshot=s.id AND p.leased=1),
+               s.risk_suspect
         FROM snapshots s JOIN directories d ON d.id=s.directory_id
         WHERE (?1 IS NULL OR s.id=?1) AND (?2 IS NULL OR s.directory_id=?2)
         AND (?3 IS NULL OR s.created_utc_ms>=?3) AND (?4 IS NULL OR s.created_utc_ms<=?4)
@@ -115,7 +117,8 @@ fn snapshots(db: &Connection, filter: &SnapshotFilter) -> io::Result<Value> {
                 "kind":row.get::<_,String>(3)?, "state":row.get::<_,String>(4)?, "created_utc_ms":row.get::<_,i64>(5)?,
                 "files":row.get::<_,i64>(6)?, "skipped":row.get::<_,i64>(7)?, "logical_bytes":row.get::<_,i64>(8)?,
                 "added_bytes":row.get::<_,i64>(9)?, "integrity":row.get::<_,String>(10)?, "pinned":pinned,
-                "directories":row.get::<_,i64>(12)?, "protected":pinned || row.get::<_,bool>(13)?
+                "directories":row.get::<_,i64>(12)?, "protected":pinned || row.get::<_,bool>(13)?,
+                "risk_suspect":row.get::<_,bool>(14)?
             }))
         },
     )
@@ -136,7 +139,8 @@ fn versions(db: &Connection, filter: &FileFilter) -> io::Result<Value> {
             SELECT v.id, v.tracked_id, f.directory_id, replace(v.path,char(92),'/') AS path, v.backed_up_utc_ms,
                    o.length, o.sha256, o.state, v.protected,
                    (SELECT count(*) FROM snapshot_entries e WHERE e.version_id=v.id) AS points,
-                   f.identity
+                   f.identity,
+                   EXISTS(SELECT 1 FROM snapshots s WHERE s.job_id=v.job_id AND s.risk_suspect=1) AS risk_suspect
             FROM file_versions v JOIN tracked_files f ON f.id=v.tracked_id JOIN storage_objects o ON o.id=v.object_id
             WHERE v.visible=1 AND (?1 IS NULL OR v.tracked_id=?1) AND (?2 IS NULL OR f.directory_id=?2)
             AND (?3 IS NULL OR v.backed_up_utc_ms>=?3) AND (?4 IS NULL OR v.backed_up_utc_ms<=?4)
@@ -159,7 +163,8 @@ fn versions(db: &Connection, filter: &FileFilter) -> io::Result<Value> {
                 "size":row.get::<_,i64>(5)?, "sha256":hex(&row.get::<_,Vec<u8>>(6)?),
                 "object_state":state, "integrity":object_integrity(Some(&state)), "available":state=="ready",
                 "protected":row.get::<_,bool>(8)?, "snapshot_count":row.get::<_,i64>(9)?,
-                "identity_basis":if row.get::<_,String>(10)?.is_empty() { "unknown" } else { "platform_inferred" }
+                "identity_basis":if row.get::<_,String>(10)?.is_empty() { "unknown" } else { "platform_inferred" },
+                "risk_suspect":row.get::<_,bool>(11)?
             }))
         })
 }

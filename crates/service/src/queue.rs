@@ -27,6 +27,7 @@ pub struct Queue {
     buffer: Mutex<Buffer>,
     ready: Condvar,
     backup: Option<Arc<crate::backup::Signals>>,
+    risk: Option<Arc<crate::risk::Signals>>,
 }
 
 impl Queue {
@@ -40,6 +41,7 @@ impl Queue {
             }),
             ready: Condvar::new(),
             backup: None,
+            risk: None,
         }
     }
 
@@ -48,15 +50,43 @@ impl Queue {
         self
     }
 
+    pub fn with_risk(mut self, risk: Arc<crate::risk::Signals>) -> Self {
+        self.risk = Some(risk);
+        self
+    }
+
+    pub fn raw(&self, directory: DirectoryId) {
+        if let Some(risk) = &self.risk {
+            risk.raw(directory);
+        }
+    }
+
+    pub fn known(&self, directory: DirectoryId, files: usize, reconciled: bool) {
+        if let Some(risk) = &self.risk {
+            risk.known(directory, files, reconciled);
+        }
+    }
+
     pub fn gap(&self, directory: DirectoryId) {
         if let Some(backup) = &self.backup {
             backup.gap(directory);
+        }
+        if let Some(risk) = &self.risk {
+            risk.gap(directory);
         }
     }
 
     pub fn push(&self, work: Work) -> bool {
         if let Some(backup) = &self.backup {
             backup.event(&work.event);
+        }
+        if self
+            .risk
+            .as_ref()
+            .is_some_and(|risk| !risk.event(&work.event))
+        {
+            self.gap(work.event.directory_id);
+            return false;
         }
         let mut buffer = self.buffer.lock().expect("event queue lock");
         if buffer.closed || buffer.items.len() >= self.capacity {
@@ -139,7 +169,7 @@ pub fn process(queue: &Queue) {
         }
         let deadline = pending.values().map(|item| item.expires).min();
         match queue.take(deadline) {
-            Take::Work(item) => process_one(&mut pending, item),
+            Take::Work(item) => process_one(&mut pending, item, queue.risk.as_deref()),
             Take::Deadline => {}
             Take::Closed => break,
         }
@@ -149,7 +179,11 @@ pub fn process(queue: &Queue) {
     }
 }
 
-fn process_one(pending: &mut HashMap<Key, Pending>, item: Work) {
+fn process_one(
+    pending: &mut HashMap<Key, Pending>,
+    item: Work,
+    risk: Option<&crate::risk::Signals>,
+) {
     let id = item.event.directory_id;
     if item.event.change.operation() != FileOperation::Modify {
         // Structural operations are barriers. Earlier modifications on this
@@ -165,6 +199,9 @@ fn process_one(pending: &mut HashMap<Key, Pending>, item: Work) {
     }
     let key = (id, item.event.change.path().to_owned());
     if let Some(previous) = pending.get_mut(&key) {
+        if let Some(risk) = risk {
+            risk.coalesced(id);
+        }
         item.health
             .lock()
             .expect("directory health lock")

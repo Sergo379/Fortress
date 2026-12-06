@@ -3,6 +3,7 @@
 mod backup;
 mod journal;
 mod queue;
+mod risk;
 mod runtime;
 mod settings;
 mod watcher;

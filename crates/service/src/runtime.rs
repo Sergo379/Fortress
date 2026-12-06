@@ -10,6 +10,7 @@ use fortress_ipc::{
 
 use crate::backup::{self, Backup};
 use crate::queue::{self, Queue};
+use crate::risk::Risk;
 use crate::settings::{MAX_DIRECTORIES, SavedDirectory, Settings, Store, normalize};
 use crate::watcher::{Health, Worker};
 use crate::{Journal, NativeAdapter, Options, Stop};
@@ -32,13 +33,15 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             None
         }
     };
+    let risk = Arc::new(Risk::new(backup.as_deref(), &settings.directories));
     let listeners = Listener::bind(&options.endpoint, options.owner_control, stop.clone())
         .inspect_err(|error| {
             journal.write("ERROR", "IPC_BIND_FAILED", None, error.raw_os_error());
         })?;
     let queue = Arc::new(
         Queue::new(queue::CAPACITY)
-            .with_backup(backup.as_ref().map(|backup| backup.signals.clone())),
+            .with_backup(backup.as_ref().map(|backup| backup.signals.clone()))
+            .with_risk(risk.signals.clone()),
     );
     let manager = Mutex::new(Manager {
         phase: ServiceState::Starting,
@@ -49,9 +52,18 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         entries: Vec::new(),
         journal: journal.clone(),
         backup: backup.clone(),
+        risk: risk.clone(),
         storage: options.storage,
     });
     thread::scope(|scope| {
+        let risk_worker = scope.spawn(|| {
+            let _wake_on_panic = WakeOnPanic(&stop);
+            if let Err(error) = risk.run(backup.as_deref(), &stop, &journal) {
+                journal.write("WARN", "RISK_WORKER_FAILED", None, error.raw_os_error());
+                return false;
+            }
+            true
+        });
         let backup_worker = backup.as_ref().map(|backup| {
             scope.spawn(|| {
                 let _wake_on_panic = WakeOnPanic(&stop);
@@ -94,6 +106,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             let stop = &stop;
             let stage = &backup;
             let root = &state_root;
+            let risk = &risk;
             servers.push(scope.spawn(move || {
                 let _wake_on_panic = WakeOnPanic(stop);
                 let result = listener.run(|command, owner| match command {
@@ -101,6 +114,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                         .as_ref()
                         .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                         .recovery_command(command, owner, root),
+                    Command::Risk(command) => risk.handle(command),
                     other => state.lock().expect("service state lock").handle(other),
                 });
                 if let Err(error) = &result {
@@ -136,7 +150,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             manager.stop_workers()
         };
         queue.close();
+        risk.signals.close();
         let mut stopped_cleanly = consumer.join().is_ok() && workers_ok;
+        stopped_cleanly &= risk_worker.join().unwrap_or(false);
         if let Some(worker) = backup_worker {
             stopped_cleanly &= worker.join().is_ok();
         }
@@ -235,6 +251,7 @@ struct Manager {
     entries: Vec<Entry>,
     journal: Journal,
     backup: Option<Arc<Backup>>,
+    risk: Arc<Risk>,
     storage: std::path::PathBuf,
 }
 
@@ -336,6 +353,7 @@ impl Manager {
         if let Some(backup) = &self.backup {
             backup.signals.update(self.settings.directories.clone());
         }
+        self.risk.signals.configure(&self.settings.directories);
         Ok(())
     }
 
@@ -361,7 +379,7 @@ impl Manager {
                 .as_ref()
                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                 .handle(command),
-            Command::Recovery(_) => Err(ReplyError::code("INVALID_REQUEST")),
+            Command::Recovery(_) | Command::Risk(_) => Err(ReplyError::code("INVALID_REQUEST")),
             Command::Add(mut options) => {
                 if self.entries.len() >= MAX_DIRECTORIES {
                     return Err(ReplyError::code("DIRECTORY_LIMIT"));

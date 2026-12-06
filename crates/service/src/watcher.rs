@@ -65,6 +65,7 @@ impl Entry {
 struct Snapshot {
     paths: HashMap<PathBuf, Entry>,
     bytes: usize,
+    files: usize,
 }
 
 impl Snapshot {
@@ -72,6 +73,7 @@ impl Snapshot {
         Self {
             paths: HashMap::new(),
             bytes: 0,
+            files: 0,
         }
     }
 
@@ -83,13 +85,16 @@ impl Snapshot {
             }
             self.bytes += size;
         }
-        self.paths.insert(path, entry);
+        let previous = self.paths.insert(path, entry);
+        self.files += usize::from(entry.kind == Kind::File);
+        self.files -= usize::from(previous.is_some_and(|old| old.kind == Kind::File));
         Ok(())
     }
 
     fn remove(&mut self, path: &Path) {
-        if self.paths.remove(path).is_some() {
+        if let Some(old) = self.paths.remove(path) {
             self.bytes -= path.as_os_str().len();
+            self.files -= usize::from(old.kind == Kind::File);
         }
     }
 
@@ -97,10 +102,12 @@ impl Snapshot {
         self.remove(path);
         if subtree {
             let bytes = &mut self.bytes;
-            self.paths.retain(|entry, _| {
+            let files = &mut self.files;
+            self.paths.retain(|entry, metadata| {
                 let removed = path_starts_with(entry, path);
                 if removed {
                     *bytes -= entry.as_os_str().len();
+                    *files -= usize::from(metadata.kind == Kind::File);
                 }
                 !removed
             });
@@ -237,6 +244,7 @@ impl Snapshot {
         };
         event.is_link = entry.kind == Kind::Link;
         event.file_size = entry.size;
+        event.previous_file_size = self.paths.get(to).and_then(|previous| previous.size);
         event.modified_at = entry.modified;
         match &event.change {
             FileChange::Created(path) | FileChange::Modified(path) => {
@@ -405,6 +413,7 @@ fn watch(
             health.state = MonitoringState::Watching;
         }
         previous = current;
+        queue.known(saved.id, previous.files, true);
         established = true;
         retry = FIRST_RETRY;
         let fault = receive(
@@ -451,6 +460,7 @@ fn receive(
         remaining = remaining.saturating_sub(1);
         match monitor.next(drain.then_some(Duration::ZERO)) {
             Ok(Some(MonitorUpdate::File(mut event))) => {
+                queue.raw(saved.id);
                 let recorded_operation = event.change.operation();
                 match snapshot.apply(saved, &mut event) {
                     Ok(false) => continue,
@@ -467,6 +477,7 @@ fn receive(
                         ));
                     }
                 }
+                queue.known(saved.id, snapshot.files, false);
                 if !submit(
                     queue,
                     health,

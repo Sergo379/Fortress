@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fortress-core",
  "fortress-ipc",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "uuid",
@@ -1330,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fortress-ipc",
  "slint",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-ipc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fortress-core",
  "fortress-platform-linux",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-platform-linux"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fortress-core",
  "libc",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-platform-windows"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fortress-core",
  "windows-service",
@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-service"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aead-stream",
  "aes-gcm",

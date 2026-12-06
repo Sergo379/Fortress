@@ -19,6 +19,155 @@ struct Fixture {
 }
 
 #[test]
+fn risk_persists_an_incident_and_protects_the_previous_point_during_retention() {
+    use fortress_ipc::{
+        BackupCommand, BackupMode, BackupPolicy, DetectionPolicy, Page, ReviewOutcome, RiskCommand,
+    };
+    let fixture = Fixture::new();
+    let source = fixture.root.join("risk-fixture");
+    fs::create_dir(&source).unwrap();
+    for index in 0..36 {
+        fs::write(
+            source.join(format!("synthetic-{index}.txt")),
+            format!("test document {index}"),
+        )
+        .unwrap();
+    }
+    let service = fixture.start(true);
+    let client = Client::new(fixture.endpoint.clone());
+    let request = |command| match client.request(command).unwrap() {
+        Payload::Backup(value) | Payload::Risk(value) => value,
+        response => panic!("unexpected {response:?}"),
+    };
+    let risk = |command| request(Command::Risk(command));
+    let backup = |command| request(Command::Backup(command));
+    let settings = DetectionPolicy {
+        mode: Some(ProtectionProfile::Active),
+        thresholds: [22, 42, 80],
+        ..DetectionPolicy::default()
+    };
+    #[cfg(windows)]
+    assert_eq!(
+        client
+            .exchange(
+                Request::new(Command::Risk(RiskCommand::Update {
+                    directory: None,
+                    policy: settings.clone()
+                })),
+                false
+            )
+            .unwrap_err()
+            .code,
+        "ACCESS_DENIED"
+    );
+    let policy_revision = risk(RiskCommand::Update {
+        directory: None,
+        policy: settings,
+    })["version"]
+        .clone();
+    backup(BackupCommand::SetPolicy {
+        directory: None,
+        policy: BackupPolicy {
+            mode: BackupMode::Manual,
+            keep_minimum: 1,
+            keep_maximum: 1,
+            ..BackupPolicy::default()
+        },
+    });
+    let directory = add(&client, &source, true, Vec::new());
+    watching(&client, directory);
+    let baseline = until(Duration::from_secs(12), || {
+        let list = backup(BackupCommand::Snapshots {
+            directory: Some(directory),
+            after: None,
+            limit: 20,
+        });
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|point| point["state"] == "completed")
+            .map(|point| point["id"].clone())
+    });
+    for index in 0..30 {
+        fs::remove_file(source.join(format!("synthetic-{index}.txt"))).unwrap();
+    }
+    let id = until(Duration::from_secs(10), || {
+        let list = risk(RiskCommand::Incidents {
+            active: true,
+            page: Page::default(),
+        });
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["state"] == "open")
+            .map(|item| item["id"].as_str().unwrap().parse().unwrap())
+    });
+    let info = risk(RiskCommand::Incident { id });
+    assert_eq!(info["policy_version"], policy_revision);
+    assert_eq!(info["decision"]["prevention_available"], false);
+    let versions = risk(RiskCommand::Versions {
+        id,
+        page: Page::default(),
+    });
+    assert!(
+        versions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["snapshot"] == baseline && item["retention_protected"] == true)
+    );
+    assert!(!source.join("synthetic-1.txt").exists());
+    let started = backup(BackupCommand::Create { directory })["job"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    until(Duration::from_secs(12), || {
+        (backup(BackupCommand::Job { id: started })["state"] == "completed").then_some(())
+    });
+    let recent = backup(BackupCommand::Snapshots {
+        directory: Some(directory),
+        after: None,
+        limit: 20,
+    });
+    assert_eq!(recent["items"][0]["risk_suspect"], true);
+    let cleanup = backup(BackupCommand::Prune { dry_run: false })["job"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    until(Duration::from_secs(12), || {
+        (backup(BackupCommand::Job { id: cleanup })["state"] == "completed").then_some(())
+    });
+    assert!(
+        backup(BackupCommand::Snapshots {
+            directory: Some(directory),
+            after: None,
+            limit: 20
+        })["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == baseline)
+    );
+    service.stop();
+    let service = fixture.start(true);
+    assert_eq!(risk(RiskCommand::Incident { id })["state"], "open");
+    assert_eq!(
+        risk(RiskCommand::Resolve {
+            id,
+            outcome: ReviewOutcome::Reviewed
+        })["state"],
+        "resolved"
+    );
+    assert!(source.join("synthetic-35.txt").exists());
+    assert!(!source.join("synthetic-1.txt").exists());
+    service.stop();
+}
+
+#[test]
 fn recovery_ipc_checks_control_and_restores_selected_files() {
     use fortress_ipc::{
         BackupCommand, BackupMode, BackupPolicy, ConflictPolicy, Page, RecoveryCommand,

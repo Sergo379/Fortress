@@ -1,11 +1,11 @@
-mod browser;
-mod database;
+pub(crate) mod browser;
+pub(crate) mod database;
 mod engine;
-mod filesystem;
+pub(crate) mod filesystem;
 pub mod key_recovery;
 mod maintenance;
 mod objects;
-mod recovery;
+pub(crate) mod recovery;
 
 #[cfg(test)]
 mod tests;
@@ -220,6 +220,36 @@ pub struct Backup {
 }
 
 impl Backup {
+    pub fn vault_path(&self) -> &Path {
+        &self.store.root
+    }
+
+    pub fn risk_reference(
+        &self,
+        conn: &Connection,
+        directory: DirectoryId,
+        path: &str,
+        onset: i64,
+        limit: u16,
+        stop: &Stop,
+    ) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        use rusqlite::{OptionalExtension, params};
+        let id:Option<String>=conn.query_row("SELECT o.id FROM snapshots s JOIN snapshot_entries e ON e.snapshot_id=s.id
+            JOIN file_versions v ON v.id=e.version_id JOIN storage_objects o ON o.id=v.object_id
+            WHERE s.directory_id=?1 AND s.created_utc_ms<?2 AND s.state='completed' AND s.risk_suspect=0
+            AND s.integrity!='damaged' AND e.path=?3 AND o.state='ready' AND o.length<=?4 AND o.physical<=?5
+            ORDER BY s.id DESC LIMIT 1",params![directory.to_string(),onset,path,limit,u32::from(limit)+256],
+            |row|row.get(0)).optional().map_err(sql)?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let object = database::object(conn, &id)?;
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(usize::from(limit)));
+        self.store
+            .restore(&object, &mut *bytes, &Gate::new(stop.clone(), 0))?;
+        Ok(Some(bytes))
+    }
+
     pub fn open(path: &Path, directories: &[SavedDirectory], stop: &Stop) -> io::Result<Self> {
         let root = protect_root(path, directories)?;
         let lock = lock_vault(&root)?;

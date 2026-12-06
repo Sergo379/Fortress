@@ -1,0 +1,476 @@
+use super::model::{Assessment, AssessmentInput, Model, Observation};
+use super::{content, policy, repository};
+use fortress_core::{DirectoryId, FileOperation, ObjectKind};
+use fortress_ipc::{AnalysisDepth, DetectionPolicy, Page, ReviewOutcome};
+use rusqlite::{Connection, params};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+mod evaluation;
+
+fn event(tick: u64, fingerprint: u64, operation: FileOperation) -> Observation {
+    Observation {
+        tick,
+        utc: tick as i64,
+        fingerprint,
+        operation,
+        object: ObjectKind::File,
+        extension_changed: false,
+        moved: false,
+        size_changed: Some(false),
+        attributed: false,
+        path: None,
+        known_before: false,
+    }
+}
+
+fn evaluate(model: &mut Model, policy: &DetectionPolicy, tick: u64, population: u64) -> Assessment {
+    model.assess(AssessmentInput {
+        directory: DirectoryId::new(),
+        now: tick,
+        utc: tick as i64,
+        population: Some(population),
+        incomplete: false,
+        other_roots: 0,
+        content: None,
+        policy,
+        version: 1,
+        incident: false,
+    })
+}
+
+#[test]
+fn one_repeated_file_keeps_low_risk_and_pid_unavailable() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for i in 0..100 {
+        model.record(&event(i, 0, FileOperation::Modify));
+    }
+    let assessment = evaluate(&mut model, &policy, 110, 120);
+    assert_eq!(assessment.windows[0].estimated_unique, 1);
+    assert_eq!(assessment.evidence[4].normalized_bp, None);
+    assert!(assessment.score < policy.thresholds[0]);
+}
+
+#[test]
+fn initial_writes_to_new_files_remain_visible_without_an_edit_burst() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for i in 0..90 {
+        model.record(&event(i * 10, i, FileOperation::Create));
+        let mut write = event(i * 10 + 1, i, FileOperation::Modify);
+        write.size_changed = Some(true);
+        model.record(&write);
+    }
+    let score = evaluate(&mut model, &policy, 910, 300);
+    assert_eq!(score.windows[1].creates, 90);
+    assert_eq!(score.windows[1].modifies, 90);
+    assert_eq!(score.score, 0);
+}
+
+#[test]
+fn windows_expire_on_monotonic_time_and_bound_distinct_memory() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for i in 1..=120 {
+        let mut value = event(i * 100, i, FileOperation::Remove);
+        value.utc = 9_000_000 - (i as i64) * 1_000_000;
+        model.record(&value);
+    }
+    let assessed = evaluate(&mut model, &policy, 12_000, 255);
+    assert!(assessed.windows[0].removes < 20);
+    assert!(assessed.windows[1].removes > 90);
+    assert_eq!(assessed.windows[2].removes, 120);
+    assert!(assessed.score >= policy.thresholds[1]);
+    assert!(Model::memory_bytes() < 32 * 1024);
+    assert_eq!(model.windows(120_000)[2].removes, 0);
+    assert_eq!(model.windows(86_500_000)[4].removes, 0);
+}
+
+#[test]
+fn incomplete_evidence_does_not_inflate_score() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for i in 0..64 {
+        model.record(&event(5_000, i, FileOperation::Remove));
+    }
+    let assessment = model.assess(AssessmentInput {
+        directory: DirectoryId::new(),
+        now: 5_001,
+        utc: 99_000,
+        population: None,
+        incomplete: true,
+        other_roots: 0,
+        content: None,
+        policy: &policy,
+        version: 17,
+        incident: false,
+    });
+    assert!(assessment.incomplete);
+    assert!(assessment.coverage <= 55 && assessment.score <= assessment.coverage);
+    assert_eq!(assessment.evidence[1].normalized_bp, None);
+    assert_eq!(assessment.policy_version, 17);
+    assert!(assessment.next_analysis);
+    use super::model::Level;
+    for (score, level) in [
+        (29, Level::Normal),
+        (30, Level::Suspicious),
+        (59, Level::Suspicious),
+        (60, Level::High),
+        (79, Level::High),
+        (80, Level::Critical),
+    ] {
+        assert_eq!(Level::classify(score, policy.thresholds), level);
+    }
+}
+
+#[test]
+fn short_score_dips_do_not_clear_a_high_level() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for index in 0..100 {
+        model.record(&event(index * 97, index, FileOperation::Remove));
+    }
+    assert!(evaluate(&mut model, &policy, 10_000, 180).score >= policy.thresholds[1]);
+    let phase = evaluate(&mut model, &policy, 31_000, 180);
+    assert_eq!(phase.score, 0);
+    assert_eq!(phase.level, super::model::Level::High);
+    assert_eq!(
+        evaluate(&mut model, &policy, 33_001, 180).level,
+        super::model::Level::Normal
+    );
+}
+
+#[test]
+fn intake_is_bounded_and_reconciliation_does_not_erase_loss_counters() {
+    use crate::settings::SavedDirectory;
+    use fortress_core::{FileChange, FileEvent, RelativePath};
+    use fortress_ipc::DirectoryOptions;
+    let id = DirectoryId::new();
+    let saved = SavedDirectory {
+        id,
+        options: DirectoryOptions {
+            path: "fixture-root".into(),
+            name: "fixture".into(),
+            recursive: true,
+            exclusions: Vec::new(),
+            profile: Default::default(),
+            debounce_ms: 200,
+        },
+        paused: false,
+    };
+    let signal = super::Signals::new(&[saved]);
+    let change = FileEvent::observed(
+        id,
+        FileChange::Created(RelativePath::new("test.txt".into()).unwrap()),
+    );
+    for _ in 0..super::CAPACITY {
+        signal.raw(id);
+        assert!(signal.event(&change));
+    }
+    signal.raw(id);
+    assert!(!signal.event(&change));
+    signal.gap(id);
+    signal.known(id, 1, true);
+    let state = signal.input.lock().unwrap();
+    assert_eq!(state.events.len(), super::CAPACITY);
+    let counts = &state.stats[&id];
+    assert_eq!(counts.raw, super::CAPACITY as u64 + 1);
+    assert_eq!(counts.lost, 1);
+    assert_eq!(counts.reconciled, counts.gaps);
+}
+
+fn png() -> [u8; 24] {
+    *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01"
+}
+
+#[test]
+fn content_checks_prefixes_but_entropy_alone_is_neutral() {
+    assert_eq!(
+        content::analyze("text", b"synthetic text", true, None).feature_bp,
+        Some(0)
+    );
+    let zip = [
+        b'P', b'K', 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(
+        content::analyze("zip", &zip, true, None).feature_bp,
+        Some(0)
+    );
+    let bytes = (0..=255).collect::<Vec<u8>>();
+    let unknown = content::analyze("unknown", &bytes, true, Some(b"older test file"));
+    assert_eq!(unknown.entropy_milli, Some(8000));
+    assert_eq!(unknown.feature_bp, None);
+    assert_eq!(
+        content::analyze("png", b"damaged test header", true, Some(&png())).feature_bp,
+        Some(10_000)
+    );
+    assert_eq!(
+        content::analyze("text", &[b'a', 0xe2, 0x82], false, None).feature_bp,
+        Some(0)
+    );
+}
+
+struct DirectoryFixture(PathBuf);
+impl DirectoryFixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("fortress-risk-test-{}", DirectoryId::new()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for DirectoryFixture {
+    fn drop(&mut self) {
+        if self.0.parent() == Some(std::env::temp_dir().as_path())
+            && self
+                .0
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("fortress-risk-test-"))
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[test]
+fn content_io_is_bounded_and_rejects_unstable_missing_or_cancelled_samples() {
+    let fixture = DirectoryFixture::new();
+    let file = fixture.0.join("fixture.txt");
+    fs::write(&file, vec![b'a'; 16384]).unwrap();
+    let stop = crate::Stop::new().unwrap();
+    let root = fs::canonicalize(&fixture.0).unwrap();
+    let sample = || content::Sample {
+        root: &root,
+        relative: Path::new("fixture.txt"),
+        limit: 1024,
+        until: Instant::now() + Duration::from_secs(2),
+        stop: &stop,
+        previous: None,
+    };
+    let result = content::inspect(sample());
+    assert_eq!(result.bytes, 1024, "{result:?}");
+    let unstable = content::inspect_with(sample(), || {
+        fs::write(&file, b"second synthetic frame").unwrap()
+    });
+    assert_eq!(unstable.code, "CONTENT_CHANGED_DURING_READ");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(content::inspect(sample()).code, "CONTENT_UNAVAILABLE");
+    stop.signal();
+    assert_eq!(
+        content::inspect(sample()).code,
+        "CONTENT_BUDGET_OR_CANCELLED"
+    );
+}
+
+fn catalog() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute_batch(include_str!("../backup/schema.sql"))
+        .unwrap();
+    conn.execute_batch(include_str!("../backup/recovery-schema.sql"))
+        .unwrap();
+    conn.execute_batch(include_str!("schema.sql")).unwrap();
+    conn
+}
+
+fn point(conn: &Connection, directory: DirectoryId, utc: i64) -> String {
+    let job = fortress_core::BackupJobId::new().to_string();
+    let snapshot = fortress_core::SnapshotId::new().to_string();
+    conn.execute(
+        "INSERT OR IGNORE INTO directories(id,active) VALUES(?1,1)",
+        [directory.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO backup_jobs(id,directory_id,kind,state,created_utc_ms)
+        VALUES(?1,?2,'test','completed',?3)",
+        params![job, directory.to_string(), utc],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO snapshots(id,directory_id,job_id,kind,state,created_utc_ms)
+        VALUES(?1,?2,?3,'test','completed',?4)",
+        params![snapshot, directory.to_string(), job, utc],
+    )
+    .unwrap();
+    snapshot
+}
+
+fn elevated(directory: DirectoryId, policy: &DetectionPolicy) -> Assessment {
+    let mut model = Model::new(policy);
+    for i in 0..100 {
+        model.record(&event(1000 + 95 * i, i, FileOperation::Remove));
+    }
+    model.assess(AssessmentInput {
+        directory,
+        now: 10_500,
+        utc: 10_500,
+        population: Some(180),
+        incomplete: false,
+        other_roots: 1,
+        content: Some(10_000),
+        policy,
+        version: 1,
+        incident: false,
+    })
+}
+
+#[test]
+fn incident_registration_and_lease_roll_back_together_then_audit_resolution() {
+    let conn = catalog();
+    let directory = DirectoryId::new();
+    let before = point(&conn, directory, 500);
+    let later = point(&conn, directory, 2_000);
+    let policy = DetectionPolicy::default();
+    let score = elevated(directory, &policy);
+    let decision = policy::decide(
+        &score,
+        false,
+        fortress_core::ProtectionProfile::Active,
+        &policy,
+    );
+    assert!(score.score >= policy.thresholds[2] && !decision.prevention_available);
+    let register = || {
+        repository::register(
+            &conn,
+            repository::Registration {
+                score: &score,
+                policy: &policy,
+                decision: &decision,
+                gap: false,
+                reconciled: false,
+                content: &[],
+            },
+        )
+    };
+    conn.execute_batch("CREATE TRIGGER reject_lease BEFORE INSERT ON incident_points BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap();
+    assert!(register().is_err());
+    assert!(
+        repository::list(&conn, false, &Page::default()).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    conn.execute_batch("DROP TRIGGER reject_lease").unwrap();
+    let created = register().unwrap();
+    assert!(created.leased);
+    assert_eq!(register().unwrap().id, created.id);
+    let id = created.id.parse().unwrap();
+    let info = repository::info(&conn, id).unwrap();
+    assert_eq!(info["state"], "awaiting_decision");
+    let versions = repository::versions(&conn, id, &Page::default()).unwrap();
+    assert!(
+        versions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["snapshot"] == before && row["retention_protected"] == true)
+    );
+    assert!(
+        versions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["snapshot"] == later && row["relation"] == "later")
+    );
+    let page = repository::actions(
+        &conn,
+        id,
+        &Page {
+            limit: Some(2),
+            offset: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(page["next_offset"], 2);
+    repository::resolve(&conn, id, ReviewOutcome::Reviewed, 11_000).unwrap();
+    assert!(repository::resolve(&conn, id, ReviewOutcome::Reviewed, 11_001).is_err());
+    assert_eq!(repository::info(&conn, id).unwrap()["state"], "resolved");
+    assert_eq!(
+        conn.query_row("SELECT sum(leased) FROM incident_points", [], |row| row
+            .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn policy_override_and_gap_are_separate_from_evidence_of_attack() {
+    let conn = catalog();
+    let directory = DirectoryId::new();
+    let invalid = DetectionPolicy {
+        weights: [10; 7],
+        ..DetectionPolicy::default()
+    };
+    assert!(repository::update(&conn, None, &invalid, 20).is_err());
+    let global = DetectionPolicy {
+        analysis: AnalysisDepth::Fast,
+        ..DetectionPolicy::default()
+    };
+    let inherited = repository::update(&conn, None, &global, 30).unwrap();
+    assert_eq!(
+        repository::effective(&conn, Some(directory)).unwrap().0,
+        inherited
+    );
+    let policy = DetectionPolicy::default();
+    let overridden = repository::update(&conn, Some(directory), &policy, 31).unwrap();
+    assert!(overridden > inherited);
+    assert_eq!(
+        repository::effective(&conn, Some(directory)).unwrap().1,
+        policy
+    );
+    let mut model = Model::new(&policy);
+    let score = model.assess(AssessmentInput {
+        directory,
+        now: 90,
+        utc: 90,
+        population: None,
+        incomplete: true,
+        other_roots: 0,
+        content: None,
+        policy: &policy,
+        version: overridden,
+        incident: false,
+    });
+    let decision = policy::decide(
+        &score,
+        true,
+        fortress_core::ProtectionProfile::Observe,
+        &policy,
+    );
+    assert!(decision.protect_previous && decision.investigation && !decision.prevention_available);
+    let gap = repository::register(
+        &conn,
+        repository::Registration {
+            score: &score,
+            policy: &policy,
+            decision: &decision,
+            gap: true,
+            reconciled: false,
+            content: &[],
+        },
+    )
+    .unwrap();
+    let id = gap.id.parse().unwrap();
+    assert!(repository::resolve(&conn, id, ReviewOutcome::Reviewed, 100).is_err());
+    repository::register(
+        &conn,
+        repository::Registration {
+            score: &score,
+            policy: &policy,
+            decision: &decision,
+            gap: false,
+            reconciled: true,
+            content: &[],
+        },
+    )
+    .unwrap();
+    let incident = repository::info(&conn, id).unwrap();
+    assert_eq!(incident["state"], "investigating");
+    assert_eq!(incident["incomplete"], true);
+    assert_eq!(incident["peak_score"], 0);
+    repository::resolve(&conn, id, ReviewOutcome::Reviewed, 120).unwrap();
+}

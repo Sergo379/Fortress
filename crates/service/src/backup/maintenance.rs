@@ -298,11 +298,12 @@ fn candidates(db: &Connection, automatic: bool) -> io::Result<Vec<String>> {
             continue;
         }
         let cutoff = now().saturating_sub(i64::from(policy.keep_days) * 86_400_000);
-        let latest_good: Option<String> = db.query_row("SELECT id FROM snapshots WHERE directory_id=?1 AND state='completed' AND integrity!='damaged'
+        let latest_good: Option<String> = db.query_row("SELECT id FROM snapshots WHERE directory_id=?1 AND state='completed' AND integrity!='damaged' AND risk_suspect=0
             ORDER BY id DESC LIMIT 1", [&id], |row| row.get(0)).optional().map_err(sql)?;
         let mut stmt = db.prepare_cached("SELECT id,created_utc_ms,pinned,
             EXISTS(SELECT 1 FROM snapshot_entries e JOIN file_versions v ON v.id=e.version_id WHERE e.snapshot_id=s.id AND v.protected=1)
             OR EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=s.id)
+            OR EXISTS(SELECT 1 FROM incident_points p WHERE p.snapshot=s.id AND p.leased=1)
             FROM snapshots s WHERE directory_id=?1 AND state IN ('completed','partial') ORDER BY id DESC").map_err(sql)?;
         let mut versions = stmt.query([id]).map_err(sql)?;
         let mut rank = 0;
@@ -392,13 +393,16 @@ pub fn prune(
             cursor = id;
         }
     }
+    let mut removed = 0;
     {
         let tx = db.transaction().map_err(sql)?;
         for id in &selected {
             if tx.execute("DELETE FROM snapshots WHERE id=?1 AND pinned=0
-                AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=?1)",
+                AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=?1)
+                AND NOT EXISTS(SELECT 1 FROM incident_points p WHERE p.snapshot=?1 AND p.leased=1)",
                 [id]).map_err(sql)? == 1 {
                 tx.execute("UPDATE backup_jobs SET snapshot_id=NULL WHERE snapshot_id=?1", [id]).map_err(sql)?;
+                removed+=1;
             }
         }
         tx.execute("DELETE FROM file_versions AS v WHERE protected=0 AND NOT EXISTS(
@@ -442,7 +446,7 @@ pub fn prune(
         bytes += physical;
     }
     Ok(
-        json!({"snapshots_removed": selected.len(), "objects_removed":count,"object_bytes_reclaimed":bytes}),
+        json!({"snapshots_removed": removed, "objects_removed":count,"object_bytes_reclaimed":bytes}),
     )
 }
 

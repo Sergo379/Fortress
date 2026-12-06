@@ -2,10 +2,12 @@
 
 mod backup;
 mod recovery;
+mod risk;
 mod transport;
 
 pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
 pub use recovery::*;
+pub use risk::*;
 
 use fortress_core::{
     Capabilities, DirectoryId, MessageCode, MonitoringState, ProtectionProfile, ServiceState,
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -54,11 +56,15 @@ pub enum Command {
     Resume { id: DirectoryId },
     Backup(BackupCommand),
     Recovery(RecoveryCommand),
+    Risk(RiskCommand),
 }
 
 impl Command {
     pub const fn changes_settings(&self) -> bool {
         if let Self::Backup(command) = self {
+            return command.mutates();
+        }
+        if let Self::Risk(command) = self {
             return command.mutates();
         }
         matches!(
@@ -68,7 +74,8 @@ impl Command {
     }
 
     pub const fn requires_control(&self) -> bool {
-        matches!(self, Self::Backup(_) | Self::Recovery(_)) || self.changes_settings()
+        matches!(self, Self::Backup(_) | Self::Recovery(_) | Self::Risk(_))
+            || self.changes_settings()
     }
 }
 
@@ -144,6 +151,7 @@ pub enum Payload {
     Added { id: DirectoryId },
     Done,
     Backup(serde_json::Value),
+    Risk(serde_json::Value),
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
