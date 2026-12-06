@@ -40,17 +40,17 @@ impl Drop for Temp {
     }
 }
 
-struct Harness {
-    db: Connection,
-    store: objects::Store,
-    source: PathBuf,
-    directory: SavedDirectory,
-    gate: Gate,
+pub(super) struct Harness {
+    pub db: Connection,
+    pub store: objects::Store,
+    pub source: PathBuf,
+    pub directory: SavedDirectory,
+    pub gate: Gate,
     _temp: Temp,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let temp = Temp::new();
         let source = temp.0.join("source");
         let root = temp.0.join("vault");
@@ -83,7 +83,7 @@ impl Harness {
         }
     }
 
-    fn capture(
+    pub fn capture(
         &mut self,
         policy: &BackupPolicy,
         changes: Changes,
@@ -107,10 +107,10 @@ impl Harness {
         (job, result)
     }
 
-    fn snapshot(&self) -> String {
+    pub fn snapshot(&self) -> String {
         db::newest(&self.db, self.directory.id).unwrap().unwrap()
     }
-    fn entries(&self) -> Vec<db::Entry> {
+    pub fn entries(&self) -> Vec<db::Entry> {
         db::load_manifest(&self.db, &self.store.keys, &self.snapshot()).unwrap()
     }
 

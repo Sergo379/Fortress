@@ -17,6 +17,7 @@
 *.db-shm
 *.pending
 *.part
+*.fortress-key
 /BackupStorage/
 /backups/
 /storage/

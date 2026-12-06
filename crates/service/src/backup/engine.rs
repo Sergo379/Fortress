@@ -369,7 +369,12 @@ fn capture_file(
             return Err(Source(error));
         }
         request.fault.check("staged").map_err(Failure)?;
-        db::pending(db, &object, request.job).map_err(Failure)?;
+        if let Err(error) = db::pending(db, &object, request.job, request.policy.quota_bytes) {
+            if let Ok(path) = store.staged(&object.id) {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(Failure(error));
+        }
         request.fault.check("registered").map_err(Failure)?;
         store.publish(&object.id).map_err(Failure)?;
         request.fault.check("published").map_err(Failure)?;

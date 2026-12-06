@@ -3,6 +3,7 @@
 
 mod inotify;
 mod native;
+pub mod recovery;
 pub mod socket;
 pub mod vault;
 

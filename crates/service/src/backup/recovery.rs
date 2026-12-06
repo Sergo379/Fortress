@@ -1,0 +1,805 @@
+mod planner;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::{File, FileTimes};
+use std::io::{self, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use fortress_core::SnapshotId;
+use fortress_ipc::{Page, Payload, RecoveryCommand, ReplyError};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use super::{
+    Backup, browser,
+    database::{self as db, sql},
+    filesystem::{Gate, Mark, mark, now},
+    objects::{self, Object, Store, invalid},
+};
+use crate::{Journal, Stop, settings::SavedDirectory};
+use planner::{Item, Job, destination, relative};
+
+#[cfg(target_os = "linux")]
+use fortress_platform_linux::recovery::{Directory, file_identity};
+#[cfg(windows)]
+use fortress_platform_windows::recovery::{Directory, file_identity};
+
+#[derive(Default)]
+pub struct Signals {
+    wake: Condvar,
+    locked: Mutex<Option<(String, Arc<AtomicBool>)>>,
+}
+
+impl Signals {
+    pub fn notify(&self) {
+        let _state = self.locked.lock().expect("recovery wake lock");
+        self.wake.notify_one();
+    }
+
+    fn cancel(&self, id: &str) {
+        let state = self.locked.lock().expect("recovery wake lock");
+        if let Some((job, flag)) = &*state
+            && job == id
+        {
+            flag.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+    }
+}
+
+impl Backup {
+    pub fn recovery_command(
+        &self,
+        command: RecoveryCommand,
+        owner: bool,
+        state_root: &Path,
+    ) -> Result<Payload, ReplyError> {
+        self.recovery_request(command, owner, state_root)
+            .map(Payload::Backup)
+            .map_err(|error| {
+                let code = match error.kind() {
+                    io::ErrorKind::PermissionDenied => "RECOVERY_ACCESS_DENIED",
+                    io::ErrorKind::NotFound => "RECOVERY_RECORD_NOT_FOUND",
+                    io::ErrorKind::WouldBlock => "RECOVERY_BUSY",
+                    io::ErrorKind::InvalidInput => "INVALID_RECOVERY_REQUEST",
+                    io::ErrorKind::InvalidData => "RECOVERY_VALIDATION_FAILED",
+                    io::ErrorKind::StorageFull => "RECOVERY_STORAGE_FULL",
+                    _ => "RECOVERY_OPERATION_FAILED",
+                };
+                ReplyError::io(code, &error)
+            })
+    }
+
+    fn recovery_request(
+        &self,
+        command: RecoveryCommand,
+        owner: bool,
+        state_root: &Path,
+    ) -> io::Result<Value> {
+        if command.needs_peer() && !owner {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        match command {
+            RecoveryCommand::Plan(request) => {
+                let roots = self
+                    .signals
+                    .work
+                    .lock()
+                    .expect("backup schedule lock")
+                    .directories
+                    .clone();
+                let mut conn = db::open(&self.store.root, false)?;
+                let job = planner::plan(&mut conn, &self.store, &roots, state_root, request)?;
+                status(&conn, &job, &Page::default())
+            }
+            RecoveryCommand::Start { plan } => {
+                let id = plan.to_string();
+                let conn = db::open(&self.store.root, false)?;
+                if conn.execute("UPDATE recovery_jobs SET state='pending' WHERE id=?1 AND state='planned' AND created>=?2",
+                    params![id, now()-planner::PLAN_MS]).map_err(sql)? != 1 {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                self.recovery.notify();
+                Ok(json!({"job":plan}))
+            }
+            RecoveryCommand::Cancel { job } => {
+                let id = job.to_string();
+                let conn = self.db.lock().expect("backup query lock");
+                if conn.execute("UPDATE recovery_jobs SET cancel=1,
+                    state=CASE WHEN state IN ('planned','pending') THEN 'cancelled' ELSE state END,
+                    finished=CASE WHEN state IN ('planned','pending') THEN ?2 ELSE finished END
+                    WHERE id=?1 AND state IN ('planned','pending','preparing','in_progress','verifying')",
+                    params![id,now()]).map_err(sql)? != 1 {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                drop(conn);
+                self.recovery.cancel(&id);
+                Ok(json!({"job":job,"cancellation_requested":true}))
+            }
+            RecoveryCommand::Jobs(page) => {
+                let conn = self.db.lock().expect("backup query lock");
+                browser::select(
+                    &conn,
+                    &format!("{JOB_SELECT} ORDER BY j.id DESC LIMIT ?1 OFFSET ?2"),
+                    params![browser::limit(&page)?, page.offset],
+                    &page,
+                    job_row,
+                )
+            }
+            RecoveryCommand::Status { job, page } => status(
+                &self.db.lock().expect("backup query lock"),
+                &job.to_string(),
+                &page,
+            ),
+            command => browser::query(&self.db.lock().expect("backup query lock"), &command),
+        }
+    }
+
+    pub fn run_recovery(
+        &self,
+        state_root: &Path,
+        stop: &Stop,
+        journal: &Journal,
+    ) -> io::Result<()> {
+        let conn = db::open(&self.store.root, false)?;
+        loop {
+            let (job, cancelled) = {
+                let mut work = self.recovery.locked.lock().expect("recovery wake lock");
+                loop {
+                    if stop.wait(Some(Duration::ZERO))? {
+                        return Ok(());
+                    }
+                    let pending: Option<String> = conn.query_row(
+                        "SELECT id FROM recovery_jobs WHERE state='pending' ORDER BY id LIMIT 1", [], |row| row.get(0))
+                        .optional().map_err(sql)?;
+                    if let Some(id) = pending
+                        && conn.execute("UPDATE recovery_jobs SET state='preparing' WHERE id=?1 AND state='pending'", [&id]).map_err(sql)? == 1 {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        *work = Some((id.clone(), flag.clone()));
+                        break (id, flag);
+                    }
+                    work = self.recovery.wake.wait(work).expect("recovery wake lock");
+                }
+            };
+            let job = planner::load_job(&conn, &job)?;
+            let gate = Gate::new(stop.clone(), job.rate).cancellable(cancelled);
+            let result = self.run_recovery_job(&conn, &job, state_root, &gate);
+            if let Err(error) = result {
+                journal.write(
+                    "WARN",
+                    "RECOVERY_JOB_STOPPED",
+                    Some(job.directory),
+                    error.raw_os_error(),
+                );
+                finish(
+                    &conn,
+                    &job.id,
+                    (error.kind() == io::ErrorKind::Interrupted).then_some("cancelled"),
+                    Some(error_code(&error)),
+                )?;
+            } else {
+                finish(&conn, &job.id, None, None)?;
+            }
+            *self.recovery.locked.lock().expect("recovery wake lock") = None;
+        }
+    }
+
+    fn run_recovery_job(
+        &self,
+        conn: &Connection,
+        job: &Job,
+        state_root: &Path,
+        gate: &Gate,
+    ) -> io::Result<()> {
+        if job.policy == "fail_on_conflict" && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM recovery_entries WHERE job=?1 AND state='conflict')",
+            [&job.id], |row| row.get::<_,bool>(0)).map_err(sql)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let mut previous = -1_i64;
+        while let Some(item) = planner::next_item(conn, &job.id, previous)? {
+            previous = item.index;
+            let work = self.signals.work.lock().expect("backup schedule lock");
+            let root = destination(
+                &work.directories,
+                job.directory,
+                state_root,
+                &self.store.root,
+            )?;
+            if root != job.base {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            drop(work);
+            gate.check()?;
+            if item.state != "planned" {
+                if job.policy == "fail_on_conflict" && item.state == "conflict" {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                continue;
+            }
+            let result = execute_item(conn, &self.store, job, &item, gate, Fault::None);
+            match result {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(error) => {
+                    conn.execute("UPDATE recovery_entries SET
+                        state=CASE WHEN state IN ('publishing','verifying','preparing') THEN 'recovery_required' ELSE 'failed' END,
+                        message=?3 WHERE job=?1 AND item=?2",
+                        params![job.id,item.index,error_code(&error)]).map_err(sql)?;
+                    if job.policy == "fail_on_conflict" {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+const JOB_SELECT: &str = "
+    SELECT j.id,j.state,j.source,j.directory_id,j.created,j.finished,j.total_bytes,j.message,j.policy,j.cancel,
+        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND (e.object_id IS NOT NULL OR e.version_label IS NOT NULL)),
+        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state NOT IN ('planned','preparing','prepared','publishing','verifying')),
+        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state='completed' AND (e.object_id IS NOT NULL OR e.version_label IS NOT NULL)),
+        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state='skipped'),
+        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state IN ('failed','conflict','unavailable','recovery_required')),
+        (SELECT coalesce(sum(length),0) FROM recovery_entries e WHERE e.job=j.id AND e.state='completed'),
+        (SELECT coalesce(sum(processed_bytes),0) FROM recovery_entries e WHERE e.job=j.id),
+        (SELECT coalesce(sum(length + coalesce(json_extract(expected,'$.length'),0)),0)
+          FROM recovery_entries e WHERE e.job=j.id AND e.state NOT IN ('skipped','unavailable','conflict','directory_exists'))
+    FROM recovery_jobs j";
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let source: String = row.get(2)?;
+    let source: Value = serde_json::from_str(&source).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    Ok(json!({
+        "id":row.get::<_,String>(0)?, "state":row.get::<_,String>(1)?, "source":source, "destination":row.get::<_,String>(3)?,
+        "created_utc_ms":row.get::<_,i64>(4)?, "finished_utc_ms":row.get::<_,Option<i64>>(5)?,
+        "total_bytes":row.get::<_,i64>(6)?, "estimated_staging_input_bytes":row.get::<_,i64>(17)?,
+        "message":row.get::<_,Option<String>>(7)?, "policy":row.get::<_,String>(8)?, "cancel_requested":row.get::<_,bool>(9)?,
+        "planned_files":row.get::<_,i64>(10)?, "processed_entries":row.get::<_,i64>(11)?,
+        "restored_files":row.get::<_,i64>(12)?, "skipped":row.get::<_,i64>(13)?, "errors":row.get::<_,i64>(14)?,
+        "published_bytes":row.get::<_,i64>(15)?, "processed_bytes":row.get::<_,i64>(16)?
+    }))
+}
+
+fn status(conn: &Connection, id: &str, page: &Page) -> io::Result<Value> {
+    let job = conn
+        .query_row(&format!("{JOB_SELECT} WHERE j.id=?1"), [id], job_row)
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let items = browser::select(conn, "
+        SELECT item,source_path,destination,version_label,length,state,conflict,message,original_id IS NOT NULL
+        FROM recovery_entries WHERE job=?1 ORDER BY item LIMIT ?2 OFFSET ?3",
+        params![id,browser::limit(page)?,page.offset], page, |row| Ok(json!({
+            "item":row.get::<_,i64>(0)?, "source_path":row.get::<_,String>(1)?, "target_path":row.get::<_,String>(2)?,
+            "version":row.get::<_,Option<String>>(3)?, "size":row.get::<_,i64>(4)?, "state":row.get::<_,String>(5)?,
+            "conflict":row.get::<_,Option<String>>(6)?, "message":row.get::<_,Option<String>>(7)?,
+            "original_available":row.get::<_,bool>(8)?
+        })))?;
+    Ok(json!({"job":job,"entries":items}))
+}
+
+fn finish(
+    conn: &Connection,
+    job: &str,
+    stop: Option<&str>,
+    message: Option<&str>,
+) -> io::Result<()> {
+    if stop.is_some() {
+        conn.execute(
+            "UPDATE recovery_entries SET state='cancelled' WHERE job=?1 AND state='planned'",
+            [job],
+        )
+        .map_err(sql)?;
+    }
+    conn.execute("UPDATE recovery_jobs SET finished=?2,message=?3,state=CASE
+        WHEN EXISTS(SELECT 1 FROM recovery_entries WHERE job=?1 AND state IN ('recovery_required','preparing','prepared','publishing','verifying')) THEN 'recovery_required'
+        WHEN ?4 IS NOT NULL THEN ?4
+        WHEN EXISTS(SELECT 1 FROM recovery_entries WHERE job=?1 AND state IN ('planned','failed','unavailable','conflict','skipped'))
+          THEN CASE WHEN EXISTS(SELECT 1 FROM recovery_entries WHERE job=?1 AND state IN ('completed','skipped')) THEN 'partial' ELSE 'failed' END
+        ELSE 'completed' END WHERE id=?1", params![job,now(),message,stop]).map_err(sql)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    #[cfg(test)]
+    Temporary,
+    #[cfg(test)]
+    Original,
+    #[cfg(test)]
+    BeforePublish,
+    #[cfg(test)]
+    AfterPublish,
+}
+
+impl Fault {
+    fn at(self, _stage: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if matches!(
+            (self, _stage),
+            (Self::Temporary, "temporary")
+                | (Self::Original, "original")
+                | (Self::BeforePublish, "before")
+                | (Self::AfterPublish, "after")
+        ) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let _ = self;
+        Ok(())
+    }
+}
+
+fn execute_item(
+    conn: &Connection,
+    store: &Store,
+    job: &Job,
+    item: &Item,
+    gate: &Gate,
+    fault: Fault,
+) -> io::Result<()> {
+    let destination = relative(&item.destination)?;
+    let base = open_base(job)?;
+    let anchor = descend(&base, &relative(&item.anchor)?, false)?;
+    if anchor.identity()? != item.anchor_identity {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let Some(object_id) = &item.object else {
+        descend(&base, &destination, true)?;
+        return set_entry(conn, job, item, "completed", None);
+    };
+    let object = available(conn, object_id)?;
+    let (parent, leaf) = parent(&base, &destination, true)?;
+    let mut target = existing(&parent, leaf)?;
+    if target.as_ref().map(mark).transpose()? != item.expected {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if item.expected.is_some() && job.policy != "overwrite" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(target_os = "linux")]
+    if item.expected.is_some() && !parent.private_owner()? {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    conn.execute(
+        "UPDATE recovery_jobs SET state='in_progress' WHERE id=?1",
+        [&job.id],
+    )
+    .map_err(sql)?;
+    set_entry(conn, job, item, "preparing", None)?;
+    let temp = temporary_name(&job.id, item.index);
+    let temp = OsStr::new(&temp);
+    let _context = TemporaryContext::new(job.base.join(&item.destination).with_file_name(temp));
+    let mut staged = match parent.temporary(temp) {
+        Ok(file) => file,
+        Err(error) => {
+            set_entry(conn, job, item, "failed", Some(error_code(&error)))?;
+            return Err(error);
+        }
+    };
+    let staged_id = file_identity(&staged)?;
+    conn.execute(
+        "UPDATE recovery_entries SET prepared=?3 WHERE job=?1 AND item=?2",
+        params![job.id, item.index, staged_id],
+    )
+    .map_err(sql)?;
+    fault.at("temporary")?;
+    let preparation = (|| {
+        let mut writer = ProgressWriter {
+            file: &mut staged,
+            conn,
+            job: &job.id,
+            item: item.index,
+            bytes: 0,
+            checkpoint: 0,
+        };
+        store.restore(&object, &mut writer, gate)?;
+        writer.snapshot()?;
+        let offset = Duration::from_nanos(item.modified.unsigned_abs());
+        let time = if item.modified < 0 {
+            UNIX_EPOCH.checked_sub(offset)
+        } else {
+            UNIX_EPOCH.checked_add(offset)
+        };
+        if let Some(time) = time {
+            staged.set_times(FileTimes::new().set_modified(time))?;
+        }
+        staged.sync_all()?;
+        set_entry(conn, job, item, "prepared", None)?;
+        if let (Some(target), Some(expected)) = (target.as_mut(), &item.expected) {
+            preserve(conn, store, job, item, target, expected, gate)?;
+            fault.at("original")?;
+        }
+        gate.check()?;
+        let current = open_base(job)?;
+        let (checked, leaf) = super::recovery::parent(&current, &destination, false)?;
+        if checked.identity()? != parent.identity()?
+            || existing(&checked, leaf)?.as_ref().map(mark).transpose()? != item.expected
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = preparation {
+        if fault != Fault::None {
+            return Err(error);
+        }
+        drop(staged);
+        parent.discard(temp, &staged_id)?;
+        set_entry(
+            conn,
+            job,
+            item,
+            if error.kind() == io::ErrorKind::Interrupted {
+                "cancelled"
+            } else {
+                "failed"
+            },
+            Some(error_code(&error)),
+        )?;
+        return Err(error);
+    }
+    set_entry(conn, job, item, "publishing", None)?;
+    fault.at("before")?;
+    // The journal is durable before the rename. Errors here can still mean the file
+    // was published and a subsequent directory sync failed, so recovery inspects it.
+    parent.publish(temp, leaf, item.expected.is_some(), &staged)?;
+    drop(target);
+    fault.at("after")?;
+    set_entry(conn, job, item, "verifying", None)?;
+    conn.execute(
+        "UPDATE recovery_jobs SET state='verifying' WHERE id=?1",
+        [&job.id],
+    )
+    .map_err(sql)?;
+    if item.readonly {
+        let mut permissions = staged.metadata()?.permissions();
+        permissions.set_readonly(true);
+        staged.set_permissions(permissions)?;
+    }
+    staged.sync_all()?;
+    drop(staged);
+    let mut actual = parent.existing(leaf)?;
+    verify_published(&mut actual, &object, &staged_id, &gate.finish_file())?;
+    set_entry(conn, job, item, "completed", None)
+}
+
+struct ProgressWriter<'a> {
+    file: &'a mut File,
+    conn: &'a Connection,
+    job: &'a str,
+    item: i64,
+    bytes: u64,
+    checkpoint: u64,
+}
+
+impl ProgressWriter<'_> {
+    fn snapshot(&mut self) -> io::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE recovery_entries SET processed_bytes=?3 WHERE job=?1 AND item=?2",
+                params![self.job, self.item, db::integer(self.bytes)?],
+            )
+            .map_err(sql)?;
+        self.checkpoint = self.bytes;
+        Ok(())
+    }
+}
+
+impl Write for ProgressWriter<'_> {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(input)?;
+        self.bytes += count as u64;
+        if self.bytes - self.checkpoint >= (1 << 20) {
+            self.snapshot()?;
+        }
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn verify_published(
+    file: &mut File,
+    object: &Object,
+    identity: &str,
+    gate: &Gate,
+) -> io::Result<()> {
+    let before = mark(file)?;
+    if file_identity(file)? != identity {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    objects::verify_restored(file, object, gate)?;
+    if mark(file)? != before {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn preserve(
+    conn: &Connection,
+    store: &Store,
+    job: &Job,
+    item: &Item,
+    file: &mut File,
+    expected: &Mark,
+    gate: &Gate,
+) -> io::Result<()> {
+    if mark(file)? != *expected {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    file.rewind()?;
+    let mut original = store.inventory(file, expected, 1, gate)?;
+    original.token = format!("recovery:{}", original.id);
+    let quota = db::policy(conn, None)?.quota_bytes;
+    let limit = if quota == 0 {
+        None
+    } else {
+        Some(quota.saturating_sub(db::used(conn)?))
+    };
+    store.stage(file, expected, &mut original, gate, limit)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if let Err(error) = db::reserve_object(&tx, &original, None, quota) {
+        if let Ok(path) = store.staged(&original.id) {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    tx.execute(
+        "UPDATE recovery_entries SET original_id=?3 WHERE job=?1 AND item=?2",
+        params![job.id, item.index, original.id],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    store.publish(&original.id)?;
+    let tx = conn.unchecked_transaction().map_err(sql)?;
+    tx.execute(
+        "UPDATE storage_objects SET state='ready' WHERE id=?1",
+        [&original.id],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "DELETE FROM pending_operations WHERE object_id=?1",
+        [&original.id],
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)
+}
+
+fn error_code(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::Interrupted => "RECOVERY_INTERRUPTED",
+        io::ErrorKind::AlreadyExists => "RECOVERY_CONFLICT_CHANGED",
+        io::ErrorKind::PermissionDenied => "RECOVERY_ACCESS_DENIED",
+        io::ErrorKind::NotFound => "RECOVERY_DATA_OR_PATH_MISSING",
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => "RECOVERY_INTEGRITY_FAILED",
+        io::ErrorKind::StorageFull => "RECOVERY_STORAGE_FULL",
+        _ => "RECOVERY_IO_FAILED",
+    }
+}
+
+fn set_entry(
+    conn: &Connection,
+    job: &Job,
+    item: &Item,
+    state: &str,
+    message: Option<&str>,
+) -> io::Result<()> {
+    conn.execute(
+        "UPDATE recovery_entries SET state=?3,message=?4 WHERE job=?1 AND item=?2",
+        params![job.id, item.index, state, message],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+fn available(conn: &Connection, id: &str) -> io::Result<Object> {
+    let ready = conn
+        .query_row(
+            "SELECT state='ready' FROM storage_objects WHERE id=?1",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if ready != Some(true) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    db::object(conn, id)
+}
+
+fn temporary_name(job: &str, index: i64) -> String {
+    format!(".fortress-recover-{job}-{index}.part")
+}
+
+fn open_base(job: &Job) -> io::Result<Directory> {
+    let base = Directory::open(&job.base)?;
+    if base.identity()? != job.base_identity {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(base)
+}
+
+fn descend(base: &Directory, names: &[&str], create: bool) -> io::Result<Directory> {
+    let mut opened = base.try_clone()?;
+    for name in names {
+        opened = opened.child(OsStr::new(name), create)?;
+    }
+    Ok(opened)
+}
+
+fn parent<'a>(
+    base: &Directory,
+    path: &'a [&'a str],
+    create: bool,
+) -> io::Result<(Directory, &'a OsStr)> {
+    let (leaf, names) = path.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok((descend(base, names, create)?, OsStr::new(leaf)))
+}
+
+fn existing(directory: &Directory, name: &OsStr) -> io::Result<Option<File>> {
+    match directory.existing(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn directory_names(conn: &Connection, directories: &[SavedDirectory]) -> io::Result<()> {
+    for item in directories {
+        conn.execute(
+            "UPDATE directories SET name=?2 WHERE id=?1",
+            params![item.id.to_string(), item.options.name],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+pub fn is_temporary_name(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(".fortress-recover-"))
+        .and_then(|name| name.strip_suffix(".part"))
+        .and_then(|name| name.rsplit_once('-'))
+        .is_some_and(|(job, item)| job.parse::<SnapshotId>().is_ok() && item.parse::<u32>().is_ok())
+}
+
+// The watcher may deliver a cleanup or rename after the filesystem call returns.
+// Keep a small, expiring list scoped to exactly the paths used by the service.
+static TEMPORARY_PATHS: OnceLock<Mutex<HashMap<PathBuf, Option<Instant>>>> = OnceLock::new();
+
+struct TemporaryContext(PathBuf);
+
+impl TemporaryContext {
+    fn new(path: PathBuf) -> Self {
+        let mut paths = TEMPORARY_PATHS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("recovery temporary paths");
+        let now = Instant::now();
+        paths.retain(|_, expiry| expiry.is_none_or(|expiry| expiry > now));
+        if paths.len() >= 256
+            && let Some(oldest) = paths
+                .iter()
+                .filter_map(|(path, expiry)| Some((path.clone(), (*expiry)?)))
+                .min_by_key(|(_, expiry)| *expiry)
+                .map(|(path, _)| path)
+        {
+            paths.remove(&oldest);
+        }
+        paths.insert(path.clone(), None);
+        Self(path)
+    }
+}
+
+impl Drop for TemporaryContext {
+    fn drop(&mut self) {
+        if let Some(paths) = TEMPORARY_PATHS.get() {
+            paths.lock().expect("recovery temporary paths").insert(
+                self.0.clone(),
+                Some(Instant::now() + Duration::from_secs(10)),
+            );
+        }
+    }
+}
+
+pub fn is_own_temporary(path: &Path) -> bool {
+    path.file_name().is_some_and(is_temporary_name)
+        && TEMPORARY_PATHS.get().is_some_and(|paths| {
+            paths
+                .lock()
+                .expect("recovery temporary paths")
+                .get(path)
+                .is_some_and(|expiry| expiry.is_none_or(|expiry| expiry > Instant::now()))
+        })
+}
+
+pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io::Result<()> {
+    let mut jobs = conn.prepare("SELECT id FROM recovery_jobs WHERE state IN ('pending','preparing','in_progress','verifying','recovery_required') ORDER BY id").map_err(sql)?;
+    let mut rows = jobs.query([]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let id: String = row.get(0).map_err(sql)?;
+        let job = planner::load_job(conn, &id)?;
+        let location = roots
+            .iter()
+            .any(|root| root.id == job.directory && Path::new(&root.options.path) == job.base);
+        let mut previous = -1;
+        while let Some(item) = planner::next_item(conn, &id, previous)? {
+            previous = item.index;
+            if item.state == "planned" {
+                set_entry(conn, &job, &item, "cancelled", Some("SERVICE_INTERRUPTED"))?;
+            } else if matches!(
+                item.state.as_str(),
+                "preparing" | "prepared" | "publishing" | "verifying" | "recovery_required"
+            ) {
+                if location && reconcile_item(conn, &job, &item, gate).is_ok() {
+                    continue;
+                }
+                set_entry(
+                    conn,
+                    &job,
+                    &item,
+                    "recovery_required",
+                    Some("RECOVERY_MANUAL_CHECK_REQUIRED"),
+                )?;
+            }
+        }
+        let completed: bool = conn
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM recovery_entries
+            WHERE job=?1 AND state NOT IN ('completed','skipped'))",
+                [&id],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        finish(
+            conn,
+            &id,
+            (!completed).then_some("cancelled"),
+            Some("SERVICE_INTERRUPTED"),
+        )?;
+    }
+    Ok(())
+}
+
+fn reconcile_item(conn: &Connection, job: &Job, item: &Item, gate: &Gate) -> io::Result<()> {
+    let base = open_base(job)?;
+    let path = relative(&item.destination)?;
+    let (parent, leaf) = parent(&base, &path, false)?;
+    let identity = item
+        .prepared
+        .as_deref()
+        .ok_or_else(|| invalid("unknown temporary identity"))?;
+    if let Some(mut file) = existing(&parent, leaf)?
+        && file_identity(&file)? == identity
+    {
+        let object = available(
+            conn,
+            item.object
+                .as_deref()
+                .ok_or_else(|| invalid("missing source object"))?,
+        )?;
+        verify_published(&mut file, &object, identity, gate)?;
+        return set_entry(conn, job, item, "completed", None);
+    }
+    let temp = temporary_name(&job.id, item.index);
+    if existing(&parent, leaf)?.as_ref().map(mark).transpose()? != item.expected {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    parent.discard(OsStr::new(&temp), identity)?;
+    set_entry(conn, job, item, "cancelled", Some("SERVICE_INTERRUPTED"))
+}

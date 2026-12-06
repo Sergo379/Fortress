@@ -2,7 +2,21 @@
 
 Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
 
-## v0.3.0
+## Восстановление v0.4.0
+
+CLI показывает состав точек и историю файлов. Запуск восстановления требует явного подтверждения запланированных действий. Для альтернативного расположения добавьте каталог через `directories add` и передайте его UUID в `--to-directory`. Пример восстановления одного файла:
+
+~~~powershell
+fortress-cli snapshots list --directory DIRECTORY_ID
+fortress-cli snapshots browse SNAPSHOT_ID --parent 'documents'
+fortress-cli restore plan --snapshot SNAPSHOT_ID --path 'documents/report.txt' --conflict rename
+fortress-cli restore start PLAN_ID
+fortress-cli restore status PLAN_ID
+~~~
+
+Укажите `job.id` из результата плана. Перенос ключа доступен командами `storage keys export` и `storage keys import` при остановленной службе. [Политики и примеры](docs/recovery.md) · [Копирование хранилища и импорт ключа](docs/key-recovery.md)
+
+## Резервное копирование
 
 Служба резервирует данные в локальное объектное хранилище с SQLite, AES-256-GCM, дедупликацией целых файлов и Zstandard. В консольном режиме включите `--owner-control` для доступа к командам резервирования. По умолчанию хранилище находится в каталоге `storage` внутри состояния службы. Другой локальный каталог можно задать через `--storage-dir`.
 
@@ -54,7 +68,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --workspace --locked
 cargo build --workspace --release --locked
-pwsh -NoProfile -File scripts/benchmark-stage2-windows.ps1 -BinaryDirectory target/release
+pwsh -NoProfile -File scripts/benchmark-stage4-windows.ps1 -BinaryDirectory target/release
 ~~~
 
 Тесты и бенчмарк создают уникальные тестовые каталоги. Для межпроцессного теста Windows нужен обычный сеанс пользователя с доступом к Named Pipes. Rust и Cargo 1.100.1 с Edition 2024 остаются эталонной средой сборки.
@@ -63,5 +77,5 @@ pwsh -NoProfile -File scripts/benchmark-stage2-windows.ps1 -BinaryDirectory targ
 
 - [Спецификация](docs/specification.md), [архитектура](docs/architecture.md) и [безопасность](docs/security.md)
 - [Окружение](docs/environment.md), [этап 1](docs/test-results/stage-1-windows.md) и [этап 2](docs/test-results/stage-2.md)
-- [Испытания этапа 3](docs/test-results/stage-3.md)
+- [Испытания этапа 3](docs/test-results/stage-3.md) и [этапа 4](docs/test-results/stage-4.md)
 - [Распространение](docs/distribution.md), [дорожная карта](docs/roadmap.md) и [журнал разработки](docs/progress.md)

@@ -1,8 +1,11 @@
+mod browser;
 mod database;
 mod engine;
 mod filesystem;
+pub mod key_recovery;
 mod maintenance;
 mod objects;
+mod recovery;
 
 #[cfg(test)]
 mod tests;
@@ -94,11 +97,28 @@ pub struct Signals {
 impl Signals {
     pub fn event(&self, event: &FileEvent) {
         let mut work = self.work.lock().expect("backup schedule lock");
-        if !work
+        let Some(directory) = work
             .directories
             .iter()
-            .any(|item| item.id == event.directory_id && !item.paused)
-        {
+            .find(|item| item.id == event.directory_id && !item.paused)
+        else {
+            return;
+        };
+        let root = Path::new(&directory.options.path);
+        let temporary = |path: &Path| {
+            path.file_name().is_some_and(recovery::is_temporary_name)
+                && recovery::is_own_temporary(&root.join(path))
+        };
+        let (own_from, own_to) = match &event.change {
+            FileChange::Renamed { from, to } => {
+                (temporary(from.as_path()), temporary(to.as_path()))
+            }
+            change => {
+                let own = temporary(change.path());
+                (own, own)
+            }
+        };
+        if own_from && own_to {
             return;
         }
         let dirty = work.dirty.entry(event.directory_id).or_default();
@@ -111,8 +131,12 @@ impl Signals {
             match &event.change {
                 FileChange::Removed(path) => dirty.push(path.as_path(), true),
                 FileChange::Renamed { from, to } => {
-                    dirty.push(from.as_path(), false);
-                    dirty.push(to.as_path(), false);
+                    if !own_from {
+                        dirty.push(from.as_path(), false);
+                    }
+                    if !own_to {
+                        dirty.push(to.as_path(), false);
+                    }
                 }
                 change => dirty.push(change.path(), false),
             }
@@ -189,6 +213,7 @@ pub struct Backup {
     db: Mutex<Connection>,
     mutate: Mutex<()>,
     pub signals: Arc<Signals>,
+    pub recovery: recovery::Signals,
     store: Store,
     unknown_files: u64,
     _lock: File,
@@ -197,16 +222,7 @@ pub struct Backup {
 impl Backup {
     pub fn open(path: &Path, directories: &[SavedDirectory], stop: &Stop) -> io::Result<Self> {
         let root = protect_root(path, directories)?;
-        let lock_path = root.join("vault.lock");
-        let lock = match filesystem::create_file(&lock_path) {
-            Ok(_) => OpenOptions::new().read(true).write(true).open(&lock_path)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                filesystem::safe_file(&lock_path)?;
-                OpenOptions::new().read(true).write(true).open(&lock_path)?
-            }
-            Err(error) => return Err(error),
-        };
-        lock.try_lock().map_err(io::Error::other)?;
+        let lock = lock_vault(&root)?;
         objects::validate_layout(&root)?;
         let store = Store::open(root)?;
         let mut connection = database::open(&store.root, true)?;
@@ -214,12 +230,15 @@ impl Backup {
         let gate = Gate::new(stop.clone(), 0);
         let unknown_files = maintenance::recover(&mut connection, &store, &gate)?;
         database::sync_directories(&mut connection, directories.iter().map(|item| item.id))?;
+        recovery::directory_names(&connection, directories)?;
+        recovery::reconcile(&connection, directories, &gate)?;
         let signals = Arc::new(Signals::default());
         signals.update(directories.to_vec());
         Ok(Self {
             db: Mutex::new(connection),
             mutate: Mutex::new(()),
             signals,
+            recovery: recovery::Signals::default(),
             store,
             unknown_files,
             _lock: lock,
@@ -348,7 +367,7 @@ impl Backup {
         let db = self.db.lock().expect("backup query lock");
         if let Some(directory) = directory {
             db.execute(
-                "INSERT OR IGNORE INTO directories VALUES(?1,1)",
+                "INSERT OR IGNORE INTO directories(id,active) VALUES(?1,1)",
                 [directory.to_string()],
             )
             .map_err(sql)?;
@@ -373,6 +392,7 @@ impl Backup {
                             &mut db,
                             work.directories.iter().map(|item| item.id),
                         )?;
+                        recovery::directory_names(&db, &work.directories)?;
                         work.refresh = false;
                     }
                     let (due, next) = if let Some(task) = work.commands.pop_front() {
@@ -502,6 +522,20 @@ impl Backup {
             }
         }
     }
+}
+
+fn lock_vault(root: &Path) -> io::Result<File> {
+    let path = root.join("vault.lock");
+    match filesystem::create_file(&path) {
+        Ok(file) => drop(file),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            filesystem::safe_file(&path)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let lock = OpenOptions::new().read(true).write(true).open(&path)?;
+    lock.try_lock().map_err(io::Error::other)?;
+    Ok(lock)
 }
 
 fn protect_root(path: &Path, directories: &[SavedDirectory]) -> io::Result<PathBuf> {

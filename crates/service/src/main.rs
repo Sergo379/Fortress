@@ -9,7 +9,7 @@ mod watcher;
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fortress_core::{
@@ -62,6 +62,14 @@ fn main_result() -> io::Result<()> {
             Ok(())
         }
         [flag, root] if flag == "--watch" => legacy_watch(root.into()),
+        [command, operation, vault, envelope] if command == "keys" => {
+            let export = match operation.to_str() {
+                Some("export") => true,
+                Some("import") => false,
+                _ => return Err(invalid_arguments()),
+            };
+            backup::key_recovery::console(export, Path::new(vault), Path::new(envelope))
+        }
         [command, args @ ..] if command == "run" => {
             let options = options(args, false)?;
             let stop = Stop::new()?;

@@ -104,12 +104,25 @@ impl Listener {
         }])
     }
 
-    pub fn run(&self, handler: impl Fn(Command) -> Result<Payload, ReplyError>) -> io::Result<()> {
+    pub fn run(
+        &self,
+        handler: impl Fn(Command, bool) -> Result<Payload, ReplyError>,
+    ) -> io::Result<()> {
         while !self.stop.wait(Some(Duration::ZERO))? {
             #[cfg(windows)]
             {
                 match self.pipe.accept(TIMEOUT) {
-                    Ok(mut stream) => serve(&mut stream, |_| self.control, &handler),
+                    Ok(mut stream) => serve(
+                        &mut stream,
+                        |stream, request| {
+                            let scoped = matches!(&request.command, Command::Recovery(command) if command.needs_peer());
+                            (
+                                self.control,
+                                self.control && scoped && stream.service_account(),
+                            )
+                        },
+                        &handler,
+                    ),
                     Err(error) => {
                         if self.stop.wait(Some(Duration::ZERO))? {
                             break;
@@ -125,25 +138,27 @@ impl Listener {
                 let Some(mut stream) = self.socket.accept(TIMEOUT)? else {
                     break;
                 };
-                let authorized = stream.peer_uid().is_ok_and(|uid| {
+                let peer = stream.peer_uid();
+                let owner = peer.as_ref().is_ok_and(|uid| *uid == socket::current_uid());
+                let authorized = peer.is_ok_and(|uid| {
                     uid == 0 || (self.owner_control && uid == socket::current_uid())
                 });
-                serve(&mut stream, |_| authorized, &handler);
+                serve(&mut stream, |_, _| (authorized, owner), &handler);
             }
         }
         Ok(())
     }
 }
 
-fn serve(
-    stream: &mut (impl Read + Write),
-    authorized: impl FnOnce(&Request) -> bool,
-    handler: impl FnOnce(Command) -> Result<Payload, ReplyError>,
+fn serve<T: Read + Write>(
+    stream: &mut T,
+    authorized: impl FnOnce(&T, &Request) -> (bool, bool),
+    handler: impl FnOnce(Command, bool) -> Result<Payload, ReplyError>,
 ) {
     let result = match read_frame::<Request>(stream) {
         Ok(request) => {
-            let allowed = authorized(&request);
-            dispatch(request, allowed, handler)
+            let (allowed, peer) = authorized(stream, &request);
+            dispatch(request, allowed, |command| handler(command, peer))
         }
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             Err(ReplyError::code("INVALID_REQUEST"))

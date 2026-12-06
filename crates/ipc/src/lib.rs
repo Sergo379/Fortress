@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod recovery;
 mod transport;
 
 pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
+pub use recovery::*;
 
 use fortress_core::{
     Capabilities, DirectoryId, MessageCode, MonitoringState, ProtectionProfile, ServiceState,
@@ -12,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -51,6 +53,7 @@ pub enum Command {
     Pause { id: DirectoryId },
     Resume { id: DirectoryId },
     Backup(BackupCommand),
+    Recovery(RecoveryCommand),
 }
 
 impl Command {
@@ -65,7 +68,7 @@ impl Command {
     }
 
     pub const fn requires_control(&self) -> bool {
-        matches!(self, Self::Backup(_)) || self.changes_settings()
+        matches!(self, Self::Backup(_) | Self::Recovery(_)) || self.changes_settings()
     }
 }
 

@@ -13,7 +13,8 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_DATA,
-    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SYNCHRONIZE, WriteFile,
+    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -125,6 +126,70 @@ pub struct Connection<'a> {
     io: PipeIo<'a>,
 }
 
+impl Connection<'_> {
+    pub fn service_account(&self) -> bool {
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, IsTokenRestricted, RevertToSelf, TOKEN_QUERY, TOKEN_STATISTICS,
+            TokenElevationType, TokenStatistics,
+        };
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+        };
+        fn statistics(token: &OwnedHandle) -> Option<(i32, u32, u32)> {
+            let mut statistics = TOKEN_STATISTICS::default();
+            let mut elevation = 0_u32;
+            let mut length = 0;
+            // SAFETY: each buffer is sized for the requested token information class.
+            let ok = unsafe {
+                IsTokenRestricted(token.as_raw_handle()) == 0
+                    && GetTokenInformation(
+                        token.as_raw_handle(),
+                        TokenStatistics,
+                        (&raw mut statistics).cast(),
+                        size_of::<TOKEN_STATISTICS>() as u32,
+                        &mut length,
+                    ) != 0
+                    && GetTokenInformation(
+                        token.as_raw_handle(),
+                        TokenElevationType,
+                        (&raw mut elevation).cast(),
+                        size_of::<u32>() as u32,
+                        &mut length,
+                    ) != 0
+            };
+            ok.then_some((
+                statistics.AuthenticationId.HighPart,
+                statistics.AuthenticationId.LowPart,
+                elevation,
+            ))
+        }
+        let mut client = null_mut();
+        // SAFETY: the pipe is connected and a complete client request has already been read.
+        if unsafe { ImpersonateNamedPipeClient(self.io.handle) } == 0 {
+            return false;
+        }
+        // Revert before doing any filesystem or database work. Continuing after a failed
+        // revert could execute future requests in the wrong security context.
+        let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut client) };
+        if unsafe { RevertToSelf() } == 0 {
+            std::process::abort();
+        }
+        if opened == 0 {
+            return false;
+        }
+        let mut process = null_mut();
+        // SAFETY: client was initialized by OpenThreadToken. The process handle is a pseudo-handle.
+        let client = unsafe { OwnedHandle::from_raw_handle(client) };
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process) } == 0 {
+            return false;
+        }
+        // SAFETY: OpenProcessToken transferred ownership of this handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        statistics(&client).is_some_and(|client| Some(client) == statistics(&process))
+    }
+}
+
 impl Read for Connection<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.io.read(buffer)
@@ -165,7 +230,7 @@ impl Client {
                     0,
                     null(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     null_mut(),
                 )
             };

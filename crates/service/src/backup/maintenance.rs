@@ -48,7 +48,12 @@ pub fn recover(db: &mut Connection, store: &Store, gate: &Gate) -> io::Result<u6
             } else {
                 let object = db::object(db, &id)?;
                 match store.verify(&object, gate) {
-                    Ok(()) => db::mark_object(db, &id, "orphan")?,
+                    Ok(()) => {
+                        let original: bool = db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM recovery_entries WHERE original_id=?1)",
+                            [&id], |row| row.get(0)).map_err(sql)?;
+                        db::mark_object(db, &id, if original { "ready" } else { "orphan" })?;
+                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         if store.staged(&id)?.exists() {
                             // A recognized interrupted staging file is retained.
@@ -67,7 +72,9 @@ pub fn recover(db: &mut Connection, store: &Store, gate: &Gate) -> io::Result<u6
     }
     db.execute("UPDATE storage_objects SET state='orphan' WHERE state='ready'
         AND NOT EXISTS (SELECT 1 FROM file_versions v JOIN snapshot_entries e ON e.version_id=v.id WHERE v.object_id=storage_objects.id)
-        AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.object_id=storage_objects.id AND v.visible=1)", []).map_err(sql)?;
+        AND NOT EXISTS (SELECT 1 FROM file_versions v WHERE v.object_id=storage_objects.id AND v.visible=1)
+        AND NOT EXISTS (SELECT 1 FROM recovery_entries e WHERE e.original_id=storage_objects.id)
+        AND NOT EXISTS (SELECT 1 FROM leased_recovery_entries e WHERE e.object_id=storage_objects.id)", []).map_err(sql)?;
     let mut cursor = String::new();
     loop {
         gate.check()?;
@@ -295,6 +302,7 @@ fn candidates(db: &Connection, automatic: bool) -> io::Result<Vec<String>> {
             ORDER BY id DESC LIMIT 1", [&id], |row| row.get(0)).optional().map_err(sql)?;
         let mut stmt = db.prepare_cached("SELECT id,created_utc_ms,pinned,
             EXISTS(SELECT 1 FROM snapshot_entries e JOIN file_versions v ON v.id=e.version_id WHERE e.snapshot_id=s.id AND v.protected=1)
+            OR EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=s.id)
             FROM snapshots s WHERE directory_id=?1 AND state IN ('completed','partial') ORDER BY id DESC").map_err(sql)?;
         let mut versions = stmt.query([id]).map_err(sql)?;
         let mut rank = 0;
@@ -323,6 +331,8 @@ fn candidates(db: &Connection, automatic: bool) -> io::Result<Vec<String>> {
 const GARBAGE: &str = "
     SELECT id,physical FROM storage_objects o WHERE o.state IN ('ready','orphan')
     AND NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.object_id=o.id)
+    AND NOT EXISTS(SELECT 1 FROM recovery_entries e WHERE e.original_id=o.id)
+    AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries e WHERE e.object_id=o.id)
     AND NOT EXISTS(SELECT 1 FROM pending_operations p WHERE p.object_id=o.id) ORDER BY id LIMIT 128";
 
 pub fn preview(db: &Connection) -> io::Result<Value> {
@@ -332,6 +342,7 @@ pub fn preview(db: &Connection) -> io::Result<Value> {
     let (objects, bytes): (i64, i64) = db.query_row(
         "WITH selected AS (SELECT value AS id FROM json_each(?1)),
          expired AS (SELECT v.id FROM file_versions v WHERE protected=0
+           AND NOT EXISTS (SELECT 1 FROM leased_recovery_entries r WHERE r.version_id=v.id)
            AND NOT EXISTS (SELECT 1 FROM snapshot_entries e WHERE e.version_id=v.id
              AND NOT EXISTS(SELECT 1 FROM selected s WHERE s.id=e.snapshot_id))
            AND (v.visible=0 OR EXISTS(SELECT 1 FROM file_versions newer
@@ -339,6 +350,8 @@ pub fn preview(db: &Connection) -> io::Result<Value> {
                WHERE newer.tracked_id=v.tracked_id AND newer.visible=1 AND newer.id>v.id))
            AND NOT EXISTS(SELECT 1 FROM backup_jobs j WHERE j.id=v.job_id AND j.state IN ('pending','running'))),
          projected AS (SELECT o.physical FROM storage_objects o WHERE o.state IN ('ready','orphan')
+           AND NOT EXISTS(SELECT 1 FROM recovery_entries r WHERE r.original_id=o.id)
+           AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE r.object_id=o.id)
            AND NOT EXISTS(SELECT 1 FROM file_versions v WHERE v.object_id=o.id AND v.id NOT IN (SELECT id FROM expired))
            AND NOT EXISTS(SELECT 1 FROM pending_operations p WHERE p.object_id=o.id) ORDER BY o.id LIMIT 128)
          SELECT count(*),coalesce(sum(physical),0) FROM projected",
@@ -382,16 +395,15 @@ pub fn prune(
     {
         let tx = db.transaction().map_err(sql)?;
         for id in &selected {
-            tx.execute(
-                "UPDATE backup_jobs SET snapshot_id=NULL WHERE snapshot_id=?1",
-                [id],
-            )
-            .map_err(sql)?;
-            tx.execute("DELETE FROM snapshots WHERE id=?1 AND pinned=0", [id])
-                .map_err(sql)?;
+            if tx.execute("DELETE FROM snapshots WHERE id=?1 AND pinned=0
+                AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=?1)",
+                [id]).map_err(sql)? == 1 {
+                tx.execute("UPDATE backup_jobs SET snapshot_id=NULL WHERE snapshot_id=?1", [id]).map_err(sql)?;
+            }
         }
         tx.execute("DELETE FROM file_versions AS v WHERE protected=0 AND NOT EXISTS(
             SELECT 1 FROM snapshot_entries e WHERE e.version_id=v.id)
+            AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE r.version_id=v.id)
             AND (v.visible=0 OR EXISTS(SELECT 1 FROM file_versions newer
                 JOIN storage_objects good ON good.id=newer.object_id AND good.state='ready'
                 WHERE newer.tracked_id=v.tracked_id AND newer.visible=1 AND newer.id>v.id))
@@ -407,11 +419,18 @@ pub fn prune(
             continue;
         }
         let tx = db.transaction().map_err(sql)?;
-        tx.execute(
-            "UPDATE storage_objects SET state='deleting' WHERE id=?1",
-            [&id],
-        )
-        .map_err(sql)?;
+        let marked = tx
+            .execute(
+                "UPDATE storage_objects SET state='deleting' WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM file_versions WHERE object_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM recovery_entries WHERE original_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries WHERE object_id=?1)",
+                [&id],
+            )
+            .map_err(sql)?;
+        if marked == 0 {
+            continue;
+        }
         tx.execute(
             "INSERT INTO pending_operations VALUES(?1,NULL,'delete')",
             [&id],
@@ -441,7 +460,9 @@ fn garbage(db: &Connection) -> io::Result<Vec<(String, u64)>> {
 fn delete_object(db: &mut Connection, store: &Store, id: &str) -> io::Result<()> {
     let unsafe_delete: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_versions WHERE object_id=?1) OR NOT EXISTS(
+            "SELECT EXISTS(SELECT 1 FROM file_versions WHERE object_id=?1)
+            OR EXISTS(SELECT 1 FROM recovery_entries WHERE original_id=?1)
+            OR EXISTS(SELECT 1 FROM leased_recovery_entries WHERE object_id=?1) OR NOT EXISTS(
             SELECT 1 FROM pending_operations WHERE object_id=?1 AND operation='delete')",
             [id],
             |row| row.get(0),

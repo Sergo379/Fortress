@@ -60,25 +60,8 @@ pub struct Store {
 
 impl Store {
     pub fn open(root: PathBuf) -> io::Result<Self> {
-        let mut master = Zeroizing::new([0; 32]);
-        let key = root.join("master.key");
-        match filesystem::safe_file(&key) {
-            Ok(file) => {
-                let mut blob = Zeroizing::new(Vec::new());
-                file.take(65_537).read_to_end(&mut blob)?;
-                if blob.len() > 65_536 {
-                    return Err(invalid("key envelope size"));
-                }
-                #[cfg(windows)]
-                filesystem::native::unseal_key(&blob, &mut master)?;
-                #[cfg(target_os = "linux")]
-                {
-                    if blob.len() != master.len() {
-                        return Err(invalid("key length"));
-                    }
-                    master.copy_from_slice(&blob);
-                }
-            }
+        let master = match read_master(&root) {
+            Ok(master) => master,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if root.join("metadata.db").exists()
                     || fs::read_dir(root.join("objects"))?.next().is_some()
@@ -86,20 +69,13 @@ impl Store {
                 {
                     return Err(invalid("missing key for an initialized store"));
                 }
+                let mut master = Zeroizing::new([0; 32]);
                 random(&mut *master)?;
-                #[cfg(windows)]
-                let blob = Zeroizing::new(filesystem::native::seal_key(master.as_ref())?);
-                #[cfg(target_os = "linux")]
-                let blob = Zeroizing::new(master.to_vec());
-                let tmp = root.join(format!("key-{}.pending", hex(&random_id()?)));
-                let mut file = filesystem::create_file(&tmp)?;
-                file.write_all(&blob)?;
-                file.sync_all()?;
-                drop(file);
-                filesystem::native::publish(&tmp, &key)?;
+                write_master(&root, &master)?;
+                master
             }
             Err(error) => return Err(error),
-        }
+        };
         Ok(Self {
             root,
             keys: Keys::derive(&master),
@@ -234,6 +210,10 @@ impl Store {
         self.verify_at(object, &self.path(&object.id)?, io::sink(), gate)
     }
 
+    pub fn restore(&self, object: &Object, output: impl Write, gate: &Gate) -> io::Result<()> {
+        self.verify_at(object, &self.path(&object.id)?, output, gate)
+    }
+
     pub(super) fn verify_at(
         &self,
         object: &Object,
@@ -275,6 +255,51 @@ impl Store {
         }
         Ok(())
     }
+}
+
+pub fn read_master(root: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut master = Zeroizing::new([0; 32]);
+    let file = filesystem::safe_file(&root.join("master.key"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stat = file.metadata()?;
+        if stat.mode() & 0o077 != 0 || stat.uid() != fortress_platform_linux::socket::current_uid()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let mut blob = Zeroizing::new(Vec::new());
+    file.take(65_537).read_to_end(&mut blob)?;
+    if blob.len() > 65_536 {
+        return Err(invalid("key envelope size"));
+    }
+    #[cfg(windows)]
+    filesystem::native::unseal_key(&blob, &mut master)?;
+    #[cfg(target_os = "linux")]
+    {
+        if blob.len() != master.len() {
+            return Err(invalid("key length"));
+        }
+        master.copy_from_slice(&blob);
+    }
+    Ok(master)
+}
+
+pub fn write_master(root: &Path, master: &[u8; 32]) -> io::Result<()> {
+    #[cfg(windows)]
+    let blob = Zeroizing::new(filesystem::native::seal_key(master.as_ref())?);
+    #[cfg(target_os = "linux")]
+    let blob = Zeroizing::new(master.to_vec());
+    let tmp = root.join(format!("key-{}.pending", hex(&random_id()?)));
+    let mut file = filesystem::create_file(&tmp)?;
+    let result = file.write_all(&blob).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| filesystem::native::publish(&tmp, &root.join("master.key")));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 struct Budget {
@@ -440,6 +465,13 @@ fn copy_hash(
         return Err(invalid("uncompressed length"));
     }
     Ok(checksum.finalize().into())
+}
+
+pub fn verify_restored(file: &mut File, object: &Object, gate: &Gate) -> io::Result<()> {
+    if copy_hash(file, io::sink(), object.length, gate)? != object.sha {
+        return Err(invalid("published file checksum"));
+    }
+    Ok(())
 }
 
 fn read_chunk(input: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {

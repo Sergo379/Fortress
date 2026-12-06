@@ -16,6 +16,7 @@ use crate::{Journal, NativeAdapter, Options, Stop};
 
 pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -> io::Result<()> {
     let store = Store::open(&options.state, &options.endpoint)?;
+    let state_root = store.root().to_path_buf();
     let journal = Journal::open(store.root())?;
     journal.write("INFO", "SERVICE_STARTING", None, None);
     let settings = store.load().map_err(|error| {
@@ -60,6 +61,21 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                 backup.signals.close();
             })
         });
+        let recovery_worker = backup.as_ref().map(|backup| {
+            scope.spawn(|| {
+                let _wake_on_panic = WakeOnPanic(&stop);
+                if let Err(error) = backup.run_recovery(&state_root, &stop, &journal) {
+                    journal.write(
+                        "ERROR",
+                        "RECOVERY_WORKER_FAILED",
+                        None,
+                        error.raw_os_error(),
+                    );
+                    return false;
+                }
+                true
+            })
+        });
         let consumer = scope.spawn(|| {
             let _wake_on_panic = WakeOnPanic(&stop);
             queue::process(&queue);
@@ -76,10 +92,17 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         for listener in listeners {
             let state = &manager;
             let stop = &stop;
+            let stage = &backup;
+            let root = &state_root;
             servers.push(scope.spawn(move || {
                 let _wake_on_panic = WakeOnPanic(stop);
-                let result = listener
-                    .run(|command| state.lock().expect("service state lock").handle(command));
+                let result = listener.run(|command, owner| match command {
+                    Command::Recovery(command) => stage
+                        .as_ref()
+                        .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
+                        .recovery_command(command, owner, root),
+                    other => state.lock().expect("service state lock").handle(other),
+                });
                 if let Err(error) = &result {
                     let mut manager = state.lock().expect("service state lock");
                     manager.phase = ServiceState::Failed;
@@ -103,6 +126,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         stop.signal();
         if let Some(backup) = &backup {
             backup.signals.close();
+            backup.recovery.notify();
         }
         let workers_ok = {
             let mut manager = manager.lock().expect("service state lock");
@@ -115,6 +139,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         let mut stopped_cleanly = consumer.join().is_ok() && workers_ok;
         if let Some(worker) = backup_worker {
             stopped_cleanly &= worker.join().is_ok();
+        }
+        if let Some(worker) = recovery_worker {
+            stopped_cleanly &= worker.join().unwrap_or(false);
         }
         for server in servers {
             stopped_cleanly &= server.join().is_ok_and(|result| result.is_ok());
@@ -334,6 +361,7 @@ impl Manager {
                 .as_ref()
                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                 .handle(command),
+            Command::Recovery(_) => Err(ReplyError::code("INVALID_REQUEST")),
             Command::Add(mut options) => {
                 if self.entries.len() >= MAX_DIRECTORIES {
                     return Err(ReplyError::code("DIRECTORY_LIMIT"));

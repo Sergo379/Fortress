@@ -1,6 +1,11 @@
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fortress_core::RelativePath;
@@ -21,15 +26,36 @@ const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
 pub struct Gate {
     stop: Stop,
     rate: u64,
+    cancellation: Option<Arc<AtomicBool>>,
+    paced_until: Cell<Option<Instant>>,
 }
 
 impl Gate {
     pub fn new(stop: Stop, rate: u64) -> Self {
-        Self { stop, rate }
+        Self {
+            stop,
+            rate,
+            cancellation: None,
+            paced_until: Cell::new(None),
+        }
+    }
+
+    pub fn cancellable(mut self, cancellation: Arc<AtomicBool>) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub fn finish_file(&self) -> Self {
+        Self::new(self.stop.clone(), self.rate)
     }
 
     pub fn check(&self) -> io::Result<()> {
-        if self.stop.wait(Some(Duration::ZERO))? {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || self.stop.wait(Some(Duration::ZERO))?
+        {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(())
@@ -37,9 +63,31 @@ impl Gate {
 
     pub fn pace(&self, bytes: usize) -> io::Result<()> {
         if self.rate != 0 {
+            const INTERVAL: Duration = Duration::from_millis(25);
             let delay = Duration::from_secs_f64(bytes as f64 / self.rate as f64);
-            if self.stop.wait(Some(delay))? {
-                return Err(io::ErrorKind::Interrupted.into());
+            let now = Instant::now();
+            // Wait for batches of small reads rather than one Windows scheduler
+            // tick per chunk. Retain a bounded amount of credit after oversleep.
+            let floor = now.checked_sub(INTERVAL).unwrap_or(now);
+            let end = self.paced_until.get().unwrap_or(now).max(floor) + delay;
+            self.paced_until.set(Some(end));
+            if end.saturating_duration_since(now) < INTERVAL {
+                return self.check();
+            }
+            loop {
+                self.check()?;
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let next = if self.cancellation.is_some() {
+                    remaining.min(Duration::from_millis(100))
+                } else {
+                    remaining
+                };
+                if self.stop.wait(Some(next))? {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
             }
         }
         Ok(())
@@ -98,7 +146,7 @@ pub fn safe_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Mark {
     pub identity: String,
     pub changed: i64,
@@ -181,7 +229,11 @@ pub fn scan(saved: &SavedDirectory, vault: &Path, gate: &Gate) -> io::Result<Sca
                 continue;
             };
             let relative = relative.join(entry.file_name());
-            if saved.ignores(&relative) {
+            if saved.ignores(&relative)
+                || relative
+                    .file_name()
+                    .is_some_and(super::recovery::is_temporary_name)
+            {
                 continue;
             }
             let Ok(metadata) = entry.metadata() else {

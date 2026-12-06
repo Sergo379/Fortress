@@ -4,6 +4,7 @@
 mod monitor;
 mod native;
 pub mod pipe;
+pub mod recovery;
 pub mod scm;
 pub mod vault;
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod recovery;
 
 use std::path::{Path, absolute};
 use std::process::ExitCode;
@@ -23,7 +24,16 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   backup policy [DIRECTORY|global] | set-policy DIRECTORY|global --file JSON
   snapshots list [--directory ID] [--before ID] [--limit N] | info ID | pin ID | unpin ID
   snapshots protect-version ID | unprotect-version ID
+  snapshots list [--id ID] [--directory ID] [--from UTC_MS] [--to UTC_MS] [--kind TYPE] [--state STATE] [--asc]
+  snapshots browse SNAPSHOT [--parent RELATIVE_PATH] [--offset N] [--limit N]
+  files search [--name NAME | --contains TEXT | --path PATH] [--directory ID] [--file ID] [--from UTC_MS] [--to UTC_MS]
+  files versions FILE | references VERSION [--offset N] [--limit N]
+  restore plan|file|directory --snapshot ID [--path RELATIVE_PATH]...
+       [--to-directory ID] [--into RELATIVE_DIRECTORY] [--conflict skip|rename|overwrite|preserve-both|fail-on-conflict]
+       --version ID or --original JOB --item N may replace --snapshot ID
+  restore start PLAN | jobs | status JOB | cancel JOB
   storage status | verify [--snapshot ID | --object ID] | prune --dry-run|--apply
+  storage keys export|import VAULT_PATH CONTAINER_PATH
 Use FORTRESS_ENDPOINT to select the local IPC endpoint.";
 
 fn main() -> ExitCode {
@@ -66,6 +76,13 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    if let [group, keys, operation, vault, envelope] = remaining
+        && group == "storage"
+        && keys == "keys"
+        && matches!(operation.as_str(), "export" | "import")
+    {
+        return recovery::keys(operation, vault, envelope);
+    }
     let command = match parse(remaining) {
         Ok(command) => command,
         Err(error) => {
@@ -98,6 +115,15 @@ fn main() -> ExitCode {
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
+        [group, command, rest @ ..]
+            if (group == "snapshots" && command == "browse")
+                || (group == "snapshots"
+                    && command == "list"
+                    && !rest.iter().any(|arg| arg == "--before"))
+                || matches!(group.as_str(), "files" | "restore") =>
+        {
+            recovery::parse(group, command, rest).map(Command::Recovery)
+        }
         [group, args @ ..] if matches!(group.as_str(), "backup" | "snapshots" | "storage") => {
             backup::parse(group, args).map(Command::Backup)
         }

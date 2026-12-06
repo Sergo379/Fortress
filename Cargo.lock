@@ -168,6 +168,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures",
+ "password-hash",
+ "zeroize",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -344,6 +357,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "bincode"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,6 +417,15 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest",
+]
 
 [[package]]
 name = "blake3"
@@ -926,6 +954,7 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
+ "ctutils",
 ]
 
 [[package]]
@@ -1284,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fortress-core",
  "fortress-ipc",
@@ -1293,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "uuid",
@@ -1301,7 +1330,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fortress-ipc",
  "slint",
@@ -1309,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fortress-core",
  "fortress-platform-linux",
@@ -1320,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-platform-linux"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fortress-core",
  "libc",
@@ -1328,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "fortress-platform-windows"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fortress-core",
  "windows-service",
@@ -1337,10 +1366,11 @@ dependencies = [
 
 [[package]]
 name = "fortress-service"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aead-stream",
  "aes-gcm",
+ "argon2",
  "blake3",
  "ctrlc",
  "fortress-core",
@@ -1348,6 +1378,7 @@ dependencies = [
  "fortress-platform-linux",
  "fortress-platform-windows",
  "getrandom",
+ "rpassword",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3225,10 +3256,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
+dependencies = [
+ "phc",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
+]
 
 [[package]]
 name = "pico-args"
@@ -3614,12 +3664,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rtoolbox"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -52,6 +52,7 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
         PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=256;",
     )
     .map_err(sql)?;
+    super::browser::register(&db)?;
     if migrate {
         let mode: String = db
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
@@ -69,8 +70,17 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
                 .map_err(sql)?;
             tx.pragma_update(None, "user_version", 1).map_err(sql)?;
             tx.commit().map_err(sql)?;
-        } else if version != 1 {
+        } else if !(1..=2).contains(&version) {
             return Err(invalid("unsupported database schema version"));
+        }
+        if version < 2 {
+            let tx = db.transaction().map_err(sql)?;
+            tx.execute_batch(include_str!("recovery-schema.sql"))
+                .map_err(sql)?;
+            tx.execute("INSERT INTO schema_migrations VALUES (2,?1)", [now()])
+                .map_err(sql)?;
+            tx.pragma_update(None, "user_version", 2).map_err(sql)?;
+            tx.commit().map_err(sql)?;
         }
         let check: String = db
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
@@ -98,7 +108,7 @@ pub fn sync_directories(
         .map_err(sql)?;
     for id in ids {
         tx.execute(
-            "INSERT INTO directories VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET active=1",
+            "INSERT INTO directories(id,active) VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET active=1",
             [id.to_string()],
         )
         .map_err(sql)?;
@@ -107,17 +117,10 @@ pub fn sync_directories(
 }
 
 pub fn validate_key(db: &Connection, keys: &Keys) -> Result<()> {
-    let mut hasher = keys.mac();
-    hasher.update(b"Fortress v1 vault key check");
-    let check = hasher.finalize();
-    let stored: Option<Vec<u8>> = db
-        .query_row("SELECT key_check FROM vault_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .optional()
-        .map_err(sql)?;
+    let check = key_id(keys);
+    let stored = existing_key_id(db)?;
     if let Some(stored) = stored {
-        if stored != check.as_bytes() {
+        if stored != check {
             return Err(invalid("vault key authentication"));
         }
     } else {
@@ -129,13 +132,25 @@ pub fn validate_key(db: &Connection, keys: &Keys) -> Result<()> {
         if initialized {
             return Err(invalid("vault key check is missing"));
         }
-        db.execute(
-            "INSERT INTO vault_state VALUES(1,?1)",
-            [check.as_bytes().as_slice()],
-        )
-        .map_err(sql)?;
+        db.execute("INSERT INTO vault_state VALUES(1,?1)", [check.as_slice()])
+            .map_err(sql)?;
     }
     Ok(())
+}
+
+pub fn key_id(keys: &Keys) -> [u8; 32] {
+    let mut hasher = keys.mac();
+    hasher.update(b"Fortress v1 vault key check");
+    *hasher.finalize().as_bytes()
+}
+
+pub fn existing_key_id(db: &Connection) -> Result<Option<[u8; 32]>> {
+    db.query_row("SELECT key_check FROM vault_state WHERE id=1", [], |row| {
+        let bytes: Vec<u8> = row.get(0)?;
+        bytes.try_into().map_err(|_| rusqlite::Error::InvalidQuery)
+    })
+    .optional()
+    .map_err(sql)
 }
 
 pub fn policy(db: &Connection, directory: Option<DirectoryId>) -> Result<BackupPolicy> {
@@ -435,16 +450,31 @@ fn object_row(row: &Row<'_>) -> rusqlite::Result<Object> {
     })
 }
 
-pub fn pending(db: &mut Connection, object: &Object, job: BackupJobId) -> Result<()> {
-    let tx = db.transaction().map_err(sql)?;
+pub fn pending(db: &mut Connection, object: &Object, job: BackupJobId, quota: u64) -> Result<()> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    reserve_object(&tx, object, Some(job), quota)?;
+    tx.commit().map_err(sql)
+}
+
+pub fn reserve_object(
+    tx: &rusqlite::Transaction<'_>,
+    object: &Object,
+    job: Option<BackupJobId>,
+    quota: u64,
+) -> Result<()> {
+    if quota != 0 && object.physical > quota.saturating_sub(used(tx)?) {
+        return Err(io::Error::new(io::ErrorKind::StorageFull, "storage quota"));
+    }
     tx.execute("INSERT INTO storage_objects(id,token,sha256,length,physical,compression,state) VALUES(?1,?2,?3,?4,?5,?6,'pending')",
         params![object.id,object.token,object.sha.as_slice(),integer(object.length)?,integer(object.physical)?,object.compression]).map_err(sql)?;
     tx.execute(
         "INSERT INTO pending_operations VALUES(?1,?2,'publish')",
-        params![object.id, job.to_string()],
+        params![object.id, job.map(|id| id.to_string())],
     )
     .map_err(sql)?;
-    tx.commit().map_err(sql)
+    Ok(())
 }
 
 pub fn ready(db: &mut Connection, id: &str) -> Result<()> {

@@ -18,6 +18,157 @@ struct Fixture {
     endpoint: String,
 }
 
+#[test]
+fn recovery_ipc_checks_control_and_restores_selected_files() {
+    use fortress_ipc::{
+        BackupCommand, BackupMode, BackupPolicy, ConflictPolicy, Page, RecoveryCommand,
+        RestoreRequest, RestoreSource,
+    };
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source");
+    let other = fixture.root.join("alternative");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(source.join("файл.txt"), b"archived bytes").unwrap();
+    fs::write(source.join("other.txt"), b"unselected").unwrap();
+    let service = fixture.start(true);
+    let client = Client::new(fixture.endpoint.clone());
+    let request = |command| match client.request(command).unwrap() {
+        Payload::Backup(value) => value,
+        reply => panic!("unexpected: {reply:?}"),
+    };
+    request(Command::Backup(BackupCommand::SetPolicy {
+        directory: None,
+        policy: BackupPolicy {
+            mode: BackupMode::Manual,
+            ..BackupPolicy::default()
+        },
+    }));
+    let watched = add(&client, &source, true, Vec::new());
+    let alternative = add(&client, &other, true, Vec::new());
+    let snapshot = until(Duration::from_secs(10), || {
+        let list = request(Command::Backup(BackupCommand::Snapshots {
+            directory: Some(watched),
+            after: None,
+            limit: 10,
+        }));
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["state"] == "completed")
+            .map(|value| value["id"].as_str().unwrap().parse().unwrap())
+    });
+    let query = Command::Recovery(RecoveryCommand::Browse {
+        id: snapshot,
+        parent: String::new(),
+        page: Page::default(),
+    });
+    #[cfg(windows)]
+    assert_eq!(
+        client
+            .exchange(Request::new(query.clone()), false)
+            .unwrap_err()
+            .code,
+        "ACCESS_DENIED"
+    );
+    assert_eq!(request(query)["items"].as_array().unwrap().len(), 2);
+    let plan = request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+        source: RestoreSource::Snapshot {
+            id: snapshot,
+            paths: vec!["файл.txt".to_owned()],
+        },
+        destination: Some(alternative),
+        subdirectory: None,
+        policy: ConflictPolicy::Skip,
+        bytes_per_second: None,
+    })));
+    assert_eq!(plan["job"]["state"], "planned");
+    assert!(!other.join("файл.txt").exists());
+    let id = plan["job"]["id"].as_str().unwrap().parse().unwrap();
+    request(Command::Recovery(RecoveryCommand::Start { plan: id }));
+    let final_job = until(Duration::from_secs(10), || {
+        let value = request(Command::Recovery(RecoveryCommand::Status {
+            job: id,
+            page: Page::default(),
+        }));
+        (!matches!(
+            value["job"]["state"].as_str().unwrap(),
+            "pending" | "preparing" | "in_progress" | "verifying"
+        ))
+        .then_some(value)
+    });
+    assert_eq!(final_job["job"]["state"], "completed", "{final_job}");
+    assert_eq!(
+        Sha256::digest(fs::read(other.join("файл.txt")).unwrap()),
+        Sha256::digest(b"archived bytes")
+    );
+    assert!(!other.join("other.txt").exists());
+    assert_eq!(fs::read(source.join("other.txt")).unwrap(), b"unselected");
+    service.stop();
+}
+
+#[test]
+fn restart_reconciles_a_killed_recovery_worker_without_publishing_staging_bytes() {
+    use fortress_ipc::{
+        BackupCommand, ConflictPolicy, Page, RecoveryCommand, RestoreRequest, RestoreSource,
+    };
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("large.bin"), vec![9; 2 * 1024 * 1024]).unwrap();
+    let mut service = fixture.start(true);
+    let client = Client::new(fixture.endpoint.clone());
+    let request = |command| match client.request(command).unwrap() {
+        Payload::Backup(value) => value,
+        reply => panic!("unexpected: {reply:?}"),
+    };
+    let directory = add(&client, &source, true, Vec::new());
+    let snapshot = until(Duration::from_secs(10), || {
+        let list = request(Command::Backup(BackupCommand::Snapshots {
+            directory: Some(directory),
+            after: None,
+            limit: 5,
+        }));
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["state"] == "completed")
+            .map(|value| value["id"].as_str().unwrap().parse().unwrap())
+    });
+    let plan = request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+        source: RestoreSource::Snapshot {
+            id: snapshot,
+            paths: vec!["large.bin".to_owned()],
+        },
+        destination: None,
+        subdirectory: Some("interrupted".into()),
+        policy: ConflictPolicy::Skip,
+        bytes_per_second: Some(65_536),
+    })));
+    let id = plan["job"]["id"].as_str().unwrap().parse().unwrap();
+    request(Command::Recovery(RecoveryCommand::Start { plan: id }));
+    let temp = source.join(format!("interrupted/.fortress-recover-{id}-0.part"));
+    until(Duration::from_secs(5), || {
+        fs::metadata(&temp).ok().filter(|file| file.len() > 0)
+    });
+    let mut child = service.0.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let service = fixture.start(true);
+    let state = request(Command::Recovery(RecoveryCommand::Status {
+        job: id,
+        page: Page::default(),
+    }));
+    assert_eq!(state["job"]["state"], "cancelled", "{state}");
+    assert!(!source.join("interrupted/large.bin").exists());
+    assert!(!temp.exists());
+    service.stop();
+}
+
 impl Fixture {
     fn new() -> Self {
         let id = DirectoryId::new();
