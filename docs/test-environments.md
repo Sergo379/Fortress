@@ -37,7 +37,7 @@ Inf2Cat.exe /driver:PACKAGE_DIR /os:10_GE_X64 /verbose
 ~~~sh
 sudo apt update
 sudo apt install build-essential pkg-config ca-certificates curl git \
-    libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libx11-xcb-dev \
+    libssl-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libx11-xcb-dev \
     libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 cc --version
 rustc --version

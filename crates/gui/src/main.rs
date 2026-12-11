@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Duration;
 
+use slint::winit_030::{
+    EventResult, WinitWindowAccessor, winit::event::WindowEvent, winit::window::Window,
+};
 use slint::{CloseRequestResponse, ComponentHandle};
 
 use app::{App, Event};
@@ -106,9 +109,111 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         app.close();
     });
+    track_native_viewport(&window);
     let result = window.run();
+    let _ = window.hide();
     stopped.store(true, Ordering::Relaxed);
     let _ = sender.try_send(None);
     let _ = worker.join();
     result
+}
+
+fn fit_startup_window(window: &slint::Window, native: &Window) -> bool {
+    let Some(monitor) = native
+        .current_monitor()
+        .or_else(|| native.primary_monitor())
+    else {
+        return false;
+    };
+    let outer = native.outer_size();
+    let client = native.inner_size();
+    let bounds = monitor.size();
+    let origin = monitor.position();
+    let outside = native.outer_position().is_ok_and(|position| {
+        beyond_monitor(position.x, outer.width, origin.x, bounds.width)
+            || beyond_monitor(position.y, outer.height, origin.y, bounds.height)
+    });
+    if outside || outer.width > bounds.width || outer.height > bounds.height {
+        let width = fitted_side(outer.width, client.width, bounds.width);
+        let height = fitted_side(outer.height, client.height, bounds.height);
+        window.set_size(slint::PhysicalSize::new(width, height));
+        window.set_position(slint::PhysicalPosition::new(
+            origin
+                .x
+                .saturating_add((bounds.width.saturating_sub(width) / 2) as i32),
+            origin
+                .y
+                .saturating_add((bounds.height.saturating_sub(height) / 2) as i32),
+        ));
+    }
+    true
+}
+
+fn track_native_viewport(component: &FortressWindow) {
+    let weak = component.as_weak();
+    let forced_scale = std::env::var_os("SLINT_SCALE_FACTOR").is_some();
+    let mut placed = false;
+    component
+        .window()
+        .on_winit_window_event(move |window, event| {
+            if (!placed
+                || matches!(
+                    event,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ))
+                && let Some(component) = weak.upgrade()
+            {
+                window.with_winit_window(|native| {
+                    if !placed {
+                        placed = fit_startup_window(window, native);
+                    }
+                    // Queued resize events can describe an earlier size. Read the current client area.
+                    let size = native.inner_size();
+                    let scale = match event {
+                        WindowEvent::ScaleFactorChanged { scale_factor, .. } if !forced_scale => {
+                            *scale_factor as f32
+                        }
+                        _ => window.scale_factor(),
+                    };
+                    set_viewport(
+                        &component,
+                        slint::PhysicalSize::new(size.width, size.height),
+                        scale,
+                    );
+                });
+            }
+            EventResult::Propagate
+        });
+}
+
+fn set_viewport(component: &FortressWindow, size: slint::PhysicalSize, scale: f32) {
+    if size.width > 0 && size.height > 0 {
+        let size = size.to_logical(scale);
+        component.set_fitted_width(size.width);
+        component.set_fitted_height(size.height);
+    }
+}
+
+fn fitted_side(outer: u32, inner: u32, extent: u32) -> u32 {
+    let decorations = outer.saturating_sub(inner);
+    inner.min(extent.saturating_sub(decorations).saturating_sub(64).max(1))
+}
+
+fn beyond_monitor(position: i32, size: u32, origin: i32, extent: u32) -> bool {
+    // A decorated window can have a small invisible border outside the monitor.
+    let offset = i64::from(position) - i64::from(origin);
+    offset < -16 || offset + i64::from(size) > i64::from(extent) + 16
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn startup_bounds_allow_decorations_and_negative_monitor_origins() {
+        assert_eq!(fitted_side(2336, 2320, 1920), 1840);
+        assert_eq!(fitted_side(1192, 1160, 1920), 1160);
+        assert!(!beyond_monitor(-1928, 1600, -1920, 1920));
+        assert!(beyond_monitor(-1700, 2320, -1920, 1920));
+    }
 }

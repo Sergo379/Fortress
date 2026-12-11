@@ -295,10 +295,17 @@ impl Backup {
 
     fn perform(&self, command: BackupCommand) -> io::Result<Value> {
         match command {
-            BackupCommand::Status => {
-                let db = self.db.lock().expect("backup query lock");
-                let mut value = database::status(&db, self.unknown_files)?;
-                value["last_check"] = json!(maintenance::check_summary(&db)?);
+            BackupCommand::Status | BackupCommand::Overview => {
+                let mut value = {
+                    let db = self.db.lock().expect("backup query lock");
+                    if matches!(command, BackupCommand::Overview) {
+                        database::overview(&db)?
+                    } else {
+                        let mut value = database::status(&db, self.unknown_files)?;
+                        value["last_check"] = json!(maintenance::check_summary(&db)?);
+                        value
+                    }
+                };
                 let space = filesystem::native::disk_space(self.vault_path()).ok();
                 value["free_disk_bytes"] = json!(space.map(|(available, _)| available));
                 value["disk_capacity_bytes"] = json!(space.map(|(_, total)| total));
@@ -488,6 +495,7 @@ impl Backup {
                 let (state, code) = match error.kind() {
                     io::ErrorKind::Interrupted => ("interrupted", "SERVICE_INTERRUPTED"),
                     io::ErrorKind::StorageFull => ("failed", "BACKUP_STORAGE_FULL"),
+                    io::ErrorKind::FileTooLarge => ("failed", "BACKUP_INVENTORY_LIMIT"),
                     _ => ("failed", "BACKUP_JOB_FAILED"),
                 };
                 journal.write(

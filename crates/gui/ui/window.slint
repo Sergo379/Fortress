@@ -84,8 +84,8 @@ export component FortressWindow inherits Window {
     icon: @image-url("icons/shield.svg");
     preferred-width: 1160px;
     preferred-height: 680px;
-    min-width: 740px;
-    min-height: 384px;
+    min-width: 640px;
+    min-height: 352px;
     background: Design.window;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -99,10 +99,14 @@ export component FortressWindow inherits Window {
     in property <string> notice;
     in property <bool> notice-error;
     in property <bool> busy;
+    in property <length> fitted-width;
+    in property <length> fitted-height;
     callback action(string, string, int);
     callback submit(string, string, int);
-    private property <bool> narrow: root.width < 1000px;
-    private property <bool> short-window: root.height < 525px;
+    private property <length> viewport-width: root.fitted-width > 0px ? root.fitted-width : root.width;
+    private property <length> viewport-height: root.fitted-height > 0px ? root.fitted-height : root.height;
+    private property <bool> narrow: root.viewport-width < 1000px;
+    private property <bool> short-window: root.viewport-height < 525px;
     private property <[string]> labels: [
         Design.tr("Overview", "Обзор"), Design.tr("Directories", "Директории"),
         Design.tr("Backups", "Резервные копии"), Design.tr("Recovery", "Восстановление"),
@@ -118,8 +122,8 @@ export component FortressWindow inherits Window {
     HorizontalLayout {
         x: 0px;
         y: 0px;
-        width: root.width;
-        height: root.height;
+        width: root.viewport-width;
+        height: root.viewport-height;
         Rectangle {
             width: root.narrow ? 62px : 206px;
             background: Design.sidebar;
@@ -213,12 +217,12 @@ export component FortressWindow inherits Window {
                 }
             }
             if root.screen.metrics.length > 0: HorizontalLayout {
-                spacing: 9px; height: root.short-window ? 59px : 82px;
+                spacing: 9px; height: root.short-window ? 75px : 82px;
                 for metric in root.screen.metrics: Rectangle {
                     horizontal-stretch: 1;
                     border-width: 1px; border-color: Design.border; background: Design.paper; border-radius: Design.corner;
                     VerticalLayout {
-                        padding: 9px; spacing: 3px; alignment: center;
+                        padding: root.short-window ? 6px : 9px; spacing: 3px; alignment: center;
                         Text { text: metric.label; color: Design.muted; font-size: 11px; overflow: elide; }
                         Text { text: metric.value; color: Design.ink; font-size: 20px; font-weight: 730; overflow: elide; }
                         Text { text: metric.foot; color: Design.muted; font-size: 11px; overflow: elide; }
@@ -289,7 +293,8 @@ export component FortressWindow inherits Window {
                         if root.screen.rows.length > 0: ListView {
                             vertical-stretch: 1;
                             for row in root.screen.rows: Record {
-                                item: row; with-value: !root.narrow || root.screen.detail-title == "";
+                                item: row;
+                                with-value: root.screen.page == 7 || !root.narrow || root.screen.detail-title == "";
                                 activated(key) => { root.action("row", key, 0); }
                                 toggled(key) => { root.action("toggle", key, 0); }
                             }
@@ -342,42 +347,50 @@ export component FortressWindow inherits Window {
         }
     }
     if root.modal.kind != "": Rectangle {
+        x: 0px; y: 0px; width: root.viewport-width; height: root.viewport-height;
         background: Design.scrim;
         TouchArea { }
         Rectangle {
             width: min(530px, parent.width - 32px);
-            height: panel.preferred-height;
+            height: min(panel.preferred-height, parent.height - 24px);
             x: (parent.width - self.width)/2;
             y: (parent.height - self.height)/2;
             background: Design.paper;
             border-radius: 10px; border-width: 1px; border-color: Design.border;
             panel := VerticalLayout {
                 padding: 20px; spacing: 12px;
-                Text { text: root.modal.title; color: Design.ink; font-size: 22px; font-weight: 720; wrap: word-wrap; }
-                if root.modal.body != "": Text { text: root.modal.body; color: Design.muted; wrap: word-wrap; }
-                if root.notice-error && root.notice != "": Text { text: root.notice; color: Design.danger; wrap: word-wrap; }
-                if root.modal.field != "": HorizontalLayout {
-                    spacing: 7px;
-                    LineEdit {
-                        text <=> root.first-value;
-                        placeholder-text: root.modal.field;
-                        input-type: root.modal.kind == "password" || root.modal.kind == "enroll" || root.modal.kind == "change-password" ? password : text;
-                        accessible-label: root.modal.field;
-                        input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
+                body := ScrollView {
+                    min-height: 0px; preferred-height: form.preferred-height; vertical-stretch: 1;
+                    content-width: self.width; content-height: form.preferred-height;
+                    form := VerticalLayout {
+                        x: 0px; y: 0px; width: max(0px, body.width - 12px); spacing: 12px;
+                        Text { text: root.modal.title; color: Design.ink; font-size: 22px; font-weight: 720; wrap: word-wrap; }
+                        if root.modal.body != "": Text { text: root.modal.body; color: Design.muted; wrap: word-wrap; }
+                        if root.notice-error && root.notice != "": Text { text: root.notice; color: Design.danger; wrap: word-wrap; }
+                        if root.modal.field != "": HorizontalLayout {
+                            spacing: 7px;
+                            LineEdit {
+                                text <=> root.first-value;
+                                placeholder-text: root.modal.field;
+                                input-type: root.modal.kind == "password" || root.modal.kind == "enroll" || root.modal.kind == "change-password" ? password : text;
+                                accessible-label: root.modal.field;
+                                input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
+                            }
+                            if root.modal.kind == "folder": ActionButton {
+                                label: Design.tr("Browse…", "Обзор…");
+                                clicked => { root.action("pick", "", 0); }
+                            }
+                        }
+                        if root.modal.second != "": LineEdit {
+                            text <=> root.second-value; placeholder-text: root.modal.second;
+                            input-type: root.modal.kind == "enroll" || root.modal.kind == "change-password" || root.modal.kind == "remote-secret" ? password : text;
+                            accessible-label: root.modal.second;
+                            input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
+                        }
+                        if root.modal.choices.length > 0: ComboBox {
+                            model: root.modal.choices; current-index <=> root.selection;
+                        }
                     }
-                    if root.modal.kind == "folder": ActionButton {
-                        label: Design.tr("Browse…", "Обзор…");
-                        clicked => { root.action("pick", "", 0); }
-                    }
-                }
-                if root.modal.second != "": LineEdit {
-                    text <=> root.second-value; placeholder-text: root.modal.second;
-                    input-type: root.modal.kind == "enroll" || root.modal.kind == "change-password" || root.modal.kind == "remote-secret" ? password : text;
-                    accessible-label: root.modal.second;
-                    input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
-                }
-                if root.modal.choices.length > 0: ComboBox {
-                    model: root.modal.choices; current-index <=> root.selection;
                 }
                 HorizontalLayout {
                     alignment: end; spacing: 8px;

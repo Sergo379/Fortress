@@ -1283,7 +1283,14 @@ impl App {
         let p = self.prefs;
         self.storage = self
             .session
-            .data(Command::Backup(BackupCommand::Status))
+            .data(Command::Backup(BackupCommand::Overview))
+            .or_else(|error| {
+                if error.code == "INVALID_REQUEST" {
+                    self.session.data(Command::Backup(BackupCommand::Status))
+                } else {
+                    Err(error)
+                }
+            })
             .unwrap_or_default();
         let replica = self
             .session

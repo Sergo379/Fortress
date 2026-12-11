@@ -71,6 +71,221 @@ macro_rules! scenario {
     };
 }
 
+// Fixed stage 9 evaluation cases. Targeted regressions and calibration use other traces.
+pub(super) const STAGE9_FINAL: &[Scenario] = &[
+    scenario!(
+        "document-edit-with-temporary-saves",
+        false,
+        [165, 10],
+        Valid,
+        false,
+        (0, Save, 0, 410, 9, 1),
+        (0, Create, 100, 45, 12, 900),
+        (0, Delete, 600, 45, 12, 900)
+    ),
+    scenario!(
+        "office-review-atomic-saves",
+        false,
+        [58, 22],
+        Valid,
+        false,
+        (0, Delete, 0, 78, 19, 21),
+        (0, Create, 80, 78, 19, 21)
+    ),
+    scenario!(
+        "compiler-regenerates-outputs",
+        false,
+        [490, 24],
+        Valid,
+        false,
+        (0, Delete, 0, 12, 33, 201),
+        (0, Create, 500, 12, 33, 201)
+    ),
+    scenario!(
+        "version-control-checkout",
+        false,
+        [320, 15],
+        Unavailable,
+        false,
+        (0, Rename, 0, 23, 16, 12),
+        (0, Create, 125, 21, 25, 450),
+        (0, Delete, 250, 47, 11, 100)
+    ),
+    scenario!(
+        "archive-to-new-folder",
+        false,
+        [200, 0],
+        Unavailable,
+        false,
+        (0, Create, 0, 12, 96, 1100),
+        (0, Resize, 2, 12, 96, 1100)
+    ),
+    scenario!(
+        "copy-to-another-root",
+        false,
+        [600, 90],
+        Valid,
+        false,
+        (1, Create, 0, 27, 70, 21),
+        (1, Resize, 3, 27, 70, 21)
+    ),
+    scenario!(
+        "directory-move-between-roots",
+        false,
+        [210, 45],
+        Valid,
+        false,
+        (0, Rename, 0, 32, 39, 6),
+        (1, Create, 16, 32, 39, 340)
+    ),
+    scenario!(
+        "batch-rename-same-extension",
+        false,
+        [135, 0],
+        Valid,
+        false,
+        (0, Rename, 0, 25, 75, 31)
+    ),
+    scenario!(
+        "scheduled-cache-expiry",
+        false,
+        [570, 1],
+        Unavailable,
+        false,
+        (0, Delete, 0, 78, 29, 57)
+    ),
+    scenario!(
+        "sync-and-replace-kept-files",
+        false,
+        [290, 100],
+        Valid,
+        false,
+        (0, Delete, 260, 70, 23, 45),
+        (0, Create, 920, 70, 23, 45),
+        (1, Create, 965, 70, 18, 590)
+    ),
+    scenario!(
+        "short-lived-test-output",
+        false,
+        [50, 0],
+        Unavailable,
+        false,
+        (0, Create, 0, 21, 40, 150),
+        (0, Resize, 10, 21, 40, 150),
+        (0, Delete, 600, 21, 40, 150)
+    ),
+    scenario!(
+        "rotate-and-continue-single-journal",
+        false,
+        [110, 0],
+        Valid,
+        false,
+        (0, Truncate, 0, 0, 1, 4),
+        (0, Save, 200, 150, 5, 4)
+    ),
+    scenario!(
+        "mass-unexpected-rewrites",
+        true,
+        [120, 0],
+        Unavailable,
+        false,
+        (0, Resize, 0, 42, 38, 2)
+    ),
+    scenario!(
+        "mass-unreplaced-deletions",
+        true,
+        [90, 0],
+        Unavailable,
+        false,
+        (0, Delete, 0, 31, 27, 4)
+    ),
+    scenario!(
+        "batch-unexpected-extension-change",
+        true,
+        [180, 0],
+        UnknownBefore,
+        false,
+        (0, RenameExtension, 0, 25, 55, 11)
+    ),
+    scenario!(
+        "rewritten-structured-documents",
+        true,
+        [250, 0],
+        BrokenWithValidBefore,
+        false,
+        (0, Save, 0, 85, 31, 8)
+    ),
+    scenario!(
+        "truncation-across-documents",
+        true,
+        [95, 1],
+        Unavailable,
+        false,
+        (0, Truncate, 0, 160, 11, 15)
+    ),
+    scenario!(
+        "sequential-resizes-and-loss",
+        true,
+        [640, 0],
+        Unavailable,
+        false,
+        (0, Resize, 0, 225, 48, 201),
+        (0, Delete, 1600, 290, 23, 10)
+    ),
+    scenario!(
+        "loss-over-notification-gap",
+        true,
+        [260, 100],
+        Unavailable,
+        true,
+        (0, Delete, 0, 60, 40, 12),
+        (1, Delete, 900, 110, 23, 200)
+    ),
+    scenario!(
+        "three-spaced-loss-cohorts",
+        true,
+        [310, 0],
+        Unavailable,
+        false,
+        (0, Delete, 0, 170, 8, 5),
+        (0, Delete, 12500, 210, 9, 30),
+        (0, Delete, 24600, 180, 8, 70)
+    ),
+    scenario!(
+        "two-roots-structural-damage",
+        true,
+        [155, 187],
+        BrokenWithValidBefore,
+        false,
+        (0, Resize, 440, 105, 18, 7),
+        (1, Resize, 600, 85, 19, 40)
+    ),
+    scenario!(
+        "slow-low-volume-deletion",
+        true,
+        [950, 0],
+        Unavailable,
+        false,
+        (0, Delete, 0, 8300, 6, 111)
+    ),
+    scenario!(
+        "same-length-unverifiable-edits",
+        true,
+        [120, 0],
+        Unavailable,
+        false,
+        (0, Save, 0, 78, 38, 20)
+    ),
+    scenario!(
+        "corrupt-prefix-without-verified-original",
+        true,
+        [35, 0],
+        UnknownBefore,
+        false,
+        (0, Save, 0, 88, 10, 9)
+    ),
+];
+
 pub(super) const FINAL: &[Scenario] = &[
     scenario!(
         "office-autosave-and-atomic-replace",

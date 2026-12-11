@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 fortress-core.workspace = true
 fortress-ipc.workspace = true
-slint.workspace = true
+slint = { workspace = true, features = ["unstable-winit-030"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono = "0.4"

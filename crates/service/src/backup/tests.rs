@@ -120,6 +120,35 @@ impl Harness {
 }
 
 #[test]
+fn oversized_catalog_is_rejected_and_another_point_remains_readable() {
+    use crate::settings::MAX_TRACKED_ENTRIES;
+    let mut h = Harness::new();
+    disk::write(h.source.join("preserved.txt"), b"original fixture").unwrap();
+    h.capture(&BackupPolicy::default(), Changes::default(), Fault::None)
+        .1
+        .unwrap();
+    let preserved = h.snapshot();
+    let job = BackupJobId::new();
+    db::start_job(&h.db, job, Some(h.directory.id), "manual").unwrap();
+    let invalid = fortress_core::SnapshotId::new().to_string();
+    h.db.execute(
+        "INSERT INTO snapshots(id,directory_id,job_id,kind,state,created_utc_ms) VALUES(?1,?2,?3,'manual','running',0)",
+        rusqlite::params![invalid, h.directory.id.to_string(), job.to_string()],
+    ).unwrap();
+    h.db.execute(
+        "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<?2)
+         INSERT INTO snapshot_entries(snapshot_id,path) SELECT ?1,printf('fixture-%05d',n) FROM rows",
+        rusqlite::params![invalid, (MAX_TRACKED_ENTRIES + 1) as i64],
+    ).unwrap();
+    assert_eq!(
+        db::entries(&h.db, &invalid).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(h.snapshot(), preserved);
+    assert_eq!(h.entries()[0].path, "preserved.txt");
+}
+
+#[test]
 fn initial_incremental_versions_renames_deletion_and_deduplication() {
     let mut h = Harness::new();
     disk::create_dir(h.source.join("папка")).unwrap();

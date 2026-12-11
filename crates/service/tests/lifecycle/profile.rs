@@ -13,7 +13,7 @@ fn counters(pid: u32, volume: char) -> Value {
         "$p=Get-Process -Id {pid}; $m=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
          $disk=Get-CimInstance Win32_PerfRawData_PerfDisk_LogicalDisk -Filter 'Name=''{volume}:'''; \
          @{{cpu=$p.CPU; ws=$p.WorkingSet64; peak_ws=$p.PeakWorkingSet64; \
-         private=$p.PrivateMemorySize64; read=$m.ReadTransferCount; write=$m.WriteTransferCount; \
+         private=$p.PrivateMemorySize64; threads=$p.Threads.Count; handles=$p.HandleCount; read=$m.ReadTransferCount; write=$m.WriteTransferCount; \
          disk_read=$disk.DiskReadBytesPersec; disk_write=$disk.DiskWriteBytesPersec; \
          cpus=[Environment]::ProcessorCount}} | ConvertTo-Json -Compress"
     );
@@ -47,10 +47,485 @@ fn phase(name: &str, pid: u32, volume: char, work: impl FnOnce()) {
         json!({
             "phase":name,"elapsed_s":elapsed,"cpu_s":cpu,"cpu_percent_estimate":cpu*100.0/(elapsed*after["cpus"].as_f64().unwrap()),
             "ws_bytes":after["ws"],"peak_ws_bytes":after["peak_ws"],"private_bytes":after["private"],
+            "threads":after["threads"],"handles":after["handles"],
         "read_transfer_bytes":difference("read"),"write_transfer_bytes":difference("write"),
         "volume_read_bytes":difference("disk_read"),"volume_write_bytes":difference("disk_write")
         })
     );
+}
+
+fn store_result(client: &Client, command: BackupCommand) -> Value {
+    let Payload::Backup(value) = client.request(Command::Backup(command)).unwrap() else {
+        panic!("missing backup payload")
+    };
+    value
+}
+
+fn capture_snapshot(client: &Client, directory: DirectoryId) -> fortress_core::SnapshotId {
+    let job = store_result(client, BackupCommand::Create { directory })["job"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let result = until(Duration::from_secs(300), || {
+        let status = store_result(client, BackupCommand::Job { id: job });
+        (!matches!(status["state"].as_str(), Some("pending" | "running"))).then_some(status)
+    });
+    assert_eq!(result["state"], "completed", "{result}");
+    result["snapshot"].as_str().unwrap().parse().unwrap()
+}
+
+fn restore_file(
+    client: &Client,
+    snapshot: fortress_core::SnapshotId,
+    source: &str,
+    directory: DirectoryId,
+    target: &Path,
+) {
+    let request = |cmd| match client.request(Command::Recovery(cmd)).unwrap() {
+        Payload::Backup(data) => data,
+        reply => panic!("missing recovery result: {reply:?}"),
+    };
+    let plan = request(RecoveryCommand::Plan(RestoreRequest {
+        source: RestoreSource::Snapshot {
+            id: snapshot,
+            paths: vec![source.into()],
+        },
+        destination: Some(directory),
+        subdirectory: Some("verified".into()),
+        policy: ConflictPolicy::FailOnConflict,
+        bytes_per_second: None,
+    }));
+    let id = plan["job"]["id"].as_str().unwrap().parse().unwrap();
+    request(RecoveryCommand::Start { plan: id });
+    let result = until(Duration::from_secs(300), || {
+        let result = request(RecoveryCommand::Status {
+            job: id,
+            page: Page::default(),
+        });
+        matches!(
+            result["job"]["state"].as_str(),
+            Some("completed" | "partial" | "failed" | "interrupted")
+        )
+        .then_some(result)
+    });
+    assert_eq!(result["job"]["state"], "completed", "{result}");
+    assert!(target.join("verified").join(source).is_file());
+}
+
+fn volume_of(path: &Path) -> char {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        panic!("missing Windows fixture drive")
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
+        _ => panic!("fixture needs a local disk"),
+    }
+}
+
+fn stage9_vault_check(root: &Path) {
+    let db = rusqlite::Connection::open_with_flags(
+        root.join("state/storage/metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let pending: i64 = db
+        .query_row("SELECT count(*) FROM pending_operations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pending, 0);
+    for (kind, query) in [
+        (
+            "snapshot",
+            "EXPLAIN QUERY PLAN SELECT id FROM snapshots WHERE directory_id=?1 ORDER BY id DESC LIMIT 32",
+        ),
+        (
+            "versions",
+            "EXPLAIN QUERY PLAN SELECT id FROM file_versions WHERE tracked_id=?1 ORDER BY backed_up_utc_ms DESC LIMIT 32",
+        ),
+    ] {
+        let mut plan = db.prepare(query).unwrap();
+        let accesses = plan
+            .query_map(["synthetic-id"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        println!("STAGE9_QUERY_PLAN={kind} {accesses:?}");
+    }
+    println!(
+        "STAGE9_VAULT={}",
+        json!({"metadata_bytes":fs::metadata(root.join("state/storage/metadata.db")).unwrap().len(),
+        "wal_bytes":fs::metadata(root.join("state/storage/metadata.db-wal")).map_or(0, |stat| stat.len()),
+        "page_count":db.query_row("PRAGMA page_count", [], |row| row.get::<_,i64>(0)).unwrap(),
+        "objects":db.query_row("SELECT count(*) FROM storage_objects WHERE state='ready'", [], |row| row.get::<_,i64>(0)).unwrap()})
+    );
+}
+
+fn remote_operation(client: &Client, command: fortress_ipc::RemoteCommand) -> Value {
+    let Payload::Admin(value) = client.request(Command::Remote(command)).unwrap() else {
+        panic!("missing remote state")
+    };
+    value
+}
+
+fn configure_loopback(client: &Client, rate: u64) -> bool {
+    use fortress_ipc::{RemoteCommand, SftpProfile};
+    #[derive(serde::Deserialize)]
+    struct Account {
+        profile: SftpProfile,
+        password: Password,
+    }
+    let Some(path) = std::env::var_os("FORTRESS_SFTP_TEST_FIXTURE") else {
+        return false;
+    };
+    let Account {
+        mut profile,
+        password,
+    } = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(profile.host, "127.0.0.1");
+    profile.bytes_per_second = rate;
+    remote_operation(
+        client,
+        RemoteCommand::Configure {
+            expected: 0,
+            profile: Box::new(profile),
+            password: Some(password),
+        },
+    );
+    true
+}
+
+#[test]
+#[ignore = "run in release for bounded stage 9 catalog, watcher, and large-file profiling"]
+fn stage9_load_profile() {
+    use fortress_ipc::{BackupMode, BackupPolicy, RemoteCommand};
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let input = fixture.root.join("load-input");
+    let output = fixture.root.join("load-output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let service = fixture.start(true);
+    let pid = service.0.as_ref().unwrap().id();
+    let volume = volume_of(&fixture.root);
+    let client = fixture.administrator();
+    let mut policy = BackupPolicy {
+        mode: BackupMode::Manual,
+        ..BackupPolicy::default()
+    };
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: policy.clone(),
+        },
+    );
+    let source = add(&client, &input, true, Vec::new());
+    watching(&client, source);
+    phase("stage9_one_directory_idle", pid, volume, || {
+        thread::sleep(Duration::from_secs(2))
+    });
+    let initial = details(&client, source).counters.created;
+    let latency = Instant::now();
+    let event_file = input.join("latency.txt");
+    fs::write(&event_file, b"synthetic notification").unwrap();
+    while details(&client, source).counters.created <= initial {
+        assert!(latency.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(5));
+    }
+    println!("STAGE9_WATCH_LATENCY_MS={}", latency.elapsed().as_millis());
+    fs::remove_file(event_file).unwrap();
+    let destination = add(&client, &output, true, Vec::new());
+    let mut other_sources = Vec::new();
+    for index in 2..16 {
+        let folder = fixture.root.join(format!("scope-{index:02}"));
+        fs::create_dir(&folder).unwrap();
+        let id = add(&client, &folder, true, Vec::new());
+        watching(&client, id);
+        other_sources.push((folder, id));
+    }
+    let Payload::Diagnostics(diag) = client.request(Command::Diagnostics).unwrap() else {
+        panic!("missing diagnostics")
+    };
+    assert_eq!(diag.service.active_count, 16);
+    phase("stage9_sixteen_directories_idle", pid, volume, || {
+        thread::sleep(Duration::from_secs(2))
+    });
+
+    let mut previous = 0;
+    let mut snapshot = None;
+    for limit in [100, 1000, 10_000] {
+        let name = format!("stage9_capture_{limit}");
+        let begin = Instant::now();
+        for index in previous..limit {
+            let block = [b'a' + (index % 7) as u8; 4096];
+            fs::write(input.join(format!("sample-{index:06}.txt")), block).unwrap();
+        }
+        println!(
+            "STAGE9_CREATE={} elapsed_ms={}",
+            limit,
+            begin.elapsed().as_millis()
+        );
+        phase(&name, pid, volume, || {
+            snapshot = Some(capture_snapshot(&client, source));
+        });
+        let complete = store_result(
+            &client,
+            BackupCommand::Snapshot {
+                id: snapshot.unwrap(),
+            },
+        );
+        assert_eq!(complete["files"], limit);
+        assert_eq!(complete["logical_bytes"], limit * 4096);
+        previous = limit;
+    }
+    let snapshot = snapshot.unwrap();
+    phase("stage9_catalog_queries", pid, volume, || {
+        let pages: Vec<_> = [0, 100, 450, 900].into_iter().map(|offset| {
+            let timer = Instant::now();
+            let response = client.request(Command::Recovery(RecoveryCommand::Browse {id:snapshot,
+                parent:String::new(),page:Page {offset,limit:Some(32)}})).unwrap();
+            assert!(matches!(response,Payload::Backup(ref data) if data["items"].as_array().is_some_and(|items| items.len() == 32)));
+            timer.elapsed().as_micros()
+        }).collect();
+        let summary_ms = |command: BackupCommand| {
+            let timer = Instant::now();
+            for _ in 0..12 {
+                store_result(&client, command.clone());
+            }
+            timer.elapsed().as_micros() / 12
+        };
+        let overview = store_result(&client, BackupCommand::Overview);
+        let full = store_result(&client, BackupCommand::Status);
+        for key in ["snapshots", "physical_object_bytes"] {
+            assert_eq!(overview[key], full[key]);
+        }
+        println!(
+            "STAGE9_CATALOG={} status_us={} overview_us={} page_us={pages:?}",
+            previous,
+            summary_ms(BackupCommand::Status),
+            summary_ms(BackupCommand::Overview)
+        );
+    });
+    fs::write(output.join("neighbour.txt"), b"unaltered marker").unwrap();
+    let mutate = || {
+        for index in 0..100 {
+            fs::write(
+                input.join(format!("sample-{index:06}.txt")),
+                b"second synthetic version",
+            )
+            .unwrap();
+        }
+        for index in 100..200 {
+            fs::remove_file(input.join(format!("sample-{index:06}.txt"))).unwrap();
+        }
+        capture_snapshot(&client, source)
+    };
+    phase("stage9_concurrent_capture_and_restore", pid, volume, || {
+        let remote = configure_loopback(&client, 2 * 1024 * 1024);
+        if remote {
+            remote_operation(&client, RemoteCommand::Sync);
+            until(Duration::from_secs(25), || {
+                let data = remote_operation(&client, RemoteCommand::Details);
+                (data["state"] == "transferring" && data["total_objects"].as_u64().unwrap_or(0) > 0)
+                    .then_some(())
+            });
+        }
+        thread::scope(|threads| {
+            let changed = threads.spawn(mutate);
+            restore_file(&client, snapshot, "sample-000000.txt", destination, &output);
+            changed.join().unwrap();
+        });
+        if remote {
+            let completed = until(Duration::from_secs(180), || {
+                let data = remote_operation(&client, RemoteCommand::Details);
+                assert!(data["last_error"].is_null(), "{}", data["last_error"]);
+                (data["state"] == "completed").then_some(data)
+            });
+            assert!(completed["last_point"].is_object());
+            println!("STAGE9_PARALLEL_SFTP_BYTES={}", completed["bytes"]);
+        }
+    });
+    assert_eq!(
+        fs::read(output.join("verified/sample-000000.txt")).unwrap(),
+        vec![b'a'; 4096]
+    );
+    assert_eq!(
+        fs::read(output.join("neighbour.txt")).unwrap(),
+        b"unaltered marker"
+    );
+
+    if let Ok(mib) = std::env::var("FORTRESS_STAGE9_LARGE_MIB") {
+        let mib: usize = mib.parse().unwrap();
+        assert!((1..=2048).contains(&mib));
+        policy.compression_level = 0;
+        store_result(
+            &client,
+            BackupCommand::SetPolicy {
+                directory: Some(source),
+                policy,
+            },
+        );
+        let path = input.join("large.bin");
+        let mut large = File::create(&path).unwrap();
+        let chunk = vec![0x96; 1024 * 1024];
+        let mut checksum = Sha256::new();
+        for _ in 0..mib {
+            large.write_all(&chunk).unwrap();
+            checksum.update(&chunk);
+        }
+        drop(large);
+        phase("stage9_large_capture_restore", pid, volume, || {
+            let snapshot = capture_snapshot(&client, source);
+            restore_file(&client, snapshot, "large.bin", destination, &output);
+        });
+        let mut restored = File::open(output.join("verified/large.bin")).unwrap();
+        let mut actual = Sha256::new();
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let n = restored.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            actual.update(&buffer[..n]);
+        }
+        assert_eq!(actual.finalize(), checksum.finalize());
+        println!("STAGE9_LARGE_MIB={mib}");
+    }
+    if std::env::var("FORTRESS_STAGE9_LOAD_100K").as_deref() == Ok("1") {
+        phase("stage9_100k_across_fifteen_sources", pid, volume, || {
+            let mut total: usize = 10_000;
+            let roots = other_sources.len();
+            for (index, (folder, id)) in other_sources.into_iter().enumerate() {
+                let count = (100_000 - total).div_ceil(roots - index);
+                for file in 0..count {
+                    fs::write(
+                        folder.join(format!("page-{file:05}.txt")),
+                        b"synthetic sample",
+                    )
+                    .unwrap();
+                }
+                let point = capture_snapshot(&client, id);
+                let saved = store_result(&client, BackupCommand::Snapshot { id: point });
+                assert_eq!(saved["files"], count);
+                total += count;
+            }
+            assert_eq!(total, 100_000);
+            println!("STAGE9_GENERATED_ACROSS_ROOTS={total}");
+        });
+    }
+    let Payload::Diagnostics(diag) = client.request(Command::Diagnostics).unwrap() else {
+        panic!("missing diagnostics")
+    };
+    println!(
+        "STAGE9_QUEUE={}",
+        json!({"depth":diag.queue_depth,"capacity":diag.queue_capacity,"high_water":diag.queue_high_water,"lost":diag.counters.dropped,"native_gaps":diag.counters.native_gaps})
+    );
+    stage9_vault_check(&fixture.root);
+    service.stop();
+}
+
+#[test]
+#[ignore = "set FORTRESS_STAGE9_SOAK_SECONDS for a bounded isolated soak test"]
+fn stage9_soak() {
+    use fortress_ipc::{BackupMode, BackupPolicy, RemoteCommand};
+    let seconds: u64 = std::env::var("FORTRESS_STAGE9_SOAK_SECONDS")
+        .unwrap_or_else(|_| "90".into())
+        .parse()
+        .unwrap();
+    assert!((15..=259_200).contains(&seconds));
+    let interval = Duration::from_secs(if seconds <= 300 { 10 } else { 60 });
+    let fixture = Fixture::new();
+    let input = fixture.root.join("periodic-source");
+    let output = fixture.root.join("periodic-output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    let service = fixture.start(true);
+    let pid = service.0.as_ref().unwrap().id();
+    let volume = volume_of(&fixture.root);
+    let mut client = fixture.administrator();
+    let policy = BackupPolicy {
+        mode: BackupMode::Manual,
+        keep_minimum: 2,
+        keep_maximum: 16,
+        auto_prune: true,
+        ..BackupPolicy::default()
+    };
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy,
+        },
+    );
+    let source = add(&client, &input, false, Vec::new());
+    let destination = add(&client, &output, true, Vec::new());
+    watching(&client, source);
+    watching(&client, destination);
+    let remote = configure_loopback(&client, 0);
+    let began = Instant::now();
+    let mut cycle = 0;
+    while began.elapsed() < Duration::from_secs(seconds) {
+        let started = Instant::now();
+        let bytes = format!("Fortress isolated soak, version {cycle}");
+        fs::write(input.join("current.txt"), &bytes).unwrap();
+        let point = capture_snapshot(&client, source);
+        if cycle != 0 {
+            fs::remove_file(output.join("verified/current.txt")).unwrap();
+        }
+        restore_file(&client, point, "current.txt", destination, &output);
+        assert_eq!(
+            fs::read(output.join("verified/current.txt")).unwrap(),
+            bytes.as_bytes()
+        );
+        if remote && (seconds <= 300 || cycle % 12 == 0) {
+            remote_operation(&client, RemoteCommand::Sync);
+            until(Duration::from_secs(30), || {
+                let state = remote_operation(&client, RemoteCommand::Details);
+                assert!(state["last_error"].is_null(), "{}", state["last_error"]);
+                (state["state"] == "completed").then_some(())
+            });
+        }
+        let os = counters(pid, volume);
+        let Payload::Diagnostics(diag) = client.request(Command::Diagnostics).unwrap() else {
+            panic!("missing diagnostics")
+        };
+        println!(
+            "STAGE9_SOAK={}",
+            json!({"cycle":cycle,"elapsed_s":began.elapsed().as_secs(),"cycle_ms":started.elapsed().as_millis(),
+            "ws":os["ws"],"private":os["private"],"threads":os["threads"],"handles":os["handles"],
+            "depth":diag.queue_depth,"high_water":diag.queue_high_water,"lost":diag.counters.dropped})
+        );
+        cycle += 1;
+        // Refresh the session for schedules spanning its 30-minute absolute maximum age.
+        if cycle % 15 == 0 {
+            client
+                .request(Command::Admin(AdminCommand::Logout))
+                .unwrap();
+            client = fixture.administrator();
+        }
+        thread::sleep(
+            interval
+                .saturating_sub(started.elapsed())
+                .min(Duration::from_secs(seconds).saturating_sub(began.elapsed())),
+        );
+    }
+    assert!(cycle > 0);
+    stage9_vault_check(&fixture.root);
+    service.stop();
 }
 
 #[test]

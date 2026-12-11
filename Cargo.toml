@@ -11,7 +11,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.100.1"
 publish = false
@@ -23,7 +23,7 @@ fortress-platform-windows = { path = "crates/platform-windows" }
 fortress-platform-linux = { path = "crates/platform-linux" }
 uuid = { version = "1", features = ["v7", "serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 libc = "0.2"
 ctrlc = { version = "3.5.4", features = ["termination"] }
 windows-service = "0.8.1"

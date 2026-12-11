@@ -246,16 +246,12 @@ pub fn sync(
     progress(0, point.objects, 0);
     let result = objects_of(&db, |object| {
         let path = stage.dir.join("objects").join(&object.id);
-        backup.store.verify_at(&object, &path, io::sink(), &local)?;
-        let hash = sftp::copy_digest(
-            filesystem::safe_file(&path)?,
-            io::sink(),
-            object.physical,
-            &local,
-        )?;
+        let (verified, hash) = backup
+            .store
+            .open_verified_ciphertext(&object, &path, &local)?;
         let published = transfer.publish(
             &format!("objects/{}", object.id),
-            filesystem::safe_file(&path)?,
+            verified,
             object.physical,
             &hash,
             &id,

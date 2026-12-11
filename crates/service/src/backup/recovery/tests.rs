@@ -74,6 +74,96 @@ fn execute(h: &Harness, plan: &Job) -> io::Result<()> {
 }
 
 #[test]
+fn path_decoder_rejects_ambiguous_or_out_of_scope_components() {
+    for input in [
+        "./note.txt",
+        "../note.txt",
+        "dir/../note.txt",
+        "/note.txt",
+        "dir//note.txt",
+        "dir\\note.txt",
+        "dir/\0note",
+    ] {
+        assert!(planner::relative(input).is_err());
+    }
+    assert!(planner::relative(&"x/".repeat(129)).is_err());
+    assert!(planner::relative(&"x".repeat(16_385)).is_err());
+    assert_eq!(
+        planner::relative("архив/файл.txt").unwrap(),
+        ["архив", "файл.txt"]
+    );
+
+    #[cfg(windows)]
+    for name in [
+        "name:content",
+        "C:note.txt",
+        "x?y",
+        "file*",
+        "name ",
+        "name.",
+        "NUL.txt",
+        "COM¹.txt",
+        "control\u{1f}",
+    ] {
+        assert!(planner::relative(name).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(planner::relative("name:content").unwrap(), ["name:content"]);
+}
+
+#[test]
+fn sealed_catalog_reader_rejects_mutation_and_truncation_in_a_private_fixture() {
+    let h = Harness::new();
+    let catalog = h.source.join("sample.cat");
+    let plain = h.source.join("sample.db");
+    let changed = h.source.join("damaged.cat");
+    let target = h.source.join("unpublished.part");
+    fs::write(&plain, b"synthetic catalog contents").unwrap();
+    objects::seal_catalog(
+        &h.store.keys,
+        filesystem::safe_file(&plain).unwrap(),
+        filesystem::create_file(&catalog).unwrap(),
+        &h.gate,
+    )
+    .unwrap();
+    let sealed = fs::read(&catalog).unwrap();
+    let mut destination = filesystem::create_file(&target).unwrap();
+    objects::open_catalog(
+        &h.store.keys,
+        filesystem::safe_file(&catalog).unwrap(),
+        &mut destination,
+        &h.gate,
+    )
+    .unwrap();
+    drop(destination);
+    assert_eq!(fs::read(&target).unwrap(), b"synthetic catalog contents");
+
+    let reject = |bytes: &[u8]| {
+        fs::write(&changed, bytes).unwrap();
+        assert!(
+            objects::open_catalog(
+                &h.store.keys,
+                filesystem::safe_file(&changed).unwrap(),
+                &mut fs::File::options()
+                    .write(true)
+                    .truncate(true)
+                    .open(&target)
+                    .unwrap(),
+                &h.gate,
+            )
+            .is_err()
+        );
+    };
+    let mut mutated = sealed.clone();
+    for (index, original) in sealed.iter().copied().enumerate() {
+        mutated[index] ^= 1;
+        reject(&mutated);
+        mutated[index] = original;
+        reject(&sealed[..index]);
+    }
+}
+
+#[test]
 fn browses_filters_pages_and_finds_deleted_history() {
     let mut h = Harness::new();
     directory_names(&h.db, std::slice::from_ref(&h.directory)).unwrap();

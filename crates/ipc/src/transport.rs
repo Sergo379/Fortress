@@ -275,13 +275,42 @@ fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> io::Result<T> {
 }
 
 fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
-    let body = Zeroizing::new(serde_json::to_vec(value).map_err(io::Error::other)?);
-    if body.len() > MAX_MESSAGE {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    writer.write_all(&(body.len() as u32).to_le_bytes())?;
-    writer.write_all(&body)?;
+    let mut body = FrameBuffer(Zeroizing::new(Vec::new()));
+    serde_json::to_writer(&mut body, value).map_err(|error| {
+        io::Error::new(
+            error.io_error_kind().unwrap_or(io::ErrorKind::InvalidData),
+            error,
+        )
+    })?;
+    writer.write_all(&(body.0.len() as u32).to_le_bytes())?;
+    writer.write_all(&body.0)?;
     writer.flush()
+}
+
+struct FrameBuffer(Zeroizing<Vec<u8>>);
+
+impl Write for FrameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_MESSAGE - self.0.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let capacity = (2 * self.0.capacity())
+                .max(128)
+                .max(needed)
+                .min(MAX_MESSAGE);
+            let mut replacement = Zeroizing::new(Vec::with_capacity(capacity));
+            replacement.extend_from_slice(&self.0);
+            self.0 = replacement;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +338,36 @@ mod tests {
         let request = Request::new(Command::Status);
         write_frame(&mut frame, &request).unwrap();
         assert_eq!(read_frame::<Request>(&mut &frame[..]).unwrap(), request);
+    }
+
+    #[test]
+    fn oversized_reply_does_not_write_a_partial_frame() {
+        let mut wire = Vec::new();
+        assert_eq!(
+            write_frame(&mut wire, &"x".repeat(MAX_MESSAGE - 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert!(wire.is_empty());
+        write_frame(&mut wire, &"x".repeat(MAX_MESSAGE - 2)).unwrap();
+        assert_eq!(wire.len(), MAX_MESSAGE + 4);
+    }
+
+    #[test]
+    fn frame_decoder_handles_all_single_byte_mutations_and_truncations() {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &Request::new(Command::Status)).unwrap();
+        for end in 0..frame.len() {
+            assert!(read_frame::<Request>(&mut &frame[..end]).is_err());
+        }
+        let mut mutated = frame.clone();
+        for (position, &original) in frame.iter().enumerate() {
+            for byte in u8::MIN..=u8::MAX {
+                mutated[position] = byte;
+                let _ = read_frame::<Request>(&mut mutated.as_slice());
+            }
+            mutated[position] = original;
+        }
     }
 }

@@ -321,6 +321,8 @@ struct RecentChange {
 struct Sequence {
     unreplaced_short: u64,
     unreplaced_context: u64,
+    settled_short: u64,
+    settled_context: u64,
     paired_replacements: u64,
     truncated: u64,
     oldest_loss_age_ms: u64,
@@ -335,6 +337,10 @@ impl Sequence {
                 Change::Removed if age <= 60_000 => {
                     sequence.unreplaced_context += 1;
                     sequence.unreplaced_short += u64::from(age <= 10_000);
+                    if age > REPLACEMENT_MS {
+                        sequence.settled_context += 1;
+                        sequence.settled_short += u64::from(age <= 10_000);
+                    }
                     sequence.oldest_loss_age_ms = sequence.oldest_loss_age_ms.max(age);
                 }
                 Change::Replaced if age <= 10_000 => sequence.paired_replacements += 1,
@@ -351,24 +357,17 @@ impl Sequence {
         population: Option<u64>,
         content: Option<u16>,
     ) -> [Option<&'static str>; 4] {
-        let loss_has_settled = self.oldest_loss_age_ms >= REPLACEMENT_MS;
         let material_share =
-            population.is_some_and(|files| self.unreplaced_short.saturating_mul(4) >= files.max(1));
-        let short_loss =
-            self.unreplaced_short >= 12 && (material_share || self.unreplaced_short >= 24);
-        let recurring_loss = self.unreplaced_context >= 16
-            && self.unreplaced_short >= 4
-            && self
-                .unreplaced_context
-                .saturating_sub(self.unreplaced_short)
-                >= 4;
+            population.is_some_and(|files| self.settled_short.saturating_mul(4) >= files.max(1));
+        let short_loss = self.settled_short >= 12 && (material_share || self.settled_short >= 24);
+        let recurring_loss = self.settled_context >= 16
+            && self.settled_short >= 4
+            && self.settled_context.saturating_sub(self.settled_short) >= 4;
         [
             (content == Some(BASIS)).then_some("RISK_VERIFIED_PREFIX_REGRESSION"),
             (self.truncated >= 2).then_some("RISK_MULTIPLE_TRUNCATIONS"),
-            (loss_has_settled && (short_loss || recurring_loss))
-                .then_some("RISK_UNREPLACED_PATH_LOSS"),
-            (loss_has_settled
-                && self.unreplaced_short >= 5
+            (short_loss || recurring_loss).then_some("RISK_UNREPLACED_PATH_LOSS"),
+            (self.settled_short >= 5
                 && burst.changed_sizes >= 10
                 && burst.estimated_affected >= 16)
                 .then_some("RISK_DELETIONS_WITH_RESIZING"),
@@ -543,8 +542,19 @@ impl Model {
         let signals = sequence.as_ref().map_or([None; 4], |sequence| {
             sequence.reasons(burst, population.filter(|_| !incomplete), features[3])
         });
+        // An elevated score can come from deletion notices that precede replacements.
+        // Keep the score visible while the path-based evidence is still pending.
+        let awaiting_replacement = !incomplete
+            && burst.removes != 0
+            && burst.extension_changes == 0
+            && burst.changed_sizes == 0
+            && sequence.as_ref().is_some_and(|sequence| {
+                sequence.unreplaced_short > sequence.settled_short
+                    && sequence.settled_short < u64::from(policy.minimum_files).div_ceil(2)
+            });
         let incident_candidate = if sequential {
-            score >= policy.decision_thresholds.incident || signals.iter().any(Option::is_some)
+            (score >= policy.decision_thresholds.incident && !awaiting_replacement)
+                || signals.iter().any(Option::is_some)
         } else {
             level >= Level::Suspicious
         };
@@ -569,6 +579,7 @@ impl Model {
             incomplete,
             model: policy.model,
             incident_candidate,
+            awaiting_replacement,
             incident_signals: signals,
             sequence,
             evidence,
@@ -633,6 +644,7 @@ pub struct Assessment {
     pub incomplete: bool,
     pub model: RiskModel,
     pub incident_candidate: bool,
+    pub awaiting_replacement: bool,
     pub incident_signals: [Option<&'static str>; 4],
     sequence: Option<Sequence>,
     pub evidence: [Evidence; 7],

@@ -306,6 +306,15 @@ fn snap_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+pub fn overview(db: &Connection) -> Result<Value> {
+    db.query_row(
+        "SELECT (SELECT count(*) FROM snapshots WHERE state IN ('completed','partial')),
+                (SELECT coalesce(sum(physical),0) FROM storage_objects)",
+        [],
+        |row| Ok(json!({"snapshots":row.get::<_,i64>(0)?, "physical_object_bytes":row.get::<_,i64>(1)?})),
+    ).map_err(sql)
+}
+
 pub fn status(db: &Connection, orphan_names: u64) -> Result<Value> {
     let mut value = db.query_row(
         "SELECT sqlite_version(), (SELECT count(*) FROM snapshots WHERE state IN ('completed','partial')),
@@ -370,14 +379,15 @@ pub struct Entry {
 }
 
 pub fn entries(db: &Connection, snapshot: &str) -> Result<Vec<Entry>> {
+    use crate::settings::MAX_TRACKED_ENTRIES;
     let mut stmt = db.prepare_cached(
         "SELECT e.path,v.id,v.tracked_id,f.identity,o.id,o.sha256,o.length,o.physical,o.compression,v.modified_utc_ns,
                 v.change_stamp,v.backed_up_utc_ms,v.readonly
          FROM snapshot_entries e LEFT JOIN file_versions v ON v.id=e.version_id
          LEFT JOIN tracked_files f ON f.id=v.tracked_id LEFT JOIN storage_objects o ON o.id=v.object_id
-         WHERE e.snapshot_id=?1 ORDER BY e.path LIMIT 8193").map_err(sql)?;
-    let records = stmt
-        .query_map([snapshot], |row| {
+         WHERE e.snapshot_id=?1 ORDER BY e.path LIMIT ?2").map_err(sql)?;
+    let rows = stmt
+        .query_map(params![snapshot, (MAX_TRACKED_ENTRIES + 1) as i64], |row| {
             let version = row.get::<_, Option<String>>(1)?;
             let file = if let Some(version) = version {
                 Some(FileRef {
@@ -402,13 +412,19 @@ pub fn entries(db: &Connection, snapshot: &str) -> Result<Vec<Entry>> {
                 file,
             })
         })
-        .map_err(sql)?
-        .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql)?;
-    if records.len() > super::filesystem::MAX_PATHS
-        || records.iter().any(|entry| entry.path.len() > 32_768)
-    {
-        return Err(invalid("manifest limits"));
+    let mut records = Vec::new();
+    let mut path_bytes = 0;
+    for row in rows {
+        let entry = row.map_err(sql)?;
+        path_bytes += entry.path.len() * 2;
+        if records.len() == MAX_TRACKED_ENTRIES
+            || entry.path.len() > 32_768
+            || path_bytes > super::filesystem::MAX_PATH_BYTES
+        {
+            return Err(invalid("manifest limits"));
+        }
+        records.push(entry);
     }
     Ok(records)
 }

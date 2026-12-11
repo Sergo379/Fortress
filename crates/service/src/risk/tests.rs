@@ -105,6 +105,45 @@ fn recreated_paths_are_not_counted_as_unreplaced_files() {
 }
 
 #[test]
+fn old_removal_does_not_settle_fresh_replacements() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    model.record(&event(100, 60, FileOperation::Remove));
+    for id in 1..=23 {
+        model.record(&event(4000, id, FileOperation::Remove));
+    }
+    let loss = Some("RISK_UNREPLACED_PATH_LOSS");
+    let during = evaluate(&mut model, &policy, 4100, 80);
+    assert!(!during.incident_signals.contains(&loss));
+    let mature = evaluate(&mut model, &policy, 5501, 80);
+    assert!(mature.incident_signals.contains(&loss));
+}
+
+#[test]
+fn deletion_score_waits_for_atomic_replacement_without_hiding_confirmed_loss() {
+    let policy = DetectionPolicy::default();
+    let cohort = || {
+        let mut model = Model::new(&policy);
+        for id in 1..=32 {
+            model.record(&event(100, id, FileOperation::Remove));
+        }
+        model
+    };
+    let mut replacing = cohort();
+    let pending = evaluate(&mut replacing, &policy, 350, 160);
+    assert!(pending.score >= policy.decision_thresholds.incident);
+    assert!(pending.awaiting_replacement && !pending.incident_candidate);
+    for id in 1..=32 {
+        replacing.record(&event(750, id, FileOperation::Create));
+    }
+    let replaced = evaluate(&mut replacing, &policy, 850, 160);
+    assert!(!replaced.awaiting_replacement && !replaced.incident_candidate);
+    let mut missing = cohort();
+    let loss = evaluate(&mut missing, &policy, 1601, 160);
+    assert!(!loss.awaiting_replacement && loss.incident_candidate);
+}
+
+#[test]
 fn initial_writes_to_new_files_remain_visible_without_an_edit_burst() {
     let policy = DetectionPolicy::default();
     let mut model = Model::new(&policy);

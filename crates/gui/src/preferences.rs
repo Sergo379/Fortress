@@ -222,6 +222,10 @@ impl Preferences {
                 "The service cannot access the backup vault.",
                 "Служба не может открыть резервное хранилище.",
             ),
+            "BACKUP_INVENTORY_LIMIT" => (
+                "The directory exceeds the backup inventory limit.",
+                "Каталог превышает лимит инвентаризации резервной копии.",
+            ),
             "CONFIG_OVERLAPPING_ROOTS" | "BACKUP_STORAGE_OVERLAP" => (
                 "The folder overlaps another protected location.",
                 "Каталог пересекается с другой защищаемой областью.",

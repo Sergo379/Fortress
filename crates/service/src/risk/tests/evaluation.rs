@@ -541,7 +541,6 @@ fn detection_study_v2() {
 #[test]
 #[ignore = "run once on the frozen final v3 set after selecting model parameters"]
 fn detection_study_v3() {
-    use holdout_v3::Prefix;
     let policies = [
         DetectionPolicy::legacy(),
         DetectionPolicy::calibrated(),
@@ -558,37 +557,9 @@ fn detection_study_v3() {
             )
         })
     };
-    let final_results = policies.each_ref().map(|policy| {
-        summarize(
-            holdout_v3::FINAL,
-            policy,
-            policy.analysis,
-            policy.minimum_files,
-            |case| {
-                evaluate(
-                    &Trace {
-                        name: case.name,
-                        positive: case.positive,
-                        queue: case.events(),
-                        population: case.size,
-                        gap: case.gap,
-                    },
-                    policy,
-                    2000,
-                    || match case.prefix {
-                        Prefix::Valid => content::analyze("png", &png(), true, Some(&png())),
-                        Prefix::BrokenWithValidBefore => {
-                            content::analyze("png", b"invalid synthetic prefix", true, Some(&png()))
-                        }
-                        Prefix::UnknownBefore => {
-                            content::analyze("png", b"invalid synthetic prefix", true, None)
-                        }
-                        Prefix::Unavailable => content::analyze("unknown", &[], false, None),
-                    },
-                )
-            },
-        )
-    });
+    let final_results = policies
+        .each_ref()
+        .map(|policy| evaluate_scenarios(holdout_v3::FINAL, policy));
     println!(
         "EVALUATION_V3_JSON={}",
         json!({
@@ -597,6 +568,48 @@ fn detection_study_v3() {
             "regression_stage5":regression(HOLDOUT), "regression_stage6":regression(FINAL_V2),
             "final":final_results, "quiet_tail_ms":2000, "final_cases":holdout_v3::FINAL.len()
         })
+    );
+}
+
+fn evaluate_scenarios(cases: &[holdout_v3::Scenario], policy: &DetectionPolicy) -> Value {
+    use holdout_v3::Prefix;
+    summarize(
+        cases,
+        policy,
+        policy.analysis,
+        policy.minimum_files,
+        |case| {
+            evaluate(
+                &Trace {
+                    name: case.name,
+                    positive: case.positive,
+                    queue: case.events(),
+                    population: case.size,
+                    gap: case.gap,
+                },
+                policy,
+                2000,
+                || match case.prefix {
+                    Prefix::Valid => content::analyze("png", &png(), true, Some(&png())),
+                    Prefix::BrokenWithValidBefore => {
+                        content::analyze("png", b"invalid synthetic prefix", true, Some(&png()))
+                    }
+                    Prefix::UnknownBefore => {
+                        content::analyze("png", b"invalid synthetic prefix", true, None)
+                    }
+                    Prefix::Unavailable => content::analyze("unknown", &[], false, None),
+                },
+            )
+        },
+    )
+}
+
+#[test]
+#[ignore = "run in release to evaluate the independent stage 9 corpus"]
+fn stage9_risk_evaluation() {
+    println!(
+        "STAGE9_RISK_JSON={}",
+        evaluate_scenarios(holdout_v3::STAGE9_FINAL, &DetectionPolicy::default())
     );
 }
 

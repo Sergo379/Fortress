@@ -432,7 +432,7 @@ pub fn relative(input: &str) -> io::Result<Vec<&str>> {
     if input.len() > 16_384 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let names: Vec<_> = input.split('/').collect();
+    let names: Vec<_> = input.split('/').take(129).collect();
     if names.len() > 128 || names.iter().any(|name| !name_valid(name)) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -471,6 +471,9 @@ fn name_valid(name: &str) -> bool {
     });
     !reserved
         && !name.ends_with([' ', '.'])
+        && !name.chars().any(|character| {
+            character < ' ' || matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        })
         && name.encode_utf16().count() <= 255
         && !name
             .chars()

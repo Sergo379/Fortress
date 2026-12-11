@@ -1108,7 +1108,7 @@ impl App {
                         "По умолчанию 300 с. 30–900 с. Изменение завершает сеансы.",
                     ),
                     &number(&data, "idle_seconds"),
-                    "s",
+                    p.t("s", "с"),
                     3,
                 ));
                 view.rows.push(entry(

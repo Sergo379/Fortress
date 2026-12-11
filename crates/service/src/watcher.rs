@@ -13,12 +13,11 @@ use fortress_core::{
 use fortress_ipc::{Counters, ReplyError};
 
 use crate::queue::{Queue, Work};
-use crate::settings::{SavedDirectory, verify_components};
+use crate::settings::{MAX_TRACKED_ENTRIES, SavedDirectory, verify_components};
 use crate::{Journal, NativeAdapter, Stop, is_link, path_starts_with};
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-const MAX_ENTRIES: usize = 8192;
 const MAX_PATH_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +79,7 @@ impl Snapshot {
     fn insert(&mut self, path: PathBuf, entry: Entry) -> io::Result<()> {
         let size = path.as_os_str().len();
         if !self.paths.contains_key(&path) {
-            if self.paths.len() >= MAX_ENTRIES || self.bytes + size > MAX_PATH_BYTES {
+            if self.paths.len() >= MAX_TRACKED_ENTRIES || self.bytes + size > MAX_PATH_BYTES {
                 return Err(io::Error::other("directory inventory budget exceeded"));
             }
             self.bytes += size;
@@ -446,7 +445,7 @@ fn receive(
     snapshot: &mut Snapshot,
     drain: bool,
 ) -> Option<(MonitoringState, ReplyError)> {
-    let mut remaining = MAX_ENTRIES;
+    let mut remaining = MAX_TRACKED_ENTRIES;
     loop {
         if stopped(stop, Duration::ZERO) {
             return None;

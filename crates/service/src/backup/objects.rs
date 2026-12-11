@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use aead_stream::{DecryptorBE32, EncryptorBE32};
@@ -288,12 +288,46 @@ impl Store {
         output: impl Write,
         gate: &Gate,
     ) -> io::Result<()> {
+        let input = filesystem::safe_file(path)?;
+        self.verify_container(object, &input, input.metadata()?.len(), output, gate)
+    }
+
+    pub(super) fn open_verified_ciphertext(
+        &self,
+        object: &Object,
+        path: &Path,
+        gate: &Gate,
+    ) -> io::Result<(File, String)> {
+        let mut file = filesystem::safe_file(path)?;
+        let length = file.metadata()?.len();
+        let mut checksum = Sha256::new();
+        self.verify_container(
+            object,
+            HashingReader {
+                input: &mut file,
+                checksum: &mut checksum,
+            },
+            length,
+            io::sink(),
+            gate,
+        )?;
+        file.rewind()?;
+        Ok((file, hex(&checksum.finalize())))
+    }
+
+    fn verify_container(
+        &self,
+        object: &Object,
+        mut input: impl Read,
+        length: u64,
+        output: impl Write,
+        gate: &Gate,
+    ) -> io::Result<()> {
         if object.length > MAX_FILE || !(0..=10).contains(&object.compression) {
             return Err(invalid("object metadata"));
         }
         let id = parse_id(&object.id)?;
-        let mut input = filesystem::safe_file(path)?;
-        if input.metadata()?.len() != object.physical {
+        if length != object.physical {
             return Err(invalid("container length"));
         }
         let mut actual = [0; HEADER];
@@ -442,8 +476,21 @@ impl Write for FrameWriter<'_> {
     }
 }
 
-struct FrameReader<'a> {
-    input: File,
+struct HashingReader<'a> {
+    input: &'a mut File,
+    checksum: &'a mut Sha256,
+}
+
+impl Read for HashingReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let read = self.input.read(output)?;
+        self.checksum.update(&output[..read]);
+        Ok(read)
+    }
+}
+
+struct FrameReader<'a, R> {
+    input: R,
     stream: Option<DecryptorBE32<Aes256Gcm>>,
     buffer: Zeroizing<Vec<u8>>,
     start: usize,
@@ -452,7 +499,7 @@ struct FrameReader<'a> {
     gate: &'a Gate,
 }
 
-impl FrameReader<'_> {
+impl<R: Read> FrameReader<'_, R> {
     fn next(&mut self) -> io::Result<()> {
         self.gate.check()?;
         let mut length = [0; 4];
@@ -487,7 +534,7 @@ impl FrameReader<'_> {
     }
 }
 
-impl Read for FrameReader<'_> {
+impl<R: Read> Read for FrameReader<'_, R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);

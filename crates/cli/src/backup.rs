@@ -7,6 +7,7 @@ use fortress_ipc::{BackupCommand, BackupPolicy, VerifyTarget};
 pub fn parse(group: &str, args: &[String]) -> Result<BackupCommand, &'static str> {
     match (group, args) {
         ("backup" | "storage", [verb]) if verb == "status" => Ok(BackupCommand::Status),
+        ("backup", [verb]) if verb == "overview" => Ok(BackupCommand::Overview),
         ("backup", [verb, directory]) if verb == "create" => Ok(BackupCommand::Create {
             directory: id(directory)?,
         }),

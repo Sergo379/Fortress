@@ -43,7 +43,7 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   directories add PATH [--name NAME] [--recursive] [--exclude RELATIVE_PATH]...
                        [--debounce-ms 0..5000] [--profile observe|standard|active|strict]
   directories remove|pause|resume ID
-  backup status | create DIRECTORY | jobs [--before ID] [--limit N] | job ID
+  backup status | overview | create DIRECTORY | jobs [--before ID] [--limit N] | job ID
   backup policy [DIRECTORY|global] | set-policy DIRECTORY|global --file JSON
   snapshots list [--directory ID] [--before ID] [--limit N] | info ID | pin ID | unpin ID
   snapshots protect-version ID | unprotect-version ID

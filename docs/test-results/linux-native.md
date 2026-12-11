@@ -1,4 +1,16 @@
-# Linux native v0.6.1
+# Нативная приёмка Linux
+
+## Этап 9
+
+На текущем Windows-хосте кросс-проверки `cargo check` и `cargo clippy --all-targets -- -D warnings` для `x86_64-unknown-linux-gnu` охватывают ядро, IPC, Linux-адаптер и CLI. Полный workspace требует Linux C toolchain и системных библиотек, включая OpenSSL и fontconfig. Кросс-проверка workspace остановилась на конфигурации `pkg-config` для fontconfig. Нативная Debian VM будет подготовлена отдельно владельцем проекта.
+
+На Debian 13 x86-64 с обычным ядром дистрибутива используйте [конфигурацию стенда](../test-environments.md). Проверьте `uname -a`, `rustc -Vv`, `pkg-config --modversion openssl fontconfig`, затем выполните `sh scripts/check-linux.sh`. Для службы используйте пользователя `fortress` и [существующий unit](../../installers/linux/fortress.service). На выделенной VM дайте этому пользователю доступ только к синтетическому дереву `/srv/fortress-fixtures` и укажите его в `ReadWritePaths` через drop-in. Перед запуском проверьте `systemd-analyze verify /etc/systemd/system/fortress.service`.
+
+В VM проверьте `systemctl is-enabled fortress`, `systemctl is-active fortress` и PID после перезагрузки. Запросы состояния должны работать по `/run/fortress/fortress.sock`. Под отдельным обычным UID проверьте отказ в чтении каталога состояния, ключа и самого vault, а также отказ управляющих IPC-команд. Выполните те же команды из разрешённого контекста `fortress` с зарегистрированной административной сессией. Сверьте владельца сокета и режимы через `stat`.
+
+Отдельно прогоните real SFTP с теми же синтетическими файлами и восстановите один выбранный файл в новом локальном хранилище. Сравните `sha256sum` оригинала, результата и соседнего файла. Запустите fanotify-сценарий только в выделенной VM. Сопоставьте `kernel_audit` с независимыми событиями по тестовому каталогу, включая приостановку, истечение разрешения, отсутствие PID и пропуски. Результат одного лабораторного процесса не подтверждает атрибуцию на всех объектах. [SFTP-стенд](stage-8.md#повторение-sftp-тестов) · [Лабораторная проверка](../../scripts/fortress-fanotify-lab.sh)
+
+## Исторические проверки v0.6.1
 
 В рабочей среде отсутствует доступная VM Debian или Ubuntu. Нативная сборка, проверки systemd, inotify, fanotify, AF_UNIX, Linux ACL, ключей, резервирования и восстановления ожидают VM. Кросс-Clippy с `-D warnings` прошёл для fortress-core, fortress-platform-linux, fortress-ipc и fortress-cli на `x86_64-unknown-linux-gnu`. Для полной кросс-сборки остаётся блокер C toolchain для Zstandard и SQLite. [Конфигурация стенда](../test-environments.md)
 

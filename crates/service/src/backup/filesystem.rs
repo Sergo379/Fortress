@@ -12,7 +12,7 @@ use fortress_core::RelativePath;
 
 use crate::{
     Stop, is_link,
-    settings::{SavedDirectory, verify_components},
+    settings::{MAX_TRACKED_ENTRIES, SavedDirectory, verify_components},
 };
 
 #[cfg(target_os = "linux")]
@@ -20,8 +20,7 @@ pub use fortress_platform_linux::vault as native;
 #[cfg(windows)]
 pub use fortress_platform_windows::vault as native;
 
-pub const MAX_PATHS: usize = 8192;
-const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Gate {
     stop: Stop,
@@ -270,8 +269,11 @@ pub fn scan(saved: &SavedDirectory, vault: &Path, gate: &Gate) -> io::Result<Sca
                 continue;
             }
             visited_bytes += path.len() * 2;
-            if visited_bytes > MAX_PATH_BYTES || tree.paths.len() >= MAX_PATHS {
-                return Err(io::Error::other("backup inventory budget exceeded"));
+            if visited_bytes > MAX_PATH_BYTES || tree.paths.len() >= MAX_TRACKED_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    "backup inventory budget exceeded",
+                ));
             }
             tree.paths
                 .push((path.to_owned(), relative.clone(), metadata.is_dir()));
