@@ -2,12 +2,16 @@
 
 mod admin;
 mod backup;
+mod management;
 mod recovery;
 mod risk;
 mod transport;
 
 pub use admin::{AdminCommand, ClientIdentity, Password, Peer, SessionToken, TrustedOperation};
 pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
+pub use management::{
+    Configuration, ConfigurationCommand, ManagedSettings, RemoteCommand, SftpProfile,
+};
 pub use recovery::*;
 pub use risk::*;
 
@@ -18,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 pub use transport::{Client, Listener, default_endpoint};
 
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISCONNECTED_CODE: MessageCode = MessageCode::TransportUnavailable;
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -58,6 +62,8 @@ pub enum Command {
     Diagnostics,
     ProtectionCapabilities,
     Journal(JournalFilter),
+    Remote(RemoteCommand),
+    Configuration(ConfigurationCommand),
     Admin(AdminCommand),
     Add(DirectoryOptions),
     Remove { id: DirectoryId },
@@ -85,7 +91,13 @@ impl Command {
     pub const fn requires_control(&self) -> bool {
         matches!(
             self,
-            Self::Backup(_) | Self::Recovery(_) | Self::Risk(_) | Self::Admin(_) | Self::Journal(_)
+            Self::Backup(_)
+                | Self::Recovery(_)
+                | Self::Risk(_)
+                | Self::Admin(_)
+                | Self::Journal(_)
+                | Self::Configuration(_)
+                | Self::Remote(_)
         ) || self.changes_settings()
     }
 
@@ -95,6 +107,8 @@ impl Command {
                 command,
                 AdminCommand::Status | AdminCommand::Enroll(_) | AdminCommand::Login(_)
             ),
+            Self::Configuration(_) => true,
+            Self::Remote(command) => !matches!(command, RemoteCommand::Status),
             Self::Recovery(command) => matches!(
                 command,
                 RecoveryCommand::Start { .. }
@@ -112,8 +126,28 @@ impl Command {
         }
     }
 
+    pub fn refreshes_admin_session(&self) -> bool {
+        self.requires_admin()
+            && !matches!(
+                self,
+                Self::Admin(
+                    AdminCommand::SessionStatus
+                        | AdminCommand::SessionDetails
+                        | AdminCommand::TrustedRules
+                        | AdminCommand::MaintenanceRules
+                ) | Self::Configuration(
+                    ConfigurationCommand::Read { .. }
+                        | ConfigurationCommand::Storage
+                        | ConfigurationCommand::History { .. }
+                ) | Self::Remote(
+                    RemoteCommand::Details | RemoteCommand::History(_) | RemoteCommand::Points(_)
+                )
+            )
+    }
+
     pub(crate) fn sends_password(&self) -> bool {
         matches!(self, Self::Admin(command) if command.sends_password())
+            || matches!(self, Self::Remote(command) if command.sends_password())
     }
 }
 
@@ -214,6 +248,8 @@ pub struct Counters {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Diagnostics {
     pub service: ServiceStatus,
+    #[serde(default)]
+    pub uptime_seconds: u64,
     pub counters: Counters,
     pub queue_capacity: usize,
     pub queue_depth: usize,

@@ -421,14 +421,14 @@ fn metadata_migration_keeps_a_previous_store_identifier() {
         migrated
             .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
     assert_eq!(
         migrated
             .query_row("SELECT count(*) FROM schema_migrations", [], |row| row
                 .get::<_, u32>(0))
             .unwrap(),
-        3
+        4
     );
 }
 

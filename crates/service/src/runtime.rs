@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use fortress_core::{DirectoryId, MonitoringState, PlatformAdapter, ServiceState};
 use fortress_ipc::{
@@ -9,6 +10,7 @@ use fortress_ipc::{
 };
 
 use crate::admin::Admin;
+use crate::backup::remote::Remote;
 use crate::backup::{self, Backup};
 use crate::kernel_audit::KernelAudit;
 use crate::queue::{self, Queue};
@@ -18,6 +20,7 @@ use crate::watcher::{Health, Worker};
 use crate::{Journal, NativeAdapter, Options, Stop};
 
 pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -> io::Result<()> {
+    let started = Instant::now();
     let store = Store::open(&options.state, &options.endpoint)?;
     let state_root = store.root().to_path_buf();
     let journal = Journal::open(store.root())?;
@@ -65,6 +68,18 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         }
     };
     let risk = Arc::new(Risk::new(backup.as_deref(), &settings.directories));
+    let remote = match Remote::open(store.root()) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            journal.write(
+                "WARN",
+                "REMOTE_STATE_UNAVAILABLE",
+                None,
+                error.raw_os_error(),
+            );
+            None
+        }
+    };
     let kernel = Arc::new(KernelAudit::new(options.kernel_audit, &settings)?);
     let listeners = Listener::bind(&options.endpoint, options.owner_control, stop.clone())
         .inspect_err(|error| {
@@ -76,6 +91,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             .with_risk(risk.signals.clone()),
     );
     let manager = Mutex::new(Manager {
+        started,
         phase: ServiceState::Starting,
         last_error: if !admin_available {
             Some(ReplyError::code("ADMIN_STORAGE_UNAVAILABLE"))
@@ -97,6 +113,19 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         storage: options.storage,
     });
     thread::scope(|scope| {
+        let remote_worker = remote
+            .as_ref()
+            .zip(backup.as_deref())
+            .map(|(remote, backup)| {
+                let stop = &stop;
+                let journal = &journal;
+                scope.spawn(move || {
+                    let _wake = WakeOnPanic(stop);
+                    if let Err(error) = remote.run(backup, stop, journal) {
+                        journal.write("WARN", "REMOTE_WORKER_FAILED", None, error.raw_os_error());
+                    }
+                })
+            });
         let risk_worker = scope.spawn(|| {
             let _wake_on_panic = WakeOnPanic(&stop);
             if let Err(error) = risk.run(backup.as_deref(), &stop, &journal) {
@@ -154,6 +183,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
             let stage = &backup;
             let root = &state_root;
             let risk = &risk;
+            let remote = &remote;
             let admin = &admin;
             let journal = &journal;
             servers.push(scope.spawn(move || {
@@ -173,7 +203,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                                 peer.identity,
                                 session.as_ref(),
                                 std::time::Instant::now(),
-                                !matches!(command, Command::Admin(AdminCommand::SessionStatus)),
+                                command.refreshes_admin_session(),
                             )
                             .inspect_err(|error| {
                                 journal.write("WARN", &error.code, None, None);
@@ -181,6 +211,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                         }
                         if let Command::Admin(command) = command {
                             if let AdminCommand::Maintenance { directory, .. }
+                            | AdminCommand::MaintenanceScoped { directory, .. }
                             | AdminCommand::Trust { directory, .. } = &command
                             {
                                 state
@@ -197,6 +228,20 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                             .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                             .recovery_command(command, peer.service_account, root),
                         Command::Risk(command) => risk.handle(command),
+                        Command::Remote(command) => remote
+                            .as_ref()
+                            .ok_or_else(|| ReplyError::code("REMOTE_STATE_UNAVAILABLE"))?
+                            .handle(command, stage.as_deref(), journal),
+                        Command::Configuration(command) => stage
+                            .as_ref()
+                            .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
+                            .configuration(
+                                command,
+                                peer.identity
+                                    .ok_or_else(|| ReplyError::code("ADMIN_PEER_UNVERIFIED"))?,
+                                risk,
+                                journal,
+                            ),
                         Command::Journal(filter) => journal
                             .read(&filter)
                             .map(Payload::Journal)
@@ -225,6 +270,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         report(ServiceState::Stopping);
         journal.write("INFO", "SERVICE_STOPPING", None, None);
         stop.signal();
+        if let Some(remote) = &remote {
+            remote.close();
+        }
         kernel.stop();
         if let Some(backup) = &backup {
             backup.signals.close();
@@ -249,6 +297,9 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
         }
         if let Some(worker) = recovery_worker {
             stopped_cleanly &= worker.join().unwrap_or(false);
+        }
+        if let Some(worker) = remote_worker {
+            stopped_cleanly &= worker.join().is_ok();
         }
         for server in servers {
             stopped_cleanly &= server.join().is_ok_and(|result| result.is_ok());
@@ -334,6 +385,7 @@ impl Entry {
 }
 
 struct Manager {
+    started: Instant,
     phase: ServiceState,
     last_error: Option<ReplyError>,
     admin_available: bool,
@@ -425,6 +477,7 @@ impl Manager {
         let (queue_capacity, queue_depth, queue_high_water) = self.queue.snapshot();
         Diagnostics {
             service: self.status(),
+            uptime_seconds: self.started.elapsed().as_secs(),
             counters,
             queue_capacity,
             queue_depth,
@@ -461,6 +514,9 @@ impl Manager {
             return Err(ReplyError::code("SERVICE_NOT_READY"));
         }
         match command {
+            Command::Configuration(_) | Command::Remote(_) => {
+                Err(ReplyError::code("MANAGEMENT_UNAVAILABLE"))
+            }
             Command::Status => Ok(Payload::Status(self.status())),
             Command::Version => Ok(Payload::Version(PRODUCT_VERSION.to_owned())),
             Command::List => Ok(Payload::Directories(

@@ -70,6 +70,12 @@ pub enum AdminCommand {
     Login(Password),
     Logout,
     SessionStatus,
+    SessionDetails,
+    TrustedRules,
+    ChangeVerified {
+        current: Password,
+        replacement: Password,
+    },
     Change(Password),
     SetIdle {
         seconds: u16,
@@ -78,6 +84,13 @@ pub enum AdminCommand {
         directory: fortress_core::DirectoryId,
         seconds: u16,
     },
+    MaintenanceScoped {
+        directory: fortress_core::DirectoryId,
+        seconds: u16,
+        operation: TrustedOperation,
+        reason: String,
+    },
+    MaintenanceRules,
     EndMaintenance {
         directory: fortress_core::DirectoryId,
     },
@@ -106,7 +119,10 @@ pub enum TrustedOperation {
 
 impl AdminCommand {
     pub(crate) fn sends_password(&self) -> bool {
-        matches!(self, Self::Enroll(_) | Self::Login(_) | Self::Change(_))
+        matches!(
+            self,
+            Self::Enroll(_) | Self::Login(_) | Self::Change(_) | Self::ChangeVerified { .. }
+        )
     }
 }
 

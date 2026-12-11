@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod backup;
+mod management;
 mod recovery;
 mod risk;
 
@@ -10,7 +11,7 @@ use std::process::ExitCode;
 use fortress_core::{DirectoryId, ProtectionProfile};
 use fortress_ipc::{
     AdminCommand, Client, Command, DirectoryOptions, PRODUCT_VERSION, PROTOCOL_VERSION, Password,
-    Payload, ReplyError, TrustedOperation,
+    Payload, RemoteCommand, ReplyError, TrustedOperation,
 };
 
 const HELP: &str = "\
@@ -23,8 +24,20 @@ Usage: fortress-cli [--endpoint NAME] [--json] <command>
   admin status | enroll | change | idle SECONDS
   admin run <command>                Authenticate, run one command and log out
   admin run maintenance DIRECTORY SECONDS | end-maintenance DIRECTORY
+  admin run scoped-maintenance DIRECTORY SECONDS OPERATION REASON | maintenance-rules
   admin run trust DIRECTORY EXE create|modify|rename|remove SECONDS
   admin run verify-trust ID | revoke-trust ID
+  admin run trusted-rules
+  admin run config show|export|history SCOPE
+  admin run config preview SCOPE JSON
+  admin run config apply SCOPE EXPECTED JSON
+  admin run config preview-rollback SCOPE REVISION
+  admin run config rollback SCOPE EXPECTED REVISION
+  admin run config storage
+  remote status
+  admin run remote details|test|sync|pause|resume|history|points|list-remote
+  admin run remote configure REVISION PROFILE_JSON [--keep-secret]
+  admin run remote remove REVISION
   directories list                   List protected directories
   directories show ID                State, settings and counters of a directory
   directories add PATH [--name NAME] [--recursive] [--exclude RELATIVE_PATH]...
@@ -173,6 +186,14 @@ fn admin(client: &mut Client, action: &str, args: &[String]) -> Result<Payload, 
                 seconds: seconds.parse().map_err(|_| invalid())?,
             })
         }
+        ("run", [name, directory, seconds, operation, reason]) if name == "scoped-maintenance" => {
+            Command::Admin(AdminCommand::MaintenanceScoped {
+                directory: directory.parse().map_err(|_| invalid())?,
+                seconds: seconds.parse().map_err(|_| invalid())?,
+                operation: trusted_operation(operation).ok_or_else(invalid)?,
+                reason: reason.clone(),
+            })
+        }
         ("run", [name, directory]) if name == "end-maintenance" => {
             Command::Admin(AdminCommand::EndMaintenance {
                 directory: directory.parse().map_err(|_| invalid())?,
@@ -186,13 +207,7 @@ fn admin(client: &mut Client, action: &str, args: &[String]) -> Result<Payload, 
                     .into_os_string()
                     .into_string()
                     .map_err(|_| invalid())?,
-                operation: match operation.as_str() {
-                    "create" => TrustedOperation::Create,
-                    "modify" => TrustedOperation::Modify,
-                    "rename" => TrustedOperation::Rename,
-                    "remove" => TrustedOperation::Remove,
-                    _ => return Err(invalid()),
-                },
+                operation: trusted_operation(operation).ok_or_else(invalid)?,
                 seconds: seconds.parse().map_err(|_| invalid())?,
             })
         }
@@ -203,6 +218,26 @@ fn admin(client: &mut Client, action: &str, args: &[String]) -> Result<Payload, 
             } else {
                 AdminCommand::RevokeTrust { id }
             })
+        }
+        ("run", [group, operation, revision, file, flags @ ..])
+            if group == "remote" && operation == "configure" =>
+        {
+            let profile = Box::new(management::document(file).map_err(|_| invalid())?);
+            let expected = revision.parse().map_err(|_| invalid())?;
+            let password = match flags {
+                [] => Some(prompt("SFTP password: ")?),
+                [flag] if flag == "--keep-secret" => None,
+                _ => return Err(invalid()),
+            };
+            Command::Remote(RemoteCommand::Configure {
+                expected,
+                profile,
+                password,
+            })
+        }
+        ("run", [name]) if name == "trusted-rules" => Command::Admin(AdminCommand::TrustedRules),
+        ("run", [name]) if name == "maintenance-rules" => {
+            Command::Admin(AdminCommand::MaintenanceRules)
         }
         ("run", [_, ..]) => parse(args).map_err(|_| invalid())?,
         _ => return Err(invalid()),
@@ -221,11 +256,34 @@ fn admin(client: &mut Client, action: &str, args: &[String]) -> Result<Payload, 
     if result.is_err() || !revokes_sessions {
         let _ = client.request(Command::Admin(AdminCommand::Logout));
     }
-    result
+    if matches!(args,[group,op,_] if group=="config" && op=="export") {
+        result.and_then(|payload| match payload {
+            Payload::Admin(data) => data
+                .get("configuration")
+                .cloned()
+                .map(Payload::Admin)
+                .ok_or_else(|| ReplyError::code("INVALID_CONFIGURATION_REPLY")),
+            _ => Err(ReplyError::code("INVALID_CONFIGURATION_REPLY")),
+        })
+    } else {
+        result
+    }
+}
+
+fn trusted_operation(value: &str) -> Option<TrustedOperation> {
+    Some(match value {
+        "create" => TrustedOperation::Create,
+        "modify" => TrustedOperation::Modify,
+        "rename" => TrustedOperation::Rename,
+        "remove" => TrustedOperation::Remove,
+        _ => return None,
+    })
 }
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
+        [group, rest @ ..] if group == "config" => management::configuration(rest),
+        [group, rest @ ..] if group == "remote" => management::remote(rest),
         [group, command, rest @ ..]
             if matches!(group.as_str(), "risk" | "incidents" | "policies") =>
         {

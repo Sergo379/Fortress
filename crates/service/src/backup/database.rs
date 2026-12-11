@@ -70,7 +70,7 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
                 .map_err(sql)?;
             tx.pragma_update(None, "user_version", 1).map_err(sql)?;
             tx.commit().map_err(sql)?;
-        } else if !(1..=3).contains(&version) {
+        } else if !(1..=4).contains(&version) {
             return Err(invalid("unsupported database schema version"));
         }
         if version < 2 {
@@ -89,6 +89,15 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
             tx.execute("INSERT INTO schema_migrations VALUES (3,?1)", [now()])
                 .map_err(sql)?;
             tx.pragma_update(None, "user_version", 3).map_err(sql)?;
+            tx.commit().map_err(sql)?;
+        }
+        if version < 4 {
+            let tx = db.transaction().map_err(sql)?;
+            tx.execute_batch(include_str!("management-schema.sql"))
+                .map_err(sql)?;
+            tx.execute("INSERT INTO schema_migrations VALUES (4,?1)", [now()])
+                .map_err(sql)?;
+            tx.pragma_update(None, "user_version", 4).map_err(sql)?;
             tx.commit().map_err(sql)?;
         }
         let check: String = db

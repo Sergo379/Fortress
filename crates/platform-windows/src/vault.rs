@@ -35,21 +35,26 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 }
 
 pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    disk_space(path).map(|(available, _)| available)
+}
+
+pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
     let path = wide(path)?;
     let mut available = 0;
-    // SAFETY: path is NUL-terminated and available is writable for the duration of the call.
+    let mut total = 0;
+    // SAFETY: path is terminated and both outputs are writable for the duration of the call.
     let success = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
             path.as_ptr(),
             &mut available,
-            null_mut(),
+            &mut total,
             null_mut(),
         )
     };
     if success == 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(available)
+        Ok((available, total))
     }
 }
 
@@ -179,6 +184,10 @@ pub fn publish(source: &Path, destination: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub fn publish_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    publish(source, destination)
 }
 
 pub fn seal_key(input: &[u8]) -> io::Result<Vec<u8>> {

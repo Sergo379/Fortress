@@ -20,7 +20,7 @@ export struct Screen {
     detail-title: string, detail: string, detail-actions: [Action], detail-rows: [Entry],
     searchable: bool, query: string, search-label: string, filter-options: [string],
     filter: int, empty: string, paging: bool, previous: bool, next: bool,
-    page-label: string, progress: float, progress-label: string, path: string,
+    page-label: string, progress: float, progress-label: string, path: string, administrator: string,
 }
 
 component Record inherits Rectangle {
@@ -85,7 +85,7 @@ export component FortressWindow inherits Window {
     preferred-width: 1160px;
     preferred-height: 680px;
     min-width: 740px;
-    min-height: 540px;
+    min-height: 384px;
     background: Design.window;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -102,6 +102,7 @@ export component FortressWindow inherits Window {
     callback action(string, string, int);
     callback submit(string, string, int);
     private property <bool> narrow: root.width < 1000px;
+    private property <bool> short-window: root.height < 525px;
     private property <[string]> labels: [
         Design.tr("Overview", "Обзор"), Design.tr("Directories", "Директории"),
         Design.tr("Backups", "Резервные копии"), Design.tr("Recovery", "Восстановление"),
@@ -126,11 +127,11 @@ export component FortressWindow inherits Window {
                 x: 0px; y: 0px; width: parent.width; height: parent.height;
                 padding-left: root.narrow ? 8px : 14px;
                 padding-right: root.narrow ? 8px : 14px;
-                padding-top: 20px;
-                padding-bottom: 15px;
-                spacing: 6px;
+                padding-top: root.short-window ? 10px : 20px;
+                padding-bottom: root.short-window ? 8px : 15px;
+                spacing: root.short-window ? 3px : 6px;
                 HorizontalLayout {
-                    height: 51px; spacing: 11px; padding-left: root.narrow ? 4px : 6px;
+                    height: root.short-window ? 42px : 51px; spacing: 11px; padding-left: root.narrow ? 4px : 6px;
                     Rectangle {
                         y: 3px; width: 36px; height: 36px; border-radius: 8px; background: #294e86;
                         Image { x: 7px; y: 7px; width: 22px; height: 22px; source: @image-url("icons/shield.svg"); colorize: #eef5ff; }
@@ -138,15 +139,15 @@ export component FortressWindow inherits Window {
                     if !root.narrow: Text { text: "Fortress"; color: #ffffff; font-size: 21px; font-weight: 740; vertical-alignment: center; }
                 }
                 for label[index] in root.labels: ActionButton {
-                    nav: true; compact: root.narrow; label: label;
+                    nav: true; compact: root.narrow; dense: root.short-window; label: label;
                     icon: root.icons[index]; show-icon: true; selected: root.screen.page == index;
                     clicked => { root.action("page", "", index); }
                 }
                 Rectangle { vertical-stretch: 1; }
                 ActionButton {
-                    nav: true; compact: root.narrow; show-icon: true;
+                    nav: true; compact: root.narrow; dense: root.short-window; show-icon: true;
                     icon: @image-url("icons/lock.svg");
-                    label: root.screen.signed-in ? Design.tr("Lock session", "Завершить сеанс") : Design.tr("Admin sign-in", "Вход администратора");
+                    label: root.screen.signed-in ? Design.tr("Lock session", "Завершить сеанс") : Design.tr("Admin sign-in", "Вход в режим админа");
                     clicked => { root.action("admin", "", 0); }
                 }
                 if !root.narrow: Rectangle { height: 1px; background: #364967; }
@@ -157,8 +158,8 @@ export component FortressWindow inherits Window {
             }
         }
         VerticalLayout {
-            padding: 22px;
-            spacing: Design.space;
+            padding: root.short-window ? 12px : 22px;
+            spacing: root.short-window ? 7px : Design.space;
             horizontal-stretch: 1;
             HorizontalLayout {
                 height: 50px;
@@ -168,6 +169,15 @@ export component FortressWindow inherits Window {
                     Text { text: root.screen.summary; color: Design.muted; font-size: 12px; overflow: elide; }
                 }
                 StatusMark { label: root.screen.service; tone: root.screen.service-tone; min-width: 124px; max-width: 205px; }
+            }
+            if root.screen.administrator != "": Rectangle {
+                height: 34px; background: Design.quiet; border-radius: Design.corner;
+                border-width: 1px; border-color: Design.warn;
+                HorizontalLayout {
+                    padding-left: 10px; spacing: 8px;
+                    Text { text: root.screen.administrator; color: Design.warn; vertical-alignment: center; horizontal-stretch: 1; }
+                    ActionButton { label: Design.tr("Lock", "Заблокировать"); clicked => { root.action("admin", "", 0); } }
+                }
             }
             if root.notice != "": Rectangle {
                 height: 38px; border-radius: Design.corner; background: Design.paper;
@@ -182,7 +192,7 @@ export component FortressWindow inherits Window {
                 }
             }
             if root.screen.is-overview: Rectangle {
-                height: 126px; background: Design.dark ? #263d61 : #193962; border-radius: 9px;
+                height: root.short-window ? 86px : 126px; background: Design.dark ? #263d61 : #193962; border-radius: 9px;
                 HorizontalLayout {
                     padding: 17px; spacing: 17px;
                     Rectangle {
@@ -203,7 +213,7 @@ export component FortressWindow inherits Window {
                 }
             }
             if root.screen.metrics.length > 0: HorizontalLayout {
-                spacing: 9px; height: 82px;
+                spacing: 9px; height: root.short-window ? 59px : 82px;
                 for metric in root.screen.metrics: Rectangle {
                     horizontal-stretch: 1;
                     border-width: 1px; border-color: Design.border; background: Design.paper; border-radius: Design.corner;
@@ -222,8 +232,17 @@ export component FortressWindow inherits Window {
                     clicked => { root.action(a.id, "", 0); }
                 }
             }
-            if root.screen.actions.length > 0 || root.screen.searchable: HorizontalLayout {
-                spacing: 7px; min-height: 36px;
+            if root.screen.page == 7 && root.screen.filter-options.length > 0: HorizontalLayout {
+                height: 36px;
+                ComboBox {
+                    model: root.screen.filter-options; current-index: root.screen.filter;
+                    min-width: 250px; max-width: 350px; accessible-label: Design.tr("Administration section", "Раздел администрирования");
+                    selected => { root.action("filter", "", self.current-index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.screen.actions.length > 0 || root.screen.searchable || (root.screen.page != 7 && root.screen.filter-options.length > 0): HorizontalLayout {
+                spacing: 7px; height: 36px;
                 if root.screen.searchable: LineEdit {
                     text <=> root.search-text;
                     placeholder-text: root.screen.search-label;
@@ -235,7 +254,7 @@ export component FortressWindow inherits Window {
                     label: Design.tr("Find", "Найти"); icon: @image-url("icons/search.svg"); show-icon: true;
                     clicked => { root.action("search", root.search-text, 0); }
                 }
-                if root.screen.filter-options.length > 0: ComboBox {
+                if root.screen.page != 7 && root.screen.filter-options.length > 0: ComboBox {
                     model: root.screen.filter-options; current-index: root.screen.filter;
                     min-width: 120px; max-width: 200px; accessible-label: Design.tr("Filter", "Фильтр");
                     selected => { root.action("filter", "", self.current-index); }
@@ -342,7 +361,7 @@ export component FortressWindow inherits Window {
                     LineEdit {
                         text <=> root.first-value;
                         placeholder-text: root.modal.field;
-                        input-type: root.modal.kind == "password" || root.modal.kind == "enroll" ? password : text;
+                        input-type: root.modal.kind == "password" || root.modal.kind == "enroll" || root.modal.kind == "change-password" ? password : text;
                         accessible-label: root.modal.field;
                         input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
                     }
@@ -353,7 +372,7 @@ export component FortressWindow inherits Window {
                 }
                 if root.modal.second != "": LineEdit {
                     text <=> root.second-value; placeholder-text: root.modal.second;
-                    input-type: root.modal.kind == "enroll" ? password : text;
+                    input-type: root.modal.kind == "enroll" || root.modal.kind == "change-password" || root.modal.kind == "remote-secret" ? password : text;
                     accessible-label: root.modal.second;
                     input-method-hints: { auto-correct: false, auto-complete: false, capitalization: none };
                 }
@@ -367,7 +386,7 @@ export component FortressWindow inherits Window {
                         label: root.modal.submit; emphasis: true; enabled: !root.busy;
                         clicked => {
                             root.submit(root.first-value, root.second-value, root.selection);
-                            if (root.modal.kind == "password" || root.modal.kind == "enroll") { root.first-value = ""; root.second-value = ""; }
+                            if (root.modal.kind == "password" || root.modal.kind == "enroll" || root.modal.kind == "change-password" || root.modal.kind == "remote-secret") { root.first-value = ""; root.second-value = ""; }
                         }
                     }
                 }

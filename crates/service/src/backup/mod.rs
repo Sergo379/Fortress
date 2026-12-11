@@ -1,4 +1,5 @@
 pub(crate) mod browser;
+mod configuration;
 pub(crate) mod database;
 mod engine;
 pub(crate) mod filesystem;
@@ -6,6 +7,7 @@ pub mod key_recovery;
 mod maintenance;
 mod objects;
 pub(crate) mod recovery;
+pub(crate) mod remote;
 
 #[cfg(test)]
 mod tests;
@@ -297,18 +299,9 @@ impl Backup {
                 let db = self.db.lock().expect("backup query lock");
                 let mut value = database::status(&db, self.unknown_files)?;
                 value["last_check"] = json!(maintenance::check_summary(&db)?);
-                #[cfg(windows)]
-                {
-                    value["free_disk_bytes"] = json!(
-                        fortress_platform_windows::vault::available_bytes(self.vault_path()).ok()
-                    );
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    value["free_disk_bytes"] = json!(
-                        fortress_platform_linux::vault::available_bytes(self.vault_path()).ok()
-                    );
-                }
+                let space = filesystem::native::disk_space(self.vault_path()).ok();
+                value["free_disk_bytes"] = json!(space.map(|(available, _)| available));
+                value["disk_capacity_bytes"] = json!(space.map(|(_, total)| total));
                 Ok(value)
             }
             BackupCommand::DirectorySummary { directory } => {

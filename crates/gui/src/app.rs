@@ -18,6 +18,10 @@ use crate::{
     recovery::{Draft, conflict},
 };
 
+#[path = "management.rs"]
+mod management;
+use management::Management;
+
 const PAGE: u16 = 24;
 const OVERVIEW: i32 = 0;
 const DIRECTORIES: i32 = 1;
@@ -26,6 +30,7 @@ const RECOVERY: i32 = 3;
 const INCIDENTS: i32 = 4;
 const JOURNAL: i32 = 5;
 const SETTINGS: i32 = 6;
+const ADMINISTRATION: i32 = 7;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Catalog {
@@ -52,6 +57,7 @@ enum Dialog {
     Severity,
     Preferences,
     Setup,
+    Management(management::Prompt),
 }
 
 pub enum Event {
@@ -99,6 +105,7 @@ pub struct Screen {
     pub page_label: SharedString,
     pub progress_label: SharedString,
     pub path: SharedString,
+    pub administrator: SharedString,
     pub signed_in: bool,
     pub is_overview: bool,
     pub searchable: bool,
@@ -137,6 +144,7 @@ impl Screen {
             page_label: view.page_label,
             progress_label: view.progress_label,
             path: view.path,
+            administrator: view.administrator,
             signed_in: view.signed_in,
             is_overview: view.is_overview,
             searchable: view.searchable,
@@ -206,6 +214,7 @@ fn update_model<T: Clone + PartialEq + 'static>(
 pub struct App {
     pub prefs: Preferences,
     session: Session,
+    management: Management,
     section: i32,
     catalog: Catalog,
     directory: Option<DirectoryId>,
@@ -255,6 +264,7 @@ impl App {
         Self {
             prefs,
             session: Session::new(),
+            management: Management::default(),
             section: OVERVIEW,
             catalog: Catalog::Points,
             directory: None,
@@ -345,6 +355,16 @@ impl App {
         self.reset_fields = true;
     }
 
+    fn leave_administration(&mut self) {
+        self.management = Management::default();
+        if matches!(self.dialog, Some(Dialog::Management(_))) {
+            self.close_dialog();
+        }
+        if self.section == ADMINISTRATION {
+            self.go(SETTINGS);
+        }
+    }
+
     fn clear_page(&mut self) {
         self.page = 0;
         self.next = None;
@@ -354,7 +374,7 @@ impl App {
     }
 
     fn go(&mut self, section: i32) {
-        self.section = section.clamp(OVERVIEW, SETTINGS);
+        self.section = section.clamp(OVERVIEW, ADMINISTRATION);
         self.scoped = None;
         self.incident = None;
         self.detail_versions = false;
@@ -406,6 +426,14 @@ impl App {
     ) -> Result<(), ReplyError> {
         match code {
             "page" => self.go(index),
+            "management" => {
+                if self.session.active() {
+                    self.go(ADMINISTRATION);
+                } else {
+                    self.management.enter_after_login = true;
+                    self.action("admin", "", 0, stopped)?;
+                }
+            }
             "refresh" => {}
             "open-recovery" => self.go(BACKUPS),
             "open-incidents" => {
@@ -416,6 +444,7 @@ impl App {
             "admin" => {
                 if self.session.active() {
                     self.session.logout();
+                    self.leave_administration();
                     self.info(
                         "Administrator session ended.",
                         "Сеанс администратора завершён.",
@@ -442,6 +471,7 @@ impl App {
                 if self.dialog == Some(Dialog::Setup) {
                     self.setup = false;
                 }
+                self.management.enter_after_login = false;
                 self.close_dialog();
             }
             "remove" => self.open(Dialog::Remove),
@@ -518,6 +548,10 @@ impl App {
             }
             "search" => {
                 self.query = key.trim().chars().take(256).collect();
+                self.clear_page();
+            }
+            "filter" if self.section == ADMINISTRATION => {
+                self.management.select_group(index);
                 self.clear_page();
             }
             "filter" => {
@@ -634,6 +668,7 @@ impl App {
                 self.setup = true;
                 self.open(Dialog::Setup);
             }
+            _ if code.starts_with("manage-") => self.management_action(code, key)?,
             _ => return Err(invalid()),
         }
         Ok(())
@@ -693,6 +728,7 @@ impl App {
                     .ok()
                     .and_then(|index| self.rows.get(index).cloned())
             }
+            ADMINISTRATION => self.management.selected = key.to_owned(),
             SETTINGS if !key.is_empty() => {
                 self.action(key, "", 0, &AtomicBool::new(false))?;
             }
@@ -736,6 +772,9 @@ impl App {
             return Ok(());
         };
         match dialog {
+            Dialog::Management(prompt) => {
+                return self.management_submit(prompt, first, second, index);
+            }
             Dialog::Login => self.session.login(Password::new(first.into()))?,
             Dialog::Enroll => {
                 if first != second {
@@ -798,6 +837,17 @@ impl App {
             }
             Dialog::Prepare => {
                 let draft = self.pending.as_mut().ok_or_else(invalid)?;
+                let rate = second.trim();
+                draft.bytes_per_second = if rate.is_empty() {
+                    None
+                } else {
+                    Some(
+                        rate.parse()
+                            .ok()
+                            .filter(|&rate| rate == 0 || rate >= 16_384)
+                            .ok_or_else(|| ReplyError::code("INVALID_RESTORE_RATE"))?,
+                    )
+                };
                 draft.policy = conflict(index);
                 draft.subdirectory = (!first.trim().is_empty()).then(|| first.trim().to_owned());
                 self.plan = None;
@@ -861,6 +911,10 @@ impl App {
             Dialog::Setup => return self.setup_next(index),
         }
         self.close_dialog();
+        if self.management.enter_after_login && self.session.active() {
+            self.management.enter_after_login = false;
+            self.go(ADMINISTRATION);
+        }
         if self.setup && matches!(dialog, Dialog::Folder | Dialog::Login | Dialog::Enroll) {
             self.open(Dialog::Setup);
         }
@@ -1019,6 +1073,7 @@ impl App {
                 RECOVERY => self.recovery(&mut screen),
                 INCIDENTS => self.incidents(&mut screen),
                 JOURNAL => self.journal(&mut screen),
+                ADMINISTRATION => self.administration(&mut screen),
                 _ => self.settings(&mut screen),
             };
             if let Err(error) = result {
@@ -1048,6 +1103,7 @@ impl App {
                 self.status = Value::Null;
                 self.caps = Value::Null;
                 self.session.clear();
+                self.leave_administration();
                 if matches!(error.code.as_str(), "PROTOCOL_VERSION_MISMATCH") {
                     self.fail(&error);
                 }
@@ -1057,6 +1113,7 @@ impl App {
         let was_active = self.session.active();
         self.session.check();
         if was_active && !self.session.active() {
+            self.leave_administration();
             self.info(
                 "Administrator session expired.",
                 "Срок сеанса администратора истёк.",
@@ -1115,6 +1172,13 @@ impl App {
                     "Настройте интерфейс и проверьте возможности защиты.",
                 ),
             ),
+            ADMINISTRATION => (
+                p.t("Administration", "Администрирование"),
+                p.t(
+                    "Manage service policies and independent backups.",
+                    "Управляйте политиками службы и независимыми копиями.",
+                ),
+            ),
             _ => (
                 p.t("Overview", "Обзор"),
                 p.t(
@@ -1140,6 +1204,18 @@ impl App {
             service_tone: if disconnected { 2 } else { tone(state) },
             mode: p.state(text(&self.caps, "response_mode")).into(),
             signed_in: self.session.active(),
+            administrator: if self.section == ADMINISTRATION && self.session.active() {
+                let remaining = self.session.remaining();
+                format!(
+                    "{} · {}:{:02}",
+                    p.t("Administrator session", "Сеанс администратора"),
+                    remaining / 60,
+                    remaining % 60
+                )
+                .into()
+            } else {
+                SharedString::default()
+            },
             is_overview: self.section == OVERVIEW,
             hero_title: if disconnected {
                 p.t("Connect to Fortress", "Подключение к Fortress")
@@ -1209,6 +1285,10 @@ impl App {
             .session
             .data(Command::Backup(BackupCommand::Status))
             .unwrap_or_default();
+        let replica = self
+            .session
+            .data(Command::Remote(fortress_ipc::RemoteCommand::Status))
+            .unwrap_or_default();
         let risk = self
             .session
             .data(Command::Risk(RiskCommand::Status))
@@ -1274,6 +1354,13 @@ impl App {
                 p.t("Completed point", "Завершённая точка"),
             ),
         ];
+        if !replica.is_null() {
+            screen.metrics.push(metric(
+                p.t("Remote copy", "Удалённая копия"),
+                management::remote_state(p, text(&replica, "state")).to_owned(),
+                p.date(replica["last_success"].as_i64()),
+            ));
+        }
         screen.actions = vec![
             action("add", p.t("Add directory", "Добавить каталог"), true),
             action("backup", p.t("Back up", "Создать копию"), false),
@@ -2349,7 +2436,7 @@ impl App {
         .into();
         screen.detail_actions = vec![
             action(
-                "admin",
+                "management",
                 p.t("Administrator mode", "Режим администратора"),
                 true,
             ),
@@ -2586,6 +2673,7 @@ impl App {
             ..Modal::default()
         };
         match dialog {
+            Dialog::Management(prompt) => return self.management_modal(prompt),
             Dialog::Login | Dialog::Enroll => {
                 let enroll = dialog == Dialog::Enroll;
                 view.kind = if enroll { "enroll" } else { "password" }.into();
@@ -2596,8 +2684,8 @@ impl App {
                 };
                 view.body = if enroll {
                     tr(
-                        "Choose a passphrase of at least 12 characters. The local service checks your operating system permissions.",
-                        "Выберите пароль длиной от 12 символов. Служба проверит полномочия вашей системной учётной записи.",
+                        "Choose a passphrase of 16–1024 UTF-8 bytes. The service checks your operating system permissions.",
+                        "Выберите пароль длиной 16–1024 байт UTF-8. Служба проверит полномочия вашей системной учётной записи.",
                     )
                 } else {
                     tr(
@@ -2664,6 +2752,10 @@ impl App {
                 view.field = tr(
                     "Relative destination subdirectory (optional)",
                     "Относительная папка назначения (необязательно)",
+                );
+                view.second = tr(
+                    "Rate B/s (optional, 0 or ≥ 16384)",
+                    "Скорость, байт/с (0 или ≥ 16384)",
                 );
                 view.choices = choices(&[
                     p.t("Skip existing files", "Пропустить существующие"),

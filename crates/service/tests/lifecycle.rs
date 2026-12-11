@@ -405,6 +405,269 @@ fn gui_reads_filtered_journal_and_checks_session_on_the_control_channel() {
     service.stop();
 }
 
+#[test]
+fn configuration_preview_conflicts_rollback_and_secret_exclusion() {
+    use fortress_ipc::{Configuration, ConfigurationCommand as Config, Page};
+
+    let fixture = Fixture::new();
+    let service = fixture.start(true);
+    let reader = Client::new(fixture.endpoint.clone());
+    let read = || Command::Configuration(Config::Read { directory: None });
+    assert_eq!(
+        reader.request(read()).unwrap_err().code,
+        "ADMIN_SESSION_REQUIRED"
+    );
+    let client = fixture.administrator();
+    let data = |cmd| match client.request(Command::Configuration(cmd)).unwrap() {
+        Payload::Admin(data) => data,
+        reply => panic!("unexpected {reply:?}"),
+    };
+    let initial = data(Config::Read { directory: None });
+    let mut config: Configuration =
+        serde_json::from_value(initial["configuration"].clone()).unwrap();
+    let expected = initial["expected"].as_str().unwrap().to_owned();
+    config.settings.backup.keep_days += 1;
+    let preview = data(Config::Preview {
+        directory: None,
+        configuration: Box::new(config.clone()),
+    });
+    assert_eq!(preview["changed"], true);
+    assert_eq!(data(Config::Read { directory: None }), initial);
+    let apply = || Config::Apply {
+        directory: None,
+        expected: expected.clone(),
+        configuration: Box::new(config.clone()),
+    };
+    assert_eq!(data(apply())["revision"], 1);
+    assert_eq!(
+        client
+            .request(Command::Configuration(apply()))
+            .unwrap_err()
+            .code,
+        "CONFIGURATION_CONFLICT"
+    );
+    let current = data(Config::Read { directory: None });
+    let mut rejected = config.clone();
+    rejected
+        .settings
+        .detection
+        .response
+        .allow_automatic_recovery = true;
+    assert_eq!(
+        client
+            .request(Command::Configuration(Config::Preview {
+                directory: None,
+                configuration: Box::new(rejected)
+            }))
+            .unwrap_err()
+            .code,
+        "INVALID_CONFIGURATION"
+    );
+    let mut rejected = config.clone();
+    rejected.settings.detection.weights[0] = 1;
+    assert_eq!(
+        client
+            .request(Command::Configuration(Config::Preview {
+                directory: None,
+                configuration: Box::new(rejected)
+            }))
+            .unwrap_err()
+            .code,
+        "INVALID_CONFIGURATION"
+    );
+    let rollback = data(Config::PreviewRollback {
+        directory: None,
+        revision: 0,
+    });
+    assert_eq!(rollback["after"], initial["configuration"]);
+    assert_eq!(
+        data(Config::Rollback {
+            directory: None,
+            expected: current["expected"].as_str().unwrap().into(),
+            revision: 0
+        })["revision"],
+        2
+    );
+    assert_eq!(
+        data(Config::Read { directory: None })["configuration"],
+        initial["configuration"]
+    );
+    let history = data(Config::History {
+        directory: None,
+        page: Page::default(),
+    });
+    assert_eq!(history["items"].as_array().unwrap().len(), 2);
+    let exported = initial["configuration"].to_string();
+    for secret in [
+        "password",
+        "verifier",
+        "session_token",
+        "credentials",
+        "master_key",
+    ] {
+        assert!(!exported.contains(secret));
+    }
+    service.stop();
+    let service = fixture.start(true);
+    assert!(
+        matches!(fixture.administrator().request(read()).unwrap(),Payload::Admin(data) if data["revision"]==2)
+    );
+    service.stop();
+}
+
+#[test]
+fn scoped_configuration_rollback_restores_inheritance() {
+    use fortress_ipc::{Configuration, ConfigurationCommand as Config};
+    let fixture = Fixture::new();
+    let source = fixture.root.join("inherited");
+    fs::create_dir(&source).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let directory = Some(add(&client, &source, false, Vec::new()));
+    let request = |cmd| match client.request(Command::Configuration(cmd)).unwrap() {
+        Payload::Admin(data) => data,
+        reply => panic!("unexpected {reply:?}"),
+    };
+    let scoped = request(Config::Read { directory });
+    let global = request(Config::Read { directory: None });
+    assert_ne!(scoped["expected"], global["expected"]);
+    assert_eq!(scoped["overrides"]["backup"], false);
+    let mut local: Configuration = serde_json::from_value(scoped["configuration"].clone()).unwrap();
+    local.settings.backup.keep_days += 1;
+    let apply = |directory, state: &serde_json::Value, configuration| {
+        request(Config::Apply {
+            directory,
+            expected: state["expected"].as_str().unwrap().to_owned(),
+            configuration: Box::new(configuration),
+        })
+    };
+    assert_eq!(
+        apply(directory, &scoped, local.clone())["overrides"]["backup"],
+        true
+    );
+    apply(None, &global, local.clone());
+    let scoped = request(Config::Read { directory });
+    let preview = request(Config::PreviewRollback {
+        directory,
+        revision: 0,
+    });
+    assert_eq!(preview["before"], preview["after"]);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["after_overrides"]["backup"], false);
+    let rolled = request(Config::Rollback {
+        directory,
+        expected: scoped["expected"].as_str().unwrap().into(),
+        revision: 0,
+    });
+    assert_eq!(rolled["overrides"]["backup"], false);
+    local.settings.backup.keep_days += 1;
+    apply(
+        None,
+        &request(Config::Read { directory: None }),
+        local.clone(),
+    );
+    assert_eq!(
+        request(Config::Read { directory })["configuration"]["settings"]["backup"]["keep_days"],
+        local.settings.backup.keep_days
+    );
+    service.stop();
+}
+
+#[test]
+#[ignore = "requires the isolated SFTP fixture started by scripts/test-sftp-fixture.py"]
+fn sftp_ipc_resumes_after_service_exits_during_transfer() {
+    use fortress_ipc::{BackupCommand, RemoteCommand, SftpProfile};
+    let path = std::env::var_os("FORTRESS_SFTP_TEST_FIXTURE").expect("loopback SFTP fixture path");
+    #[derive(serde::Deserialize)]
+    struct Account {
+        profile: SftpProfile,
+        password: Password,
+    }
+    let Account {
+        mut profile,
+        password,
+    } = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(profile.host, "127.0.0.1");
+    profile.bytes_per_second = 131_072;
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("remote-input");
+    fs::create_dir(&source).unwrap();
+    let mut data = vec![0; 512 * 1024];
+    getrandom::fill(&mut data).unwrap();
+    fs::write(source.join("data.bin"), data).unwrap();
+    let mut service = fixture.start(true);
+    let client = fixture.administrator();
+    let directory = add(&client, &source, false, Vec::new());
+    watching(&client, directory);
+    until(Duration::from_secs(12), || {
+        let Payload::Backup(data) = client
+            .request(Command::Backup(BackupCommand::DirectorySummary {
+                directory,
+            }))
+            .ok()?
+        else {
+            return None;
+        };
+        data["last_complete_utc_ms"].is_number().then_some(())
+    });
+    let remote = |client: &Client, cmd| client.request(Command::Remote(cmd));
+    assert_eq!(
+        remote(&Client::new(fixture.endpoint.clone()), RemoteCommand::Sync)
+            .unwrap_err()
+            .code,
+        "ADMIN_SESSION_REQUIRED"
+    );
+    remote(
+        &client,
+        RemoteCommand::Configure {
+            expected: 0,
+            profile: Box::new(profile.clone()),
+            password: Some(password),
+        },
+    )
+    .unwrap();
+    remote(&client, RemoteCommand::Sync).unwrap();
+    let details = |client: &Client| match remote(client, RemoteCommand::Details).unwrap() {
+        Payload::Admin(value) => value,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    let warm = until(Duration::from_secs(10), || {
+        let data = details(&client);
+        (data["state"] == "transferring" && data["total_objects"] == 1).then_some(data)
+    });
+    assert!(warm["last_point"].is_null());
+    let child = service.0.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(service);
+
+    let service = fixture.start(true);
+    assert_eq!(
+        remote(&client, RemoteCommand::Details).unwrap_err().code,
+        "ADMIN_SESSION_INVALID"
+    );
+    let client = fixture.administrator();
+    let ready = Instant::now();
+    let completed = until(Duration::from_secs(35), || {
+        let data = details(&client);
+        (data["state"] == "completed").then_some(data)
+    });
+    assert_eq!(
+        completed["profile"]["bytes_per_second"],
+        profile.bytes_per_second
+    );
+    assert_eq!(completed["revision"], 1);
+    assert_eq!(completed["objects_sent"], 1);
+    assert!(completed["last_point"].is_object());
+    println!(
+        "service_restart_remote_ms={} bytes={}",
+        ready.elapsed().as_millis(),
+        completed["bytes"]
+    );
+    service.stop();
+}
+
 impl Fixture {
     fn administrator(&self) -> Client {
         let mut client = Client::new(self.endpoint.clone());
@@ -1067,9 +1330,11 @@ fn maintenance_and_trust_are_scoped_and_integrity_failure_degrades_management() 
     watching(&client, directory);
     let request = |action| client.request(Command::Admin(action)).unwrap();
     assert_eq!(
-        request(AdminCommand::Maintenance {
+        request(AdminCommand::MaintenanceScoped {
             directory,
-            seconds: 30
+            seconds: 30,
+            operation: TrustedOperation::Modify,
+            reason: "Fixture maintenance window".into(),
         }),
         Payload::Done
     );
@@ -1077,6 +1342,12 @@ fn maintenance_and_trust_are_scoped_and_integrity_failure_degrades_management() 
         panic!("missing admin status")
     };
     assert_eq!(status["maintenance"][0]["directory"], directory.to_string());
+    let Payload::Admin(rules) = request(AdminCommand::MaintenanceRules) else {
+        panic!("missing maintenance rules")
+    };
+    assert_eq!(rules["items"][0]["operation"], "modify");
+    assert_eq!(rules["items"][0]["reason"], "Fixture maintenance window");
+    assert_eq!(rules["items"][0]["effective"], false);
     fs::write(source.join("audit.txt"), b"fixture").unwrap();
     until(Duration::from_secs(4), || {
         (details(&client, directory).counters.created > 0).then_some(())
@@ -1085,6 +1356,10 @@ fn maintenance_and_trust_are_scoped_and_integrity_failure_degrades_management() 
         request(AdminCommand::EndMaintenance { directory }),
         Payload::Done
     );
+    let Payload::Admin(rules) = request(AdminCommand::MaintenanceRules) else {
+        panic!("missing maintenance rules")
+    };
+    assert_eq!(rules["items"], serde_json::json!([]));
 
     let path = fixture.root.join("synthetic-program.exe");
     fs::write(&path, b"bytes for an executable identity test").unwrap();

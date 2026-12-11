@@ -29,6 +29,7 @@ pub struct Keys {
     cipher: Zeroizing<[u8; 32]>,
     dedup: Zeroizing<[u8; 32]>,
     manifest: Zeroizing<[u8; 32]>,
+    remote: Zeroizing<[u8; 32]>,
 }
 
 impl Keys {
@@ -40,6 +41,7 @@ impl Keys {
                 master,
             )),
             manifest: Zeroizing::new(blake3::derive_key("Fortress v1 snapshot manifests", master)),
+            remote: Zeroizing::new(blake3::derive_key("Fortress v1 remote backup root", master)),
         }
     }
 
@@ -51,6 +53,71 @@ impl Keys {
     pub fn mac(&self) -> blake3::Hasher {
         blake3::Hasher::new_keyed(&self.manifest)
     }
+
+    pub(super) fn remote_key(&self, context: &[u8]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(*blake3::keyed_hash(&self.remote, context).as_bytes())
+    }
+}
+
+const CATALOG: &[u8; 8] = b"FRTSCAT1";
+
+pub(super) fn seal_catalog(
+    keys: &Keys,
+    mut input: File,
+    file: File,
+    gate: &Gate,
+) -> io::Result<()> {
+    let mut header = [0_u8; HEADER + 32];
+    header[..8].copy_from_slice(CATALOG);
+    random(&mut header[8..40])?;
+    let length = input.metadata()?.len();
+    header[40..48].copy_from_slice(&length.to_le_bytes());
+    let key = keys.remote_key(&header[..40]);
+    let cipher = Aes256Gcm::new((&*key).into());
+    let mut output = Budget {
+        file,
+        remaining: None,
+    };
+    output.write_all(&header)?;
+    let mut frames = FrameWriter {
+        output,
+        stream: EncryptorBE32::from_aead(cipher, &[0; 7].into()).into(),
+        buffer: Zeroizing::new(Vec::with_capacity(CHUNK + TAG)),
+        aad: header,
+        gate,
+    };
+    copy_hash(&mut input, &mut frames, length, gate)?;
+    frames.finish()?.file.sync_all()
+}
+
+pub(super) fn open_catalog(
+    keys: &Keys,
+    mut input: File,
+    output: &mut File,
+    gate: &Gate,
+) -> io::Result<()> {
+    let mut header = [0_u8; HEADER + 32];
+    input.read_exact(&mut header)?;
+    if &header[..8] != CATALOG || header[48..].iter().any(|byte| *byte != 0) {
+        return Err(invalid("remote catalog format"));
+    }
+    let length = u64::from_le_bytes(header[40..48].try_into().expect("eight-byte length"));
+    if length > input.metadata()?.len() {
+        return Err(invalid("remote catalog length"));
+    }
+    let key = keys.remote_key(&header[..40]);
+    let cipher = Aes256Gcm::new((&*key).into());
+    let mut frames = FrameReader {
+        input,
+        stream: DecryptorBE32::from_aead(cipher, &[0; 7].into()).into(),
+        buffer: Zeroizing::new(Vec::with_capacity(CHUNK + TAG)),
+        start: 0,
+        aad: header,
+        finished: false,
+        gate,
+    };
+    copy_hash(&mut frames, &mut *output, length, gate)?;
+    output.sync_all()
 }
 
 pub struct Store {

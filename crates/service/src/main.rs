@@ -113,6 +113,44 @@ fn main_result() -> io::Result<()> {
             let _guard = admin::authenticate_offline(Path::new(state))?;
             backup::key_recovery::console(export, Path::new(vault), Path::new(envelope))
         }
+        [
+            command,
+            operation,
+            profile,
+            point,
+            envelope,
+            destination,
+            state,
+        ] if command == "remote" && operation == "retrieve" => {
+            let point = point
+                .to_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(invalid_arguments)?;
+            let stop = Stop::new()?;
+            let signal = stop.clone();
+            ctrlc::set_handler(move || signal.signal()).map_err(io::Error::other)?;
+            backup::remote::console(
+                Path::new(profile),
+                point,
+                Path::new(envelope),
+                Path::new(destination),
+                Path::new(state),
+                &stop,
+            )
+        }
+        [command, operation, source, destination, state]
+            if command == "storage" && operation == "relocate" =>
+        {
+            let stop = Stop::new()?;
+            let signal = stop.clone();
+            ctrlc::set_handler(move || signal.signal()).map_err(io::Error::other)?;
+            backup::remote::relocate(
+                Path::new(source),
+                Path::new(destination),
+                Path::new(state),
+                &stop,
+            )
+        }
         [command, args @ ..] if command == "run" => {
             let options = options(args, false)?;
             let stop = Stop::new()?;

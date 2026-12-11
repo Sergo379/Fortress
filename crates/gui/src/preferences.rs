@@ -190,6 +190,18 @@ impl Preferences {
                 "Войдите как администратор, чтобы продолжить.",
             ),
             "ADMIN_LOGIN_DENIED" => ("The passphrase is incorrect.", "Неверная парольная фраза."),
+            "INVALID_MAINTENANCE_REASON" => (
+                "Enter a reason of 1–256 UTF-8 bytes without line breaks.",
+                "Введите причину длиной 1–256 байт UTF-8 без перевода строки.",
+            ),
+            "INVALID_RESTORE_RATE" => (
+                "Enter 0 or at least 16384 bytes per second, or leave the field empty.",
+                "Введите 0, число от 16384 байт/с или оставьте поле пустым.",
+            ),
+            "TRUST_REQUIRES_SERVICE_ACCOUNT" => (
+                "Trust rules require the service account.",
+                "Для доверенных правил требуется учётная запись службы.",
+            ),
             "ADMIN_RATE_LIMITED" => (
                 "Too many attempts. Wait one minute and try again.",
                 "Слишком много попыток. Подождите минуту и повторите.",

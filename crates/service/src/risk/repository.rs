@@ -52,11 +52,22 @@ pub fn update(
     policy: &DetectionPolicy,
     now: i64,
 ) -> io::Result<i64> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
+    let revision = update_in(&tx, directory, policy, now)?;
+    tx.commit().map_err(sql)?;
+    Ok(revision)
+}
+
+pub(crate) fn update_in(
+    tx: &Transaction<'_>,
+    directory: Option<DirectoryId>,
+    policy: &DetectionPolicy,
+    now: i64,
+) -> io::Result<i64> {
     if !policy.valid() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let scope = directory.map_or_else(|| "global".into(), |id| id.to_string());
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sql)?;
     let revision: i64 = tx
         .query_row(
             "SELECT max(1,coalesce(max(revision),1))+1 FROM risk_policies",
@@ -67,7 +78,6 @@ pub fn update(
     tx.execute("INSERT INTO risk_policies VALUES(?1,?2,?3,?4)
         ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,body=excluded.body,updated_utc=excluded.updated_utc",
         params![scope,revision,encode(policy)?,now]).map_err(sql)?;
-    tx.commit().map_err(sql)?;
     Ok(revision)
 }
 

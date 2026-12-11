@@ -158,6 +158,8 @@ impl Listener {
                                     Command::Admin(
                                         crate::AdminCommand::Trust { .. }
                                             | crate::AdminCommand::VerifyTrust { .. }
+                                            | crate::AdminCommand::TrustedRules
+                                            | crate::AdminCommand::RevokeTrust { .. }
                                     )
                                 );
                             let needs_identity = request.command.requires_admin()

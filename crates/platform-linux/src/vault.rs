@@ -9,6 +9,10 @@ use std::os::unix::{
 use std::path::Path;
 
 pub fn available_bytes(path: &Path) -> io::Result<u64> {
+    disk_space(path).map(|(available, _)| available)
+}
+
+pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: path is NUL-terminated and info has space for one statvfs result.
@@ -17,7 +21,9 @@ pub fn available_bytes(path: &Path) -> io::Result<u64> {
     }
     // SAFETY: statvfs initialized the output on success.
     let info = unsafe { info.assume_init() };
-    Ok(u64::try_from(u128::from(info.f_bavail) * u128::from(info.f_frsize)).unwrap_or(u64::MAX))
+    let bytes =
+        |blocks| u64::try_from(u128::from(blocks) * u128::from(info.f_frsize)).unwrap_or(u64::MAX);
+    Ok((bytes(info.f_bavail), bytes(info.f_blocks)))
 }
 
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
@@ -52,6 +58,25 @@ pub fn publish(source: &Path, destination: &Path) -> io::Result<()> {
     File::open(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
     fs::remove_file(source)?;
     File::open(source.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+pub fn publish_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    let old = CString::new(source.as_os_str().as_bytes())?;
+    let new = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both path arguments are NUL-terminated and live throughout renameat2.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    File::open(destination.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
 }
 
 pub fn read_source(root: &Path, relative: &Path) -> io::Result<File> {

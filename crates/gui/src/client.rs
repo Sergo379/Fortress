@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 pub struct Session {
     ipc: Client,
     active: bool,
+    remaining: u64,
 }
 
 impl Session {
@@ -11,6 +12,7 @@ impl Session {
         Self {
             ipc: Client::from_env(),
             active: false,
+            remaining: 0,
         }
     }
 
@@ -19,6 +21,7 @@ impl Session {
         Self {
             ipc: Client::new(endpoint),
             active: false,
+            remaining: 0,
         }
     }
 
@@ -68,13 +71,18 @@ impl Session {
         self.active
     }
 
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
     pub fn check(&mut self) {
-        if self.active
-            && self
-                .request(Command::Admin(AdminCommand::SessionStatus))
-                .is_err()
-        {
-            self.clear();
+        if self.active {
+            match self.data(Command::Admin(AdminCommand::SessionDetails)) {
+                Ok(value) => {
+                    self.remaining = value["remaining_seconds"].as_u64().unwrap_or_default()
+                }
+                Err(_) => self.clear(),
+            }
         }
     }
 
@@ -88,5 +96,6 @@ impl Session {
     pub fn clear(&mut self) {
         self.ipc.clear_session();
         self.active = false;
+        self.remaining = 0;
     }
 }

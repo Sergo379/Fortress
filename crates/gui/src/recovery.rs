@@ -10,6 +10,7 @@ pub struct Draft {
     pub incident: Option<IncidentId>,
     pub subdirectory: Option<String>,
     pub policy: ConflictPolicy,
+    pub bytes_per_second: Option<u64>,
 }
 
 impl Draft {
@@ -23,6 +24,7 @@ impl Draft {
             incident: None,
             subdirectory: None,
             policy: ConflictPolicy::Skip,
+            bytes_per_second: None,
         }
     }
 
@@ -33,6 +35,7 @@ impl Draft {
             incident: None,
             subdirectory: None,
             policy: ConflictPolicy::Skip,
+            bytes_per_second: None,
         }
     }
 
@@ -42,7 +45,7 @@ impl Draft {
             destination: self.target,
             subdirectory: self.subdirectory.clone(),
             policy: self.policy,
-            bytes_per_second: None,
+            bytes_per_second: self.bytes_per_second,
         })
     }
 

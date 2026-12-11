@@ -104,7 +104,7 @@ impl Signals {
         self.wake.notify_one();
     }
 
-    fn refresh(&self) {
+    pub(crate) fn refresh(&self) {
         let mut input = self.input.lock().expect("risk input");
         input.refresh = true;
         input.changed = true;

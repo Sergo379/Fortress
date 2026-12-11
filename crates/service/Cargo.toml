@@ -21,6 +21,7 @@ sha2.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
 zstd.workspace = true
+ssh2 = "0.9.7"
 
 [target.'cfg(windows)'.dependencies]
 fortress-platform-windows.workspace = true

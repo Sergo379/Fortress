@@ -81,13 +81,19 @@ struct Trusted {
     expires: Instant,
 }
 
+struct Maintenance {
+    expires: Instant,
+    operation: Option<TrustedOperation>,
+    reason: String,
+}
+
 pub struct Admin {
     root: PathBuf,
     credential: Option<Credential>,
     sessions: Vec<Session>,
     attempt_window: Instant,
     attempts: u8,
-    maintenance: HashMap<DirectoryId, Instant>,
+    maintenance: HashMap<DirectoryId, Maintenance>,
     trusted: HashMap<DirectoryId, Trusted>,
 }
 
@@ -132,7 +138,7 @@ impl Admin {
     fn reap(&mut self, now: Instant) {
         self.sessions
             .retain(|session| now < session.expires && now < session.idle_until);
-        self.maintenance.retain(|_, expiry| now < *expiry);
+        self.maintenance.retain(|_, rule| now < rule.expires);
         self.trusted.retain(|_, rule| now < rule.expires);
     }
 
@@ -186,10 +192,51 @@ impl Admin {
         self.reap(now);
         match command {
             AdminCommand::SessionStatus => Ok(Payload::Done),
+            AdminCommand::SessionDetails => {
+                let remaining = self
+                    .sessions
+                    .iter()
+                    .find(|session| {
+                        token.is_some_and(|value| equal(value.bytes(), session.token.bytes()))
+                    })
+                    .map(|session| {
+                        session
+                            .expires
+                            .min(session.idle_until)
+                            .saturating_duration_since(now)
+                            .as_secs()
+                    })
+                    .ok_or_else(|| ReplyError::code("ADMIN_SESSION_INVALID"))?;
+                Ok(Payload::Admin(
+                    json!({"remaining_seconds":remaining,"idle_seconds":self.idle().as_secs()}),
+                ))
+            }
+            AdminCommand::TrustedRules => {
+                let principal = trusted_principal(peer)?;
+                let items = self
+                    .trusted
+                    .iter()
+                    .filter(|(_, rule)| rule.principal == principal)
+                    .map(|(id, rule)| {
+                        json!({"id":id,"directory":rule.directory,"path":rule.executable,
+                        "sha256":rule.digest,"operation":rule.operation,"principal":rule.principal,
+                        "remaining_seconds":rule.expires.saturating_duration_since(now).as_secs(),
+                        "effective":false,"signature":"unavailable"})
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Payload::Admin(json!({"items":items})))
+            }
+            AdminCommand::MaintenanceRules => Ok(Payload::Admin(json!({
+                "items":self.maintenance.iter().map(|(id,rule)| json!({
+                    "directory":id,
+                    "remaining_seconds":rule.expires.saturating_duration_since(now).as_secs(),
+                    "reason":rule.reason,"operation":rule.operation,"effective":false,
+                })).collect::<Vec<_>>()
+            }))),
             AdminCommand::Status => Ok(Payload::Admin(json!({
                 "available":true,"enrolled":self.credential.is_some(),"idle_seconds":self.idle().as_secs(),
-                "session_limit":MAX_SESSIONS, "trusted_rules":self.trusted.len(), "maintenance":self.maintenance.iter().map(|(id, expiry)|
-                    json!({"directory":id,"remaining_seconds":expiry.saturating_duration_since(now).as_secs()})).collect::<Vec<_>>()
+                "session_limit":MAX_SESSIONS, "trusted_rules":self.trusted.len(), "maintenance":self.maintenance.iter().map(|(id, rule)|
+                    json!({"directory":id,"remaining_seconds":rule.expires.saturating_duration_since(now).as_secs()})).collect::<Vec<_>>()
             }))),
             AdminCommand::Enroll(secret) => {
                 let _ = peer
@@ -217,6 +264,16 @@ impl Admin {
                 journal.write("INFO", "ADMIN_PASSWORD_CHANGED", None, None);
                 Ok(Payload::Done)
             }
+            AdminCommand::ChangeVerified {
+                current,
+                replacement,
+            } => {
+                self.verify_password(&current, now, journal)?;
+                self.save(new_credential(&replacement, self.idle().as_secs() as u16)?)
+                    .map_err(io_reply)?;
+                journal.write("INFO", "ADMIN_PASSWORD_CHANGED", None, None);
+                Ok(Payload::Done)
+            }
             AdminCommand::SetIdle { seconds } => {
                 if !(30..=900).contains(&seconds) {
                     return Err(ReplyError::code("INVALID_ADMIN_TIMEOUT"));
@@ -234,13 +291,26 @@ impl Admin {
                 Ok(Payload::Done)
             }
             AdminCommand::Maintenance { directory, seconds } => {
-                if !(30..=3600).contains(&seconds) {
-                    return Err(ReplyError::code("INVALID_MAINTENANCE_DURATION"));
+                self.start_maintenance(directory, seconds, None, String::new(), now, journal)
+            }
+            AdminCommand::MaintenanceScoped {
+                directory,
+                seconds,
+                operation,
+                reason,
+            } => {
+                let reason = reason.trim();
+                if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
+                    return Err(ReplyError::code("INVALID_MAINTENANCE_REASON"));
                 }
-                self.maintenance
-                    .insert(directory, now + Duration::from_secs(u64::from(seconds)));
-                journal.write("INFO", "MAINTENANCE_STARTED", Some(directory), None);
-                Ok(Payload::Done)
+                self.start_maintenance(
+                    directory,
+                    seconds,
+                    Some(operation),
+                    reason.to_owned(),
+                    now,
+                    journal,
+                )
             }
             AdminCommand::EndMaintenance { directory } => {
                 self.maintenance.remove(&directory);
@@ -320,14 +390,43 @@ impl Admin {
                 Ok(Payload::Admin(payload))
             }
             AdminCommand::RevokeTrust { id } => {
+                let principal = trusted_principal(peer)?;
                 let rule = self
                     .trusted
-                    .remove(&id)
+                    .get(&id)
                     .ok_or_else(|| ReplyError::code("TRUST_RULE_NOT_FOUND"))?;
+                if rule.principal != principal {
+                    return Err(ReplyError::code("TRUST_SUBJECT_MISMATCH"));
+                }
                 journal.write("INFO", "TRUST_RULE_REVOKED", Some(rule.directory), None);
+                self.trusted.remove(&id);
                 Ok(Payload::Done)
             }
         }
+    }
+
+    fn start_maintenance(
+        &mut self,
+        directory: DirectoryId,
+        seconds: u16,
+        operation: Option<TrustedOperation>,
+        reason: String,
+        now: Instant,
+        journal: &Journal,
+    ) -> Result<Payload, ReplyError> {
+        if !(30..=3600).contains(&seconds) {
+            return Err(ReplyError::code("INVALID_MAINTENANCE_DURATION"));
+        }
+        self.maintenance.insert(
+            directory,
+            Maintenance {
+                expires: now + Duration::from_secs(u64::from(seconds)),
+                operation,
+                reason,
+            },
+        );
+        journal.write("INFO", "MAINTENANCE_STARTED", Some(directory), None);
+        Ok(Payload::Done)
     }
 
     fn login(
@@ -338,6 +437,30 @@ impl Admin {
         journal: &Journal,
     ) -> Result<Payload, ReplyError> {
         let peer = peer.ok_or_else(|| ReplyError::code("ADMIN_PEER_UNVERIFIED"))?;
+        self.verify_password(secret, now, journal)?;
+        self.sessions.retain(|session| session.peer != peer);
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(ReplyError::code("ADMIN_SESSION_LIMIT"));
+        }
+        let mut bytes = Zeroizing::new([0; 32]);
+        getrandom::fill(bytes.as_mut()).map_err(|error| io_reply(io::Error::other(error)))?;
+        let token = SessionToken::new(*bytes);
+        self.sessions.push(Session {
+            token: token.clone(),
+            peer,
+            expires: now + MAX_AGE,
+            idle_until: now + self.idle(),
+        });
+        journal.write("INFO", "ADMIN_LOGIN", None, None);
+        Ok(Payload::Session(token))
+    }
+
+    fn verify_password(
+        &mut self,
+        secret: &Password,
+        now: Instant,
+        journal: &Journal,
+    ) -> Result<(), ReplyError> {
         let credential = self
             .credential
             .as_ref()
@@ -356,21 +479,7 @@ impl Admin {
             journal.write("WARN", "ADMIN_LOGIN_DENIED", None, None);
             return Err(ReplyError::code("ADMIN_LOGIN_DENIED"));
         }
-        self.sessions.retain(|session| session.peer != peer);
-        if self.sessions.len() >= MAX_SESSIONS {
-            return Err(ReplyError::code("ADMIN_SESSION_LIMIT"));
-        }
-        let mut bytes = Zeroizing::new([0; 32]);
-        getrandom::fill(bytes.as_mut()).map_err(|error| io_reply(io::Error::other(error)))?;
-        let token = SessionToken::new(*bytes);
-        self.sessions.push(Session {
-            token: token.clone(),
-            peer,
-            expires: now + MAX_AGE,
-            idle_until: now + self.idle(),
-        });
-        journal.write("INFO", "ADMIN_LOGIN", None, None);
-        Ok(Payload::Session(token))
+        Ok(())
     }
 }
 
@@ -521,7 +630,14 @@ mod tests {
             sessions: Vec::new(),
             attempt_window: now,
             attempts: 0,
-            maintenance: HashMap::from([(directory, expiry)]),
+            maintenance: HashMap::from([(
+                directory,
+                Maintenance {
+                    expires: expiry,
+                    operation: None,
+                    reason: String::new(),
+                },
+            )]),
             trusted: HashMap::from([(
                 rule,
                 Trusted {

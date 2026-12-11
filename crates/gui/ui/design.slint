@@ -38,6 +38,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> selected: false;
     in property <bool> nav: false;
     in property <bool> compact: false;
+    in property <bool> dense: false;
     in property <bool> enabled: true;
     callback clicked;
     border-radius: Design.corner;
@@ -46,7 +47,7 @@ export component ActionButton inherits Rectangle {
     background: !enabled ? Design.quiet : nav ? (selected || tap.has-hover ? Design.sidebar-on : transparent) :
         emphasis ? (tap.has-hover ? #326bc7 : Design.primary) :
         (selected || tap.has-hover ? Design.selected : Design.paper);
-    min-height: nav ? 44px : 36px;
+    min-height: dense ? 32px : (nav ? 44px : 36px);
     min-width: layout.min-width;
     accessible-role: button;
     accessible-label: label;

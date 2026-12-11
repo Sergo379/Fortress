@@ -148,7 +148,11 @@ pub(super) fn import_key(
     write_master(root, &master)
 }
 
-fn decode(id: [u8; 32], input: &[u8], password: &[u8]) -> io::Result<Zeroizing<[u8; 32]>> {
+pub(super) fn decode(
+    id: [u8; 32],
+    input: &[u8],
+    password: &[u8],
+) -> io::Result<Zeroizing<[u8; 32]>> {
     if input.len() != SIZE || &input[..8] != MAGIC || input[8..40] != id {
         return Err(invalid("key container format or vault identifier"));
     }

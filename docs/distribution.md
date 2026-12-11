@@ -1,6 +1,6 @@
 # Установка и распространение
 
-Приложение использует встроенную SQLite 3.54.1 и Zstandard. RustCrypto AES-GCM, BLAKE3 и Argon2id входят в бинарник службы. Поставляйте CLI и службу рядом для автономных операций с переносимым ключом. Обновляйте службу, CLI и GUI совместно до IPC v7. Пакет ядра имеет отдельный маршрут проверки и подписи. [Ключи](key-recovery.md) · [Windows Minifilter](windows-minifilter.md) · [Linux](linux-protection.md)
+Приложение использует встроенную SQLite 3.54.1 и Zstandard. RustCrypto AES-GCM, BLAKE3 и Argon2id входят в бинарник службы. Поставляйте CLI и службу рядом для автономных операций с переносимым ключом. Обновляйте службу, CLI и GUI совместно до IPC v8. Windows-сборка включает libssh2 с системной криптографией WinCNG. Python используется только на испытательном стенде. Пакет ядра имеет отдельный маршрут проверки и подписи. [Ключи](key-recovery.md) · [Windows Minifilter](windows-minifilter.md) · [Linux](linux-protection.md)
 
 ## Windows EXE
 

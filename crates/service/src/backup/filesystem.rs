@@ -49,6 +49,15 @@ impl Gate {
         Self::new(self.stop.clone(), self.rate)
     }
 
+    pub fn unpaced(&self) -> Self {
+        Self {
+            stop: self.stop.clone(),
+            rate: 0,
+            cancellation: self.cancellation.clone(),
+            paced_until: Cell::new(None),
+        }
+    }
+
     pub fn check(&self) -> io::Result<()> {
         if self
             .cancellation
