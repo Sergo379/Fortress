@@ -260,6 +260,14 @@ impl Preferences {
                 "Previously valid file format changed",
                 "Ранее корректный формат изменился",
             ),
+            "RISK_VERIFIED_ZERO_FILL" => (
+                "File contents became all zeroes compared with a verified backup",
+                "Содержимое файла заменилось нулями по сравнению с проверенной копией",
+            ),
+            "RISK_LOSS_AND_TRUNCATION_SHARE" => (
+                "Deletions and truncation affected a substantial share of the directory",
+                "Удаления и усечение затронули значительную долю файлов папки",
+            ),
             "RISK_MULTIPLE_TRUNCATIONS" => {
                 ("Several files were truncated", "Несколько файлов усечены")
             }

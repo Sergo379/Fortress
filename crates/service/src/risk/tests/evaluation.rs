@@ -6,6 +6,7 @@ use super::{AssessmentInput, DirectoryId, FileOperation, Model, content, event, 
 use crate::risk::model::Observation;
 
 mod holdout_v3;
+mod stage91;
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -361,10 +362,11 @@ fn historical_trace(case: &Case, policy: &DetectionPolicy, quiet_ms: u64) -> Val
             queue,
             population: [population; 2],
             gap: matches!(shape, MissingTelemetry),
+            diagnostics: false,
         },
         policy,
         quiet_ms,
-        || match shape {
+        |_, _| match shape {
             BadHeader | TinyBadHeader | RepeatedCorruption | RenameAndCorrupt | SameSizeCorrupt => {
                 content::analyze("png", b"synthetic invalid header", true, Some(&png()))
             }
@@ -389,13 +391,14 @@ struct Trace<'a> {
     queue: Vec<(u64, usize, Observation)>,
     population: [u64; 2],
     gap: bool,
+    diagnostics: bool,
 }
 
 fn evaluate(
     trace: &Trace<'_>,
     policy: &DetectionPolicy,
     quiet_ms: u64,
-    sample: impl Fn() -> content::Report,
+    sample: impl Fn(usize, u64) -> content::Report,
 ) -> Value {
     let Trace {
         name,
@@ -403,16 +406,22 @@ fn evaluate(
         queue,
         population,
         gap,
+        diagnostics,
     } = trace;
     let ids = [DirectoryId::new(), DirectoryId::new()];
     let mut roots = [Model::new(policy), Model::new(policy)];
     let mut content_bytes = 0_u32;
     let mut context = [false; 2];
     let mut sampled = [None; 2];
-    let mut available = [false; 2];
+    let mut available = [None; 2];
     let mut detection = None;
     let mut best = 0;
-    let mut reasons = [None; 4];
+    let mut reasons = None;
+    let mut affected_at_detection = None;
+    let mut peak_observation = None;
+    let mut transitions = Vec::new();
+    let mut last_state = None;
+    let mut analysis_requested = false;
     let end = queue.last().map_or(0, |(tick, _, _)| *tick) + quiet_ms;
     let mut current = 0;
     let mut evaluations = 0;
@@ -422,7 +431,9 @@ fn evaluate(
                 break;
             }
             roots[*root].record(event);
-            available[*root] |= event.operation == FileOperation::Modify;
+            if event.operation == FileOperation::Modify {
+                available[*root] = Some(event.fingerprint);
+            }
             current += 1;
         }
         for root in 0..2 {
@@ -440,7 +451,13 @@ fn evaluate(
             });
             evaluations += 1;
             context[root] = assessed.contextual;
-            best = best.max(assessed.score);
+            if assessed.score > best || (*diagnostics && peak_observation.is_none()) {
+                best = assessed.score;
+                if *diagnostics {
+                    peak_observation = Some(json!({"tick":tick,"root":root,"assessment":assessed}));
+                }
+            }
+            analysis_requested |= assessed.next_analysis;
             let crossed = if policy.model == RiskModel::Sequential {
                 assessed.incident_candidate
             } else {
@@ -448,17 +465,39 @@ fn evaluate(
             };
             if crossed && detection.is_none() {
                 detection.get_or_insert(tick);
-                reasons = assessed.incident_signals;
+                reasons = Some(assessed.incident_signals);
+                affected_at_detection = Some(affected_paths(&queue[..current]));
             }
-            if assessed.next_analysis && sampled[root].is_none() && available[root] {
-                let report = sample();
+            if *diagnostics && root == 0 {
+                let state = (assessed.score, assessed.awaiting_replacement, crossed);
+                if last_state != Some(state) {
+                    transitions.push(json!([tick, state.0, state.1, state.2]));
+                    last_state = Some(state);
+                }
+            }
+            if assessed.next_analysis
+                && sampled[root].is_none()
+                && let Some(fingerprint) = available[root]
+            {
+                let report = sample(root, fingerprint);
                 content_bytes += report.bytes as u32;
-                sampled[root] = report.feature_bp;
+                sampled[root] = report.signal();
             }
         }
     }
     json!({"case":name,"positive":positive,"detected":detection.is_some(),"peak":best,"delay_ms":detection,
-        "sample_bytes":content_bytes,"evaluations":evaluations,"signals":reasons})
+        "affected_at_detection":affected_at_detection,"analysis_requested":analysis_requested,
+        "sample_bytes":content_bytes,"evaluations":evaluations,"signals":reasons,
+        "peak_observation":peak_observation,"transitions":transitions})
+}
+
+fn affected_paths(events: &[(u64, usize, Observation)]) -> usize {
+    events
+        .iter()
+        .filter(|(_, _, event)| event.operation != FileOperation::Create)
+        .map(|(_, root, event)| (*root, event.fingerprint))
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 fn metrics(cases: &[Case], tier: AnalysisDepth, minimum: u16) -> Value {
@@ -586,10 +625,11 @@ fn evaluate_scenarios(cases: &[holdout_v3::Scenario], policy: &DetectionPolicy) 
                     queue: case.events(),
                     population: case.size,
                     gap: case.gap,
+                    diagnostics: std::env::var_os("FORTRESS_RISK_TRACE").is_some(),
                 },
                 policy,
                 2000,
-                || match case.prefix {
+                |_, _| match case.prefix {
                     Prefix::Valid => content::analyze("png", &png(), true, Some(&png())),
                     Prefix::BrokenWithValidBefore => {
                         content::analyze("png", b"invalid synthetic prefix", true, Some(&png()))

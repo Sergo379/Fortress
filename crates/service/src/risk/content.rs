@@ -9,6 +9,12 @@ use crate::{
     backup::filesystem::{mark, native},
 };
 
+use super::model::ContentSignal;
+
+const VERIFIED_ZERO_FILL: &str = "CONTENT_VERIFIED_ZERO_FILL";
+const MINIMUM_COMPARABLE_BYTES: usize = 64;
+const MINIMUM_NONZERO_REFERENCE_BYTES: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub code: &'static str,
@@ -19,6 +25,18 @@ pub struct Report {
     pub entropy_change_milli: Option<i32>,
     pub size_changed: Option<bool>,
     pub feature_bp: Option<u16>,
+}
+
+impl Report {
+    pub(super) fn signal(&self) -> Option<ContentSignal> {
+        self.feature_bp.map(|score| {
+            if self.code == VERIFIED_ZERO_FILL {
+                ContentSignal::VerifiedZeroFill
+            } else {
+                ContentSignal::Prefix(score)
+            }
+        })
+    }
 }
 
 pub struct Sample<'a> {
@@ -129,6 +147,19 @@ pub fn analyze(
         .zip(entropy)
         .map(|(previous, current)| i32::from(current) - i32::from(self::entropy(previous)));
     let structure = structure(format, prefix, complete);
+    let zero_fill = structure.is_none()
+        && complete
+        && prefix.len() >= MINIMUM_COMPARABLE_BYTES
+        && previous.is_some_and(|reference| {
+            reference.len() == prefix.len()
+                && reference
+                    .iter()
+                    .filter(|&&byte| byte != 0)
+                    .take(MINIMUM_NONZERO_REFERENCE_BYTES)
+                    .count()
+                    == MINIMUM_NONZERO_REFERENCE_BYTES
+        })
+        && prefix.iter().all(|&byte| byte == 0);
     let valid_before =
         previous.and_then(|value| self::structure(format, value, true)) == Some(true);
     let evidence = match structure {
@@ -138,10 +169,14 @@ pub fn analyze(
         None => None,
     };
     Report {
-        code: match structure {
-            Some(true) => "CONTENT_PREFIX_MATCH",
-            Some(false) => "CONTENT_STRUCTURE_MISMATCH",
-            None => "CONTENT_FORMAT_UNDETERMINED",
+        code: if zero_fill {
+            VERIFIED_ZERO_FILL
+        } else {
+            match structure {
+                Some(true) => "CONTENT_PREFIX_MATCH",
+                Some(false) => "CONTENT_STRUCTURE_MISMATCH",
+                None => "CONTENT_FORMAT_UNDETERMINED",
+            }
         },
         format,
         bytes: prefix.len(),
@@ -151,7 +186,7 @@ pub fn analyze(
         size_changed: previous
             .filter(|_| complete)
             .map(|bytes| bytes.len() != prefix.len()),
-        feature_bp: evidence,
+        feature_bp: if zero_fill { Some(10_000) } else { evidence },
     }
 }
 

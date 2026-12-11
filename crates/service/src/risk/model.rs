@@ -13,6 +13,21 @@ const INITIAL_WRITE_MS: u64 = 750;
 const RECENT_CHANGES: usize = 128;
 const REPLACEMENT_MS: u64 = 1500;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentSignal {
+    Prefix(u16),
+    VerifiedZeroFill,
+}
+
+impl ContentSignal {
+    pub fn points(self) -> u16 {
+        match self {
+            Self::Prefix(points) => points,
+            Self::VerifiedZeroFill => BASIS,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
@@ -56,6 +71,7 @@ pub struct Observation {
     pub moved: bool,
     pub size_changed: Option<bool>,
     pub truncated: bool,
+    pub nonempty: bool,
     pub attributed: bool,
     pub path: Option<String>,
     pub known_before: bool,
@@ -324,6 +340,7 @@ struct Sequence {
     settled_short: u64,
     settled_context: u64,
     paired_replacements: u64,
+    pending_truncations: u64,
     truncated: u64,
     oldest_loss_age_ms: u64,
 }
@@ -344,7 +361,13 @@ impl Sequence {
                     sequence.oldest_loss_age_ms = sequence.oldest_loss_age_ms.max(age);
                 }
                 Change::Replaced if age <= 10_000 => sequence.paired_replacements += 1,
-                Change::Truncated if age <= 10_000 => sequence.truncated += 1,
+                Change::Truncated if age <= 10_000 => {
+                    if age >= INITIAL_WRITE_MS {
+                        sequence.truncated += 1;
+                    } else {
+                        sequence.pending_truncations += 1;
+                    }
+                }
                 _ => {}
             }
         }
@@ -355,22 +378,32 @@ impl Sequence {
         &self,
         burst: &Window,
         population: Option<u64>,
-        content: Option<u16>,
-    ) -> [Option<&'static str>; 4] {
+        content: Option<ContentSignal>,
+    ) -> [Option<&'static str>; 6] {
         let material_share =
             population.is_some_and(|files| self.settled_short.saturating_mul(4) >= files.max(1));
         let short_loss = self.settled_short >= 12 && (material_share || self.settled_short >= 24);
         let recurring_loss = self.settled_context >= 16
             && self.settled_short >= 4
             && self.settled_context.saturating_sub(self.settled_short) >= 4;
+        // Removals and truncations are disjoint in the per-path table. A known
+        // inventory lets a material mixed loss in a small root stand on its own.
+        let mixed_scope_loss = self.settled_short >= 2
+            && self.truncated > 0
+            && population.is_some_and(|files| {
+                files > 0 && self.settled_short.saturating_add(self.truncated) >= files.div_ceil(3)
+            });
         [
-            (content == Some(BASIS)).then_some("RISK_VERIFIED_PREFIX_REGRESSION"),
+            (content == Some(ContentSignal::Prefix(BASIS)))
+                .then_some("RISK_VERIFIED_PREFIX_REGRESSION"),
             (self.truncated >= 2).then_some("RISK_MULTIPLE_TRUNCATIONS"),
             (short_loss || recurring_loss).then_some("RISK_UNREPLACED_PATH_LOSS"),
             (self.settled_short >= 5
                 && burst.changed_sizes >= 10
                 && burst.estimated_affected >= 16)
                 .then_some("RISK_DELETIONS_WITH_RESIZING"),
+            (content == Some(ContentSignal::VerifiedZeroFill)).then_some("RISK_VERIFIED_ZERO_FILL"),
+            mixed_scope_loss.then_some("RISK_LOSS_AND_TRUNCATION_SHARE"),
         ]
     }
 }
@@ -401,25 +434,42 @@ impl Model {
         let initial_write = event.operation == FileOperation::Modify && known_creation;
         if !self.changes.is_empty() && event.object == ObjectKind::File {
             let entry = &mut self.changes[event.fingerprint as usize % RECENT_CHANGES];
-            let removed_recently = entry.is_some_and(|previous| {
-                previous.path == event.fingerprint
-                    && previous.change == Change::Removed
-                    && event.tick.saturating_sub(previous.tick) <= REPLACEMENT_MS
-            });
-            let change = match event.operation {
-                FileOperation::Remove if !known_creation => Some(Change::Removed),
-                FileOperation::Create if removed_recently => Some(Change::Replaced),
-                FileOperation::Modify if event.truncated && !initial_write => {
-                    Some(Change::Truncated)
+            let previous = entry.filter(|previous| previous.path == event.fingerprint);
+            match event.operation {
+                FileOperation::Remove if !known_creation => {
+                    *entry = Some(RecentChange {
+                        path: event.fingerprint,
+                        tick: event.tick,
+                        change: Change::Removed,
+                    });
                 }
-                _ => None,
-            };
-            if let Some(change) = change {
-                *entry = Some(RecentChange {
-                    path: event.fingerprint,
-                    tick: event.tick,
-                    change,
-                });
+                FileOperation::Create
+                    if previous.is_some_and(|previous| {
+                        previous.change == Change::Removed
+                            && event.tick.saturating_sub(previous.tick) <= REPLACEMENT_MS
+                    }) =>
+                {
+                    *entry = Some(RecentChange {
+                        path: event.fingerprint,
+                        tick: event.tick,
+                        change: Change::Replaced,
+                    });
+                }
+                FileOperation::Modify if event.truncated && !initial_write => {
+                    *entry = Some(RecentChange {
+                        path: event.fingerprint,
+                        tick: event.tick,
+                        change: Change::Truncated,
+                    });
+                }
+                FileOperation::Modify | FileOperation::Create
+                    if event.nonempty
+                        && previous
+                            .is_some_and(|previous| previous.change == Change::Truncated) =>
+                {
+                    *entry = None;
+                }
+                _ => {}
             }
         }
         match event.operation {
@@ -520,11 +570,15 @@ impl Model {
                 distinct,
             )
         });
+        let content = content.filter(|signal| {
+            policy.analysis == AnalysisDepth::Full
+                && (sequential || *signal != ContentSignal::VerifiedZeroFill)
+        });
         let mut features = [
             Some(intensity),
             breadth,
             Some(operation),
-            content.filter(|_| policy.analysis == AnalysisDepth::Full),
+            content.map(ContentSignal::points),
             None,
             duration,
             context.then_some(if other_roots > 0 { BASIS } else { 0 }),
@@ -539,8 +593,8 @@ impl Model {
         let (score, coverage, evidence) = weight(features, policy.weights);
         let level = self.hysteresis(score, now, policy);
         let sequence = sequential.then(|| Sequence::collect(&self.changes, now));
-        let signals = sequence.as_ref().map_or([None; 4], |sequence| {
-            sequence.reasons(burst, population.filter(|_| !incomplete), features[3])
+        let signals = sequence.as_ref().map_or([None; 6], |sequence| {
+            sequence.reasons(burst, population.filter(|_| !incomplete), content)
         });
         // An elevated score can come from deletion notices that precede replacements.
         // Keep the score visible while the path-based evidence is still pending.
@@ -627,7 +681,7 @@ pub struct AssessmentInput<'a> {
     pub population: Option<u64>,
     pub incomplete: bool,
     pub other_roots: usize,
-    pub content: Option<u16>,
+    pub content: Option<ContentSignal>,
     pub policy: &'a DetectionPolicy,
     pub version: i64,
     pub incident: bool,
@@ -645,7 +699,7 @@ pub struct Assessment {
     pub model: RiskModel,
     pub incident_candidate: bool,
     pub awaiting_replacement: bool,
-    pub incident_signals: [Option<&'static str>; 4],
+    pub incident_signals: [Option<&'static str>; 6],
     sequence: Option<Sequence>,
     pub evidence: [Evidence; 7],
     pub windows: [Window; 5],

@@ -1,4 +1,4 @@
-use super::model::{Assessment, AssessmentInput, Model, Observation};
+use super::model::{Assessment, AssessmentInput, ContentSignal, Model, Observation};
 use super::{content, policy, repository};
 use fortress_core::{DirectoryId, FileOperation, ObjectKind};
 use fortress_ipc::{AnalysisDepth, DetectionPolicy, Page, ReviewOutcome};
@@ -22,6 +22,7 @@ fn event(tick: u64, fingerprint: u64, operation: FileOperation) -> Observation {
         moved: false,
         size_changed: Some(false),
         truncated: false,
+        nonempty: true,
         attributed: false,
         path: None,
         known_before: false,
@@ -69,7 +70,7 @@ fn sequential_content_can_register_an_incident_below_the_action_thresholds() {
         population: Some(40),
         incomplete: false,
         other_roots: 0,
-        content: Some(10_000),
+        content: Some(ContentSignal::Prefix(10_000)),
         policy: &policy,
         version: 1,
         incident: false,
@@ -117,6 +118,96 @@ fn old_removal_does_not_settle_fresh_replacements() {
     assert!(!during.incident_signals.contains(&loss));
     let mature = evaluate(&mut model, &policy, 5501, 80);
     assert!(mature.incident_signals.contains(&loss));
+}
+
+#[test]
+fn transient_zero_length_saves_do_not_accumulate_as_permanent_truncations() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for id in 1..=4 {
+        let mut empty = event(id * 100, id, FileOperation::Modify);
+        empty.truncated = true;
+        empty.nonempty = false;
+        empty.size_changed = Some(true);
+        model.record(&empty);
+        if id <= 2 {
+            let mut missing_size = event(id * 100 + 10, id, FileOperation::Modify);
+            missing_size.nonempty = false;
+            missing_size.size_changed = None;
+            model.record(&missing_size);
+        } else {
+            model.record(&event(id * 100 + 10, id, FileOperation::Modify));
+        }
+    }
+    let reason = Some("RISK_MULTIPLE_TRUNCATIONS");
+    assert!(
+        !evaluate(&mut model, &policy, 700, 50)
+            .incident_signals
+            .contains(&reason)
+    );
+    assert!(
+        evaluate(&mut model, &policy, 1000, 50)
+            .incident_signals
+            .contains(&reason)
+    );
+    model.record(&event(1010, 1, FileOperation::Modify));
+    assert!(
+        !evaluate(&mut model, &policy, 1020, 50)
+            .incident_signals
+            .contains(&reason)
+    );
+}
+
+#[test]
+fn mixed_truncation_and_loss_uses_known_inventory_and_distinct_paths() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    let mut empty = event(100, 1, FileOperation::Modify);
+    empty.truncated = true;
+    empty.nonempty = false;
+    model.record(&empty);
+    model.record(&event(200, 2, FileOperation::Remove));
+    model.record(&event(300, 3, FileOperation::Remove));
+    let reason = Some("RISK_LOSS_AND_TRUNCATION_SHARE");
+    assert!(
+        !evaluate(&mut model, &policy, 1200, 9)
+            .incident_signals
+            .contains(&reason)
+    );
+    assert!(
+        evaluate(&mut model, &policy, 1900, 9)
+            .incident_signals
+            .contains(&reason)
+    );
+    assert!(
+        !evaluate(&mut model, &policy, 1900, 900)
+            .incident_signals
+            .contains(&reason)
+    );
+    model.record(&event(1910, 1, FileOperation::Modify));
+    assert!(
+        !evaluate(&mut model, &policy, 2000, 9)
+            .incident_signals
+            .contains(&reason)
+    );
+}
+
+#[test]
+fn opaque_zero_fill_requires_a_complete_comparable_verified_previous_version() {
+    let original = [0x4a; 96];
+    let zeros = [0; 96];
+    let inspect = |current: &[u8], complete, previous| {
+        content::analyze("unknown", current, complete, previous).signal()
+    };
+    assert_eq!(
+        inspect(&zeros, true, Some(&original)),
+        Some(ContentSignal::VerifiedZeroFill)
+    );
+    assert_eq!(inspect(&zeros, true, Some(&zeros)), None);
+    assert_eq!(inspect(&zeros, false, Some(&original)), None);
+    assert_eq!(inspect(&zeros, true, Some(&original[..80])), None);
+    assert_eq!(inspect(&zeros, true, None), None);
+    assert_eq!(inspect(&[0x7b; 96], true, Some(&original)), None);
 }
 
 #[test]
@@ -399,7 +490,7 @@ fn elevated(directory: DirectoryId, policy: &DetectionPolicy) -> Assessment {
         population: Some(180),
         incomplete: false,
         other_roots: 1,
-        content: Some(10_000),
+        content: Some(ContentSignal::Prefix(10_000)),
         policy,
         version: 1,
         incident: false,

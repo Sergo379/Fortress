@@ -234,6 +234,7 @@ impl Signals {
                     .map(|(size, before)| size != before),
                 truncated: event.file_size == Some(0)
                     && event.previous_file_size.is_some_and(|size| size != 0),
+                nonempty: event.file_size.is_some_and(|size| size != 0),
                 attributed: event.process_id.is_some(),
                 path: sample,
                 known_before: event.previous_file_size.is_some(),
@@ -575,7 +576,10 @@ impl Risk {
                 }
                 let incomplete = gap || recent || tick < root.incomplete_until;
                 let peak_content = if tick.saturating_sub(root.last_sample) <= CONTENT_LIFETIME {
-                    root.reports.iter().filter_map(|item| item.feature_bp).max()
+                    root.reports
+                        .iter()
+                        .filter_map(content::Report::signal)
+                        .max_by_key(|signal| signal.points())
                 } else {
                     None
                 };

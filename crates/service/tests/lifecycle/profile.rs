@@ -124,6 +124,180 @@ fn volume_of(path: &Path) -> char {
     }
 }
 
+#[test]
+#[ignore = "compare the native watcher and risk budgets on the same Windows host"]
+fn stage91_native_profile() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("risk-91");
+    let ordinary = fixture.root.join("ordinary-91");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&ordinary).unwrap();
+    let original = [0x4a; 96];
+    fs::write(source.join("opaque.bin"), original).unwrap();
+    for index in 0..8 {
+        fs::write(ordinary.join(format!("document-{index}.txt")), b"baseline").unwrap();
+    }
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let id = add(&client, &source, true, Vec::new());
+    let ordinary_id = add(&client, &ordinary, true, Vec::new());
+    watching(&client, id);
+    watching(&client, ordinary_id);
+    let snapshot = until(Duration::from_secs(15), || {
+        let points = store_result(
+            &client,
+            BackupCommand::Snapshots {
+                directory: Some(id),
+                after: None,
+                limit: 4,
+            },
+        );
+        points["items"]
+            .as_array()?
+            .iter()
+            .find(|point| point["state"] == "completed")?["id"]
+            .as_str()?
+            .parse()
+            .ok()
+    });
+    let volume = volume_of(&source);
+    let pid = service.0.as_ref().unwrap().id();
+    let risk = |command| match client.request(Command::Risk(command)).unwrap() {
+        Payload::Risk(data) => data,
+        other => panic!("unexpected risk reply: {other:?}"),
+    };
+    let active_incidents = || {
+        risk(RiskCommand::Incidents {
+            active: true,
+            page: Page::default(),
+        })
+    };
+    phase("stage91_idle", pid, volume, || {
+        thread::sleep(Duration::from_secs(3))
+    });
+    phase("stage91_ordinary_edits", pid, volume, || {
+        for index in 0..8 {
+            fs::write(ordinary.join(format!("document-{index}.txt")), b"approved").unwrap();
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
+    let before_change = active_incidents();
+    let ordinary_incidents = before_change["items"].as_array().unwrap();
+    let ordinary_explanation = risk(RiskCommand::Directory { id: ordinary_id });
+    println!(
+        "STAGE91_ORDINARY={}",
+        json!({"incidents":ordinary_incidents.len(),"evidence":ordinary_explanation})
+    );
+    let mut latency = None;
+    let mut affected = None;
+    let mut reason = None;
+    phase("stage91_verified_content_change", pid, volume, || {
+        let began = Instant::now();
+        let mut current = OpenOptions::new()
+            .write(true)
+            .open(source.join("opaque.bin"))
+            .unwrap();
+        current.write_all(&[0; 96]).unwrap();
+        current.sync_all().unwrap();
+        drop(current);
+        while began.elapsed() < Duration::from_secs(5) {
+            let status = active_incidents();
+            if latency.is_none()
+                && let Some(item) = status["items"].as_array().and_then(|items| {
+                    items
+                        .iter()
+                        .find(|item| ordinary_incidents.iter().all(|old| old["id"] != item["id"]))
+                })
+            {
+                let incident = item["id"].as_str().unwrap().parse().unwrap();
+                let details = risk(RiskCommand::Incident { id: incident });
+                assert_eq!(details["decision"]["prevention_available"], false);
+                assert_eq!(details["recovery_review"]["automatic_recovery"], false);
+                latency = Some(began.elapsed().as_millis());
+                affected = Some(1);
+                let tagged = risk(RiskCommand::Directory { id });
+                reason = Some(tagged["assessment"]["incident_signals"].clone());
+                let history = risk(RiskCommand::History {
+                    id: incident,
+                    page: Page::default(),
+                });
+                assert!(
+                    history["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["code"] == "INCIDENT_DETECTED")
+                );
+                if let Some(cli) = std::env::var_os("FORTRESS_STAGE91_TEST_CLI") {
+                    let reply = Process::new(cli)
+                        .args([
+                            "--endpoint",
+                            &fixture.endpoint,
+                            "--json",
+                            "risk",
+                            "explain",
+                            &id.to_string(),
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        reply.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&reply.stderr)
+                    );
+                    let Payload::Risk(visible) = serde_json::from_slice(&reply.stdout).unwrap()
+                    else {
+                        panic!("expected a risk explanation from the CLI");
+                    };
+                    assert_eq!(
+                        visible["assessment"]["incident_signals"],
+                        tagged["assessment"]["incident_signals"]
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
+    let evidence = risk(RiskCommand::Directory { id });
+    assert!(
+        evidence["assessment"]["windows"][2]["modifies"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    if std::env::var_os("FORTRESS_STAGE91_EXPECT_CONTENT").is_some() {
+        assert!(latency.is_some(), "{evidence}");
+        assert!(ordinary_incidents.is_empty(), "{ordinary_explanation}");
+        assert!(
+            reason
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|signals| signals
+                    .iter()
+                    .any(|signal| signal == "RISK_VERIFIED_ZERO_FILL"))
+        );
+    }
+    let stats = risk(RiskCommand::Diagnostics);
+    println!(
+        "STAGE91_NATIVE={}",
+        json!({"detected_ms":latency,"affected":affected,"signals":reason,
+        "telemetry":evidence["telemetry"],"diagnostics":stats,"sample":evidence["content"]})
+    );
+    restore_file(&client, snapshot, "opaque.bin", id, &source);
+    let recovered = fs::read(source.join("verified/opaque.bin")).unwrap();
+    assert_eq!(Sha256::digest(recovered), Sha256::digest(original));
+    assert_eq!(fs::read(source.join("opaque.bin")).unwrap(), [0; 96]);
+    if std::env::var_os("FORTRESS_STAGE91_GUI_PROBE").is_some() {
+        println!("STAGE91_GUI_ENDPOINT={}", fixture.endpoint);
+        thread::sleep(Duration::from_secs(90));
+    }
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
 fn stage9_vault_check(root: &Path) {
     let db = rusqlite::Connection::open_with_flags(
         root.join("state/storage/metadata.db"),
