@@ -59,6 +59,44 @@ Set-Location C:\MyWorkP\Fortress
 
 Каждый шаг ниже выполняется внутри проверенной FORTRESS-WIN с выделенным синтетическим NTFS-томом. Перед ручными командами сверьте идентичность гостя через `InspectVm` и подтвердите сеанс в VMConnect или по `-VMId` из результата проверки.
 
+### Конфигурация тестовой загрузки и контроль восстановления
+
+Исходная контрольная точка подтверждена оператором. В её инвентаризации C: имел `ProtectionStatus=Off` и `VolumeStatus=FullyEncrypted`. Эти поля описывают разные состояния. До изменения гостевой прошивки нужно проверить, обнаруживается ли защитник `RecoveryPassword` или `ExternalKey`, и убедиться, что оператор может получить соответствующий пароль или файл восстановления отдельно от VM. В отчёт включаются только типы защитников. Оператор также проверяет, что в консоли Hyper‑V доступен экран FORTRESS-WIN. Пробное применение контрольной точки не требуется для проверки наличия её конфигурации и дисков. Фактическое восстановление на этом шаге не производится. [Получение ключа и восстановление BitLocker](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/bitlocker-use-bitlocker-recovery-password-viewer) · [Контрольные точки Hyper-V](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/checkpoints)
+
+В административном Windows PowerShell на SERJ выполните предварительную проверку.
+
+~~~powershell
+Set-Location C:\MyWorkP\Fortress
+$baseline = Get-Content -Raw -LiteralPath .\.fortress-test\fortress-win-baseline.json | ConvertFrom-Json
+$boot = @{ ExpectedVmId = $baseline.VmId; ExpectedBaselineId = $baseline.CheckpointId }
+$preflight = & .\scripts\fortress-minifilter-testboot.ps1 -Action Preflight @boot
+$preflight | ConvertTo-Json -Depth 8
+~~~
+
+Результат показывает наличие и читаемость цепочки виртуальных дисков именованной точки и сохранение её Secure Boot. Также фиксируются WinRE, защита C:, типы защитников и состояние Code Integrity. Если C: остаётся зашифрованным, перед дальнейшими командами требуется локально подтвердить доступ к независимому ключу восстановления. При включённой защите, отсутствующем защитнике или недоступном ключе остановитесь. Скрипт не изменяет настройки BitLocker.
+
+Для согласованной тестовой VM выполняйте следующие действия по одному. После каждой команды с выключением и запуском дождитесь рабочего стола гостя. `FirmwareOff` создаёт и проверяет точку `Before-Signing` перед штатным выключением. `EnableTestSigning` меняет только текущую запись BCD в подтверждённом госте, затем делает штатный цикл выключения и запуска этой VM. После перезапуска `Verify` проверяет флаги реально запущенного ядра, включая действующую проверку Code Integrity. [Secure Boot в Hyper-V](https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vmfirmware) · [TESTSIGNING](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option) · [Флаги Code Integrity](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
+
+~~~powershell
+& .\scripts\fortress-minifilter-testboot.ps1 -Action FirmwareOff @boot -RecoveryKeyConfirmed
+& .\scripts\fortress-minifilter-testboot.ps1 -Action EnableTestSigning @boot -RecoveryKeyConfirmed
+$verified = & .\scripts\fortress-minifilter-testboot.ps1 -Action Verify @boot
+$verified | ConvertTo-Json -Depth 8
+~~~
+
+При запросе BitLocker вводите ключ только в консоли гостя. При сбое загрузки остановите последовательность и сохраните журналы. Для восстановления исходного состояния оператор сверяет VM ID и имя точки `Before-Signing`, открывает её в Hyper-V Manager и применяет только после подтверждения, что можно отбросить изменения с момента точки. Для предпочтительного сценария восстановления исходная точка `Clean-Baseline` тоже проверяется по ожидаемому ID. При штатном завершении испытаний возвращаются исходные настройки Secure Boot и BCD и подтверждается загрузка.
+
+### Синтетический диск
+
+В исходной инвентаризации у гостя есть системный C: и виртуальный DVD D:. Чтобы подготовить отдельный тестовый том, после успешной загрузки гостя выполните из административного PowerShell на SERJ команду ниже. Она создаёт новый динамический VHDX на 16 ГиБ в исключённом каталоге `.fortress-test`. Диск присоединяется только к проверенной VM. Инициализация и форматирование проводятся в госте для единственного появившегося пустого диска SCSI заданного размера. Сценарий сверяет наличие отдельной буквы и метки тома после форматирования. [Создание VHDX](https://learn.microsoft.com/en-us/powershell/module/hyper-v/new-vhd) · [Форматирование конкретного раздела](https://learn.microsoft.com/en-us/powershell/module/storage/format-volume)
+
+~~~powershell
+$fixture = & .\scripts\fortress-minifilter-test-volume.ps1 @boot
+$fixture | ConvertTo-Json -Depth 5
+~~~
+
+Используйте `GuestVolume.Drive` для дальнейшего `LoadCycle`. Первую загрузку выполняйте одним циклом и сохраните вывод. При ошибке сценария тома сохраните оставшийся VHDX и сведения о присоединении для разбора.
+
 | Испытание | Что сохранить |
 | --- | --- |
 | `fltmc filters`, `fltmc volumes`, `fltmc load FortressAudit`, `fltmc attach FortressAudit X:`, `fltmc instances -f FortressAudit`, `fltmc unload FortressAudit` | Вывод и коды завершения. Поменяйте X: на выделенный гостевой том. Подтвердите 20 полных циклов загрузки и выгрузки, включая циклы при активном I/O и открытом порте. |
