@@ -1,9 +1,13 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('PrepareInf', 'InspectVm', 'Checkpoint', 'SignLab', 'Stage', 'LoadCycle', 'Remove')][string]$Action,
+    [Parameter(Mandatory)]
+    [ValidateSet('PrepareInf', 'InspectVm', 'InspectSigning', 'Checkpoint', 'PrepareSignLab', 'SignLab', 'Stage', 'LoadCycle', 'Remove')]
+    [string]$Action,
     [string]$Package,
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$AssignedAltitude,
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$LabAltitude,
+    [ValidatePattern('^C:\\FortressTest\\sign-[0-9a-f]{32}\z')][string]$SigningWorkspace,
+    [ValidatePattern('^[a-f0-9]{64}\z')][string]$CertificateSha256,
     [ValidateSet('Legacy', '24H2')][string]$WindowsLayout = '24H2',
     [ValidatePattern('^oem\d+\.inf$')][string]$PublishedInf,
     [switch]$DedicatedVm,
@@ -45,13 +49,20 @@ if ($Action -eq 'PrepareInf') {
     return
 }
 
+$signingAction = $Action -in @('PrepareSignLab', 'SignLab')
 if ($Action -ne 'InspectVm') {
     if (!$DedicatedVm -or $ExpectedVmId -eq [Guid]::Empty) {
         throw 'Run InspectVm first. Mutations require DedicatedVm and the observed ExpectedVmId.'
     }
     if ($Action -eq 'Checkpoint' -and !$Checkpoint) { throw 'Checkpoint requires a stage 9.3 checkpoint name.' }
-    if ($Action -eq 'SignLab' -and (!$LabAltitude -or $AssignedAltitude -or $WindowsLayout -ne '24H2')) {
-        throw 'SignLab requires a lab altitude and the 24H2 package layout.'
+    if ($signingAction -and (!$LabAltitude -or $AssignedAltitude -or $WindowsLayout -ne '24H2')) {
+        throw 'PrepareSignLab and SignLab require a lab altitude and the 24H2 package layout.'
+    }
+    if ($Action -eq 'SignLab' -and (!$SigningWorkspace -or !$CertificateSha256)) {
+        throw 'Run PrepareSignLab, approve its public certificate inside the guest, then supply SigningWorkspace and CertificateSha256.'
+    }
+    if ($Action -eq 'PrepareSignLab' -and ($SigningWorkspace -or $CertificateSha256)) {
+        throw 'PrepareSignLab always creates a fresh guest workspace and key.'
     }
     if ($Action -eq 'Stage' -and !$Package) { throw 'Stage requires the local signed package directory.' }
     if ($Action -eq 'LoadCycle' -and (!$TestVolume -or !$PublishedInf)) {
@@ -85,9 +96,9 @@ if ($Action -in @('Stage', 'LoadCycle') -and 'FORTRESS-9.3-Before-Driver' -notin
     throw 'Create the authorized pre-driver checkpoint before staging the driver.'
 }
 $secureBoot = (Get-VMFirmware -VM $machine).SecureBoot.ToString()
-if ($Action -eq 'SignLab' -and ($secureBoot -ne 'Off' -or
+if ($signingAction -and ($secureBoot -ne 'Off' -or
     'FORTRESS-9.3-Before-Signing' -notin $checkpoints.Name)) {
-    throw 'SignLab requires the pre-signing checkpoint and the separately approved lab firmware state.'
+        throw 'Preparing and signing a lab package requires the pre-signing checkpoint and the approved lab firmware state.'
 }
 $credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter the guest credentials for FORTRESS-WIN.'
 if (!$credential) { throw 'Guest credential prompt was cancelled.' }
@@ -95,6 +106,14 @@ if (!$credential) { throw 'Guest credential prompt was cancelled.' }
 # Bind to the verified VM ID. There is deliberately no local or network fallback.
 $session = New-PSSession -VMId $vmId -Credential $credential
 try {
+    if ($Action -eq 'InspectSigning') {
+        $diagnostic = Join-Path $PSScriptRoot 'fortress-minifilter-sign-diagnostics.ps1'
+        [pscustomobject]@{
+            VmId = $vmId
+            Guest = Invoke-Command -Session $session -FilePath $diagnostic -ArgumentList $env:COMPUTERNAME
+        }
+        return
+    }
     $guest = Invoke-Command -Session $session -ArgumentList $env:COMPUTERNAME -ScriptBlock {
         param($HostComputerName)
         $ErrorActionPreference = 'Stop'
@@ -191,7 +210,7 @@ try {
         }
         return
     }
-    if ($Action -eq 'SignLab') {
+    if ($signingAction) {
         if ($guest.LoadedFilters -match "\s+$([regex]::Escape($LabAltitude))\s+\d+\s*$") {
             throw 'The chosen lab altitude is in use by a loaded filter in the guest.'
         }
@@ -238,17 +257,31 @@ try {
         $verification = & $infVerif /w $files['FortressAudit.inf']
         if ($LASTEXITCODE -ne 0) { throw "InfVerif rejected the guest candidate. $($verification -join ' ')" }
 
-        $guestDirectory = New-GuestWorkspace $session 'sign-'
+        $guestDirectory = $SigningWorkspace
+        $prepareCertificate = $Action -eq 'PrepareSignLab'
+        if ($prepareCertificate) {
+            $guestDirectory = New-GuestWorkspace $session 'sign-'
+        }
         $expected = @{}
         foreach ($name in $files.Keys) {
             $expected[$name] = (Get-FileHash -LiteralPath $files[$name] -Algorithm SHA256).Hash
-            Copy-Item -LiteralPath $files[$name] -Destination $guestDirectory -ToSession $session
+            if ($prepareCertificate) {
+                Copy-Item -LiteralPath $files[$name] -Destination $guestDirectory -ToSession $session
+            }
         }
         $signer = Join-Path $PSScriptRoot 'fortress-minifilter-sign-guest.ps1'
-        $signed = Invoke-Command -Session $session -FilePath $signer -ArgumentList $guestDirectory,$expected,$env:COMPUTERNAME
+        $signed = Invoke-Command -Session $session -FilePath $signer -ArgumentList (
+            $guestDirectory, $expected, $env:COMPUTERNAME, $prepareCertificate, $CertificateSha256)
+        if ($prepareCertificate) {
+            $signed | Select-Object @{Name='VmId'; Expression={$vmId}}, GuestWorkspace, PublicCertificatePath,
+                CertificateThumbprint, CertificateSha256, Expires
+            return
+        }
+        $packagePattern = '^' + [regex]::Escape($guestDirectory) + '\\package-[0-9a-f]{32}\z'
+        if ($signed.GuestPackage -notmatch $packagePattern) { throw 'Unexpected signed package path in the guest.' }
         $output = (New-Item -Path (Join-Path $local 'signed') -ItemType Directory).FullName
         foreach ($name in @('FortressAudit.inf', 'FortressAudit.sys', 'FortressAudit.cat')) {
-            $remote = Join-Path (Join-Path $guestDirectory 'package') $name
+            $remote = Join-Path $signed.GuestPackage $name
             Copy-Item -LiteralPath $remote -Destination $output -FromSession $session
             if ((Get-FileHash -LiteralPath (Join-Path $output $name) -Algorithm SHA256).Hash -ne $signed.Hashes[$name]) {
                 throw "The returned signed file did not match $name."

@@ -37,23 +37,100 @@ Set-Location C:\MyWorkP\Fortress
 
 3. Сверьте `Guest.BitLocker` и список томов в свежем отчёте. Перед согласованным изменением Secure Boot гостя должна быть именованная точка `Before-Signing`. При активном BitLocker согласуйте отдельно порядок доступа к гостевой системе и ключу восстановления. Лабораторному пакету с тестовым сертификатом нужен TESTSIGNING и перезапуск гостя. Текущая политика Secure Boot требует отдельного согласия на её временное изменение в VM. Скрипт подписи не меняет параметры прошивки, BCD или VBS. [Тестовый режим Windows](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)
 4. Для Windows 11 24H2 и новее используйте схему `24H2`. Её проверили через `InfVerif /w`, а `Inf2Cat /os:10_GE_X64` создал неподписанный CAT без ошибок и предупреждений. Схема `Legacy` прошла `InfVerif /u`; текущий режим `/w` отклоняет штатное для старых Windows размещение `Instances` вне `Parameters`. Подготовьте подписанную копию с выбранным altitude. После встраивания подписи в SYS сформируйте CAT заново.
-5. После разрешённой настройки TESTSIGNING и загрузки гостя создайте подписанный пакет. `SignLab` проверяет хеши отдельных файлов Microsoft SDK и WDK, проверяет конфликт altitude с загруженными фильтрами, копирует только необходимые инструменты и пакет в подтверждённую VM. В госте создаётся неэкспортируемый тестовый ключ на 14 дней и импортируется его открытый сертификат в хранилища доверия гостя. Сначала подписывается SYS, затем строится и подписывается каталог. Проверяются обе подписи и членство INF и SYS в CAT. На хост возвращаются только три файла пакета и их хеши. [Тестовая подпись](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages) · [Проверка](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
+5. После разрешённой настройки TESTSIGNING [подготовьте сертификат и подпишите пакет](#тестовый-сертификат-и-подписание).
+6. После подготовки пакета создайте отдельный NTFS-том и контрольную точку `Before-Driver`. Затем выполните Stage. Скрипт проверяет подписанный каталог и SHA‑256 файлов в госте до PnPUtil.
 
    ~~~powershell
-   $preSigning = & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Before-Signing @target
-   # After the approved guest boot change and restart:
-   $signed = & .\scripts\fortress-minifilter-lab.ps1 -Action SignLab -LabAltitude 385321 @target
-   $signed | ConvertTo-Json -Depth 6
-   ~~~
-
-   Используйте `385321` как стендовое значение только после проверки конфликта. В полученном списке работающих фильтров оно отсутствует. Окончательное выделение altitude для выпуска проходит отдельно.
-
-6. После подготовки пакета создайте контрольную точку `Before-Driver` и выполните Stage. Скрипт проверяет подписанный каталог и SHA‑256 файлов в госте до PnPUtil.
-
-   ~~~powershell
-   & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Before-Driver @target
+   $boot = @{ ExpectedVmId = [guid]$baseline.VmId; ExpectedBaselineId = [guid]$baseline.CheckpointId }
+   $fixture = & .\scripts\fortress-minifilter-test-volume.ps1 @boot
+   $checkpoint = & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Before-Driver @target
    & .\scripts\fortress-minifilter-lab.ps1 -Action Stage -Package $signed.Package @target
    ~~~
+
+   После успешного Stage введите опубликованное имя `oemNN.inf` из вывода PnPUtil. Один цикл проверяет загрузку, присоединение к тестовому тому и выгрузку.
+
+   ~~~powershell
+   $publishedInf = Read-Host 'Published INF for FortressAudit (oemNN.inf)'
+   $firstLoad = & .\scripts\fortress-minifilter-lab.ps1 -Action LoadCycle -PublishedInf $publishedInf `
+       -TestVolume $fixture.GuestVolume.Drive -Cycles 1 @target
+   $firstLoad | ConvertTo-Json -Depth 8 |
+       Set-Content -Encoding UTF8 -LiteralPath .\.fortress-test\fortress-win-first-load.json
+   ~~~
+
+### Тестовый сертификат и подписание
+
+При исходном вызове `SignLab` гостевой `Import-Certificate` вернул `0x80070005`. Сценарий к этому моменту прошёл проверку активного членства в Administrators. Номер строки в хостовом скрипте указывает на удалённый вызов. Имя хранилища и подробности отказа в записи ошибки отсутствуют. `InspectSigning` фиксирует токен PowerShell Direct, результат открытия обоих хранилищ на чтение и запись, ACL соответствующих ключей реестра и отпечатки сертификатов стенда. Открытие хранилища проверяет доступ к нему. Успешное открытие само по себе не подтверждает возможность добавить конкретный сертификат. [Расположение хранилищ Windows](https://learn.microsoft.com/en-us/windows/win32/seccrypto/system-store-locations)
+
+В административном Windows PowerShell на хосте из корня проекта выполните команды. `InspectSigning` не пишет в реестр и хранилища. Отчёт показывает, сохранился ли публичный файл и присутствует ли связанный сертификат в каждом из трёх хранилищ. Существующие сертификаты и рабочие каталоги остаются на месте для разбора ошибки.
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$baseline = Get-Content -Raw -LiteralPath .\.fortress-test\fortress-win-baseline.json | ConvertFrom-Json
+$target = @{ DedicatedVm = $true; ExpectedVmId = [guid]$baseline.VmId }
+$diag = & .\scripts\fortress-minifilter-lab.ps1 -Action InspectSigning @target
+$diag | ConvertTo-Json -Depth 8 |
+    Set-Content -Encoding UTF8 -LiteralPath .\.fortress-test\fortress-win-signing-diagnostics.json
+$plan = & .\scripts\fortress-minifilter-lab.ps1 -Action PrepareSignLab -LabAltitude 385321 @target
+$plan | ConvertTo-Json -Depth 6 |
+    Set-Content -Encoding UTF8 -LiteralPath .\.fortress-test\fortress-win-signing-plan.json
+$plan | Format-List GuestWorkspace, PublicCertificatePath, CertificateThumbprint, CertificateSha256, Expires
+~~~
+
+`PrepareSignLab` проверяет конфликт стендового altitude с загруженными фильтрами и SHA‑256 входных файлов, затем создаёт ключ на 14 дней в `Cert:\CurrentUser\My` гостевой учётной записи. Закрытый ключ неэкспортируемый. При повторной попытке подписи используйте сохранённый план. Новый `PrepareSignLab` создаст другой ключ.
+
+Откройте **Windows PowerShell от имени администратора внутри FORTRESS-WIN через VMConnect**. Введите значения `PublicCertificatePath` и `CertificateSha256` из плана. Команды проверяют гостя и файл, затем добавляют публичный сертификат в хранилища компьютера гостя `Root` и `TrustedPublisher`. При отказе сохраните вывод с именем хранилища и остановитесь перед `SignLab`. [Установка тестового сертификата](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer) · [Certutil](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/certutil)
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$system = Get-CimInstance Win32_ComputerSystem
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($env:COMPUTERNAME -cne 'FORTRESS-WIN' -or
+    $system.Manufacturer -ne 'Microsoft Corporation' -or $system.Model -ne 'Virtual Machine' -or
+    !$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run only in an elevated VMConnect console in FORTRESS-WIN.'
+}
+if (Confirm-SecureBootUEFI) { throw 'The approved guest test configuration is required.' }
+$cer = Read-Host 'PublicCertificatePath'
+$sha256 = Read-Host 'CertificateSha256'
+if ($cer -notmatch '^C:\\FortressTest\\sign-[0-9a-f]{32}\\FortressAudit-Lab\.cer\z' -or
+    $sha256 -notmatch '^[a-f0-9]{64}\z') { throw 'Invalid signing plan.' }
+$file = Get-Item -LiteralPath $cer -Force
+$workspace = $file.Directory
+foreach ($item in @($file, $workspace, $workspace.Parent)) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected redirected lab path.' }
+}
+if ($file.PSIsContainer -or (Get-FileHash -LiteralPath $cer -Algorithm SHA256).Hash -ne $sha256 -or
+    [Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($cer) -ne 'Cert') {
+    throw 'The file does not match the public certificate in the signing plan.'
+}
+$public = [Security.Cryptography.X509Certificates.X509Certificate2]::new($cer)
+try {
+    if ($public.Subject -cne 'CN=FortressAudit Lab') { throw 'Unexpected certificate subject.' }
+    $thumb = $public.Thumbprint
+} finally { $public.Dispose() }
+foreach ($store in 'Root', 'TrustedPublisher') {
+    $certPath = "Cert:\LocalMachine\$store\$thumb"
+    if (!(Test-Path -LiteralPath $certPath)) {
+        certutil.exe -addstore $store $cer
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $certPath)) {
+            throw "Could not import $thumb into Cert:\LocalMachine\$store. Certutil exit code: $LASTEXITCODE."
+        }
+    }
+    Get-Item -LiteralPath $certPath | Select-Object @{Name='Store'; Expression={$store}}, Thumbprint
+}
+~~~
+
+Вернитесь в административное окно Windows PowerShell на хосте. Используйте ту же гостевую учётную запись, что и при создании ключа. `SignLab` повторно сверяет хеши входов, проверяет наличие сертификата в обоих хранилищах гостя, подписывает SYS и генерирует и подписывает новый CAT. На хост возвращаются три проверенных файла и их хеши. Каждая попытка подписи использует новый вложенный каталог с копией исходной пары SYS и INF. [Подпись пакета драйвера](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages) · [Проверка подписи](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
+
+~~~powershell
+$plan = Get-Content -Raw -LiteralPath .\.fortress-test\fortress-win-signing-plan.json | ConvertFrom-Json
+$signed = & .\scripts\fortress-minifilter-lab.ps1 -Action SignLab -LabAltitude 385321 `
+    -SigningWorkspace $plan.GuestWorkspace -CertificateSha256 $plan.CertificateSha256 @target
+$signed | ConvertTo-Json -Depth 8 |
+    Set-Content -Encoding UTF8 -LiteralPath .\.fortress-test\fortress-win-signed-package.json
+~~~
+
+Значение altitude `385321` предназначено для стенда. Окончательное выделение altitude для выпуска проходит отдельно.
 
 ## Драйвер, порт и перезапуски
 
@@ -75,6 +152,29 @@ $preflight | ConvertTo-Json -Depth 8
 
 Результат показывает наличие и читаемость цепочки виртуальных дисков именованной точки и сохранение её Secure Boot. Также фиксируются WinRE, защита C:, типы защитников и состояние Code Integrity. Если C: остаётся зашифрованным, перед дальнейшими командами требуется локально подтвердить доступ к независимому ключу восстановления. При включённой защите, отсутствующем защитнике или недоступном ключе остановитесь. Скрипт не изменяет настройки BitLocker.
 
+Фактический preflight подтвердил читаемость цепочки VHD и включённый WinRE, при этом список защитников C: оказался пуст. На зашифрованном томе подготавливается защитник с паролем восстановления. Оператор делает это в административном PowerShell **внутри FORTRESS-WIN**, открытой через VMConnect. Этот шаг предшествует изменению загрузки.
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$computer = Get-CimInstance Win32_ComputerSystem
+if ($env:COMPUTERNAME -cne 'FORTRESS-WIN' -or
+    $computer.Manufacturer -ne 'Microsoft Corporation' -or $computer.Model -ne 'Virtual Machine') {
+    throw 'Run this only in the FORTRESS-WIN guest.'
+}
+$disk = Get-BitLockerVolume -MountPoint $env:SystemDrive
+if ($disk.ProtectionStatus -ne 'Off' -or $disk.VolumeStatus -ne 'FullyEncrypted') {
+    throw 'BitLocker state changed. Inspect it before continuing.'
+}
+if ($disk.KeyProtector.KeyProtectorType -notcontains 'RecoveryPassword') {
+    $null = Add-BitLockerKeyProtector -MountPoint $env:SystemDrive -RecoveryPasswordProtector
+}
+$disk = Get-BitLockerVolume -MountPoint $env:SystemDrive
+$disk | Select-Object MountPoint, ProtectionStatus, VolumeStatus
+$disk.KeyProtector | Select-Object KeyProtectorType
+~~~
+
+Сохраните пароль восстановления оператору в доступном ему защищённом месте вне VM через окно управления BitLocker. При необходимости посмотреть 48 цифр можно в приватной консоли гостя штатным `manage-bde -protectors -get C: -type RecoveryPassword`. Пароль не включается в отчёты и не передаётся через PowerShell Direct. Убедитесь, что сохранённый пароль можно прочитать и он относится к созданному защитнику. Перед изменением прошивки повторите `Preflight` с `-RecoveryKeyConfirmed` и проверьте `RecoveryPrerequisites`. Точка `Before-Signing`, созданная после подготовки пароля, сохраняет диск с новым защитником. Исходная `Clean-Baseline` относится к состоянию до его добавления. [Добавление защитника](https://learn.microsoft.com/en-us/windows/security/operating-system-security/data-protection/bitlocker/operations-guide?tabs=powershell#add-a-recovery-password-protector) · [Резервное сохранение ключа](https://support.microsoft.com/en-us/windows/security/encryption/back-up-your-bitlocker-recovery-key)
+
 Для согласованной тестовой VM выполняйте следующие действия по одному. После каждой команды с выключением и запуском дождитесь рабочего стола гостя. `FirmwareOff` создаёт и проверяет точку `Before-Signing` перед штатным выключением. `EnableTestSigning` меняет только текущую запись BCD в подтверждённом госте, затем делает штатный цикл выключения и запуска этой VM. После перезапуска `Verify` проверяет флаги реально запущенного ядра, включая действующую проверку Code Integrity. [Secure Boot в Hyper-V](https://learn.microsoft.com/en-us/powershell/module/hyper-v/set-vmfirmware) · [TESTSIGNING](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option) · [Флаги Code Integrity](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
 
 ~~~powershell
@@ -83,6 +183,8 @@ $preflight | ConvertTo-Json -Depth 8
 $verified = & .\scripts\fortress-minifilter-testboot.ps1 -Action Verify @boot
 $verified | ConvertTo-Json -Depth 8
 ~~~
+
+В поле `HostFirmwareSecureBoot` слово `Host` обозначает источник сведений — Hyper-V на SERJ. Значение берётся из `Get-VMFirmware -VM $vm` для проверенной FORTRESS-WIN. Гостевое `SecureBoot` проверяется отдельно. Для полностью зашифрованного диска `RecoveryPrerequisites` учитывает `-RecoveryKeyConfirmed` при каждом запуске. Успешный `Verify` без этого флага подтверждает режим ядра, но оставляет `RecoveryPrerequisites=False`. Для повторной проверки обоих условий можно передать флаг и в `Verify`.
 
 При запросе BitLocker вводите ключ только в консоли гостя. При сбое загрузки остановите последовательность и сохраните журналы. Для восстановления исходного состояния оператор сверяет VM ID и имя точки `Before-Signing`, открывает её в Hyper-V Manager и применяет только после подтверждения, что можно отбросить изменения с момента точки. Для предпочтительного сценария восстановления исходная точка `Clean-Baseline` тоже проверяется по ожидаемому ID. При штатном завершении испытаний возвращаются исходные настройки Secure Boot и BCD и подтверждается загрузка.
 
