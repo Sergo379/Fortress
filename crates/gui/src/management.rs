@@ -1193,6 +1193,23 @@ impl App {
                         .unwrap_or("—"),
                 )
                 .into();
+                let sample = &caps["kernel_audit"]["minifilter_sample"];
+                if !sample.is_null() {
+                    view.detail = format!(
+                        "{}\n{} {}\n{} {} / {} / {}",
+                        view.detail,
+                        p.t("Records in the sample", "Записей в выборке"),
+                        number(sample, "observed_records"),
+                        p.t(
+                            "Capture drops / ring evictions / reader misses",
+                            "Потери при захвате / вытеснено из очереди / пропущено при чтении"
+                        ),
+                        number(sample, "dropped"),
+                        number(sample, "evicted"),
+                        number(sample, "reader_missed"),
+                    )
+                    .into();
+                }
                 view.actions = vec![
                     action(
                         "manage-audit",

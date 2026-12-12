@@ -1,14 +1,22 @@
 #ifndef FORTRESS_AUDIT_H
 #define FORTRESS_AUDIT_H
 
-#define FORTRESS_PORT_NAME L"\\FortressAuditV1"
-#define FORTRESS_WIRE_VERSION 1UL
+#define FORTRESS_PORT_NAME L"\\FortressAuditV2"
+#define FORTRESS_WIRE_VERSION 2UL
 #define FORTRESS_SCOPE_CHARS 512
 #define FORTRESS_HELLO 1UL
 #define FORTRESS_SCOPE 2UL
 #define FORTRESS_COUNTERS 3UL
 #define FORTRESS_CLEAR 4UL
+#define FORTRESS_READ 5UL
 #define FORTRESS_OPERATION_COUNT 6
+#define FORTRESS_RING_CAPACITY 128
+#define FORTRESS_BATCH_CAPACITY 16
+#define FORTRESS_IN_FLIGHT_CAPACITY 64
+
+#define FORTRESS_DESTINATION_UNKNOWN 1UL
+#define FORTRESS_CREATED 2UL
+#define FORTRESS_REPLACED 4UL
 
 typedef struct _FORTRESS_HEADER {
     ULONG Version;
@@ -21,6 +29,7 @@ typedef struct _FORTRESS_SCOPE_MESSAGE {
     ULONG LifetimeSeconds;
     USHORT PathChars;
     WCHAR Path[FORTRESS_SCOPE_CHARS];
+    USHORT Reserved;
 } FORTRESS_SCOPE_MESSAGE;
 
 typedef struct _FORTRESS_AUDIT_COUNTERS {
@@ -28,8 +37,39 @@ typedef struct _FORTRESS_AUDIT_COUNTERS {
     ULONG Bytes;
     ULONG ScopeValid;
     ULONG AuditOnly;
+    ULONGLONG Generation;
+    ULONGLONG LastSequence;
+    ULONGLONG Dropped;
+    ULONGLONG Evicted;
     ULONGLONG Completed[FORTRESS_OPERATION_COUNT];
 } FORTRESS_AUDIT_COUNTERS;
+
+typedef struct _FORTRESS_READ_MESSAGE {
+    FORTRESS_HEADER Header;
+    ULONG Reserved;
+    ULONGLONG Generation;
+    ULONGLONG AfterSequence;
+} FORTRESS_READ_MESSAGE;
+
+typedef struct _FORTRESS_EVENT {
+    ULONGLONG Sequence;
+    ULONGLONG CompletedAt100ns;
+    ULONGLONG RequestorPid;
+    ULONGLONG RequestorCreated100ns;
+    ULONG Operation;
+    ULONG Flags;
+} FORTRESS_EVENT;
+
+typedef struct _FORTRESS_BATCH {
+    ULONG Version;
+    ULONG Bytes;
+    ULONG Count;
+    ULONG Reserved;
+    ULONGLONG Generation;
+    ULONGLONG FirstAvailable;
+    ULONGLONG LastSequence;
+    FORTRESS_EVENT Events[FORTRESS_BATCH_CAPACITY];
+} FORTRESS_BATCH;
 
 enum {
     FortressOpenForWrite,

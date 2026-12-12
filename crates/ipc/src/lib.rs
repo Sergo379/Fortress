@@ -212,6 +212,18 @@ pub struct KernelAuditStatus {
     pub overflow: u64,
     /// Write opens, writes, size changes, renames, disposition changes and moves outside.
     pub minifilter_counts: Option<[u64; 6]>,
+    /// Details from the last bounded Windows sample. Absent in older replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minifilter_sample: Option<MinifilterSample>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MinifilterSample {
+    pub observed_records: u64,
+    pub records_with_requestor: u64,
+    pub dropped: u64,
+    pub evicted: u64,
+    pub reader_missed: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -340,6 +352,27 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_v8_kernel_audit_accepts_an_older_status_without_sample_details() {
+        let status: KernelAuditStatus = serde_json::from_value(serde_json::json!({
+            "directory": null,
+            "state": "sampled",
+            "native_error": null,
+            "opened": 1,
+            "overflow": 0,
+            "minifilter_counts": [1, 0, 0, 0, 0, 0]
+        }))
+        .unwrap();
+        assert_eq!(status.minifilter_counts, Some([1, 0, 0, 0, 0, 0]));
+        assert!(status.minifilter_sample.is_none());
+        assert!(
+            serde_json::to_value(status)
+                .unwrap()
+                .get("minifilter_sample")
+                .is_none()
+        );
+    }
 
     #[test]
     fn status_requires_the_negotiated_protocol_version() {

@@ -11,10 +11,12 @@ use windows_sys::Win32::Storage::InstallableFileSystems::{
 
 use crate::recovery::Directory;
 
-const PORT: &str = r"\FortressAuditV1";
-const VERSION: u32 = 1;
+const PORT: &str = r"\FortressAuditV2";
+const VERSION: u32 = 2;
 const SCOPE_CHARS: usize = 512;
 const COUNT: usize = 6;
+const RING_CAPACITY: u64 = 128;
+const BATCH_CAPACITY: usize = 16;
 
 #[repr(C)]
 struct Header {
@@ -39,7 +41,7 @@ struct Scope {
     lifetime: u32,
     path_chars: u16,
     path: [u16; SCOPE_CHARS],
-    padding: u16,
+    reserved: u16,
 }
 
 #[repr(C)]
@@ -49,7 +51,90 @@ struct Counters {
     bytes: u32,
     scope_valid: u32,
     audit_only: u32,
+    generation: u64,
+    last_sequence: u64,
+    dropped: u64,
+    evicted: u64,
     completed: [u64; COUNT],
+}
+
+#[repr(C)]
+struct ReadRequest {
+    header: Header,
+    reserved: u32,
+    generation: u64,
+    after_sequence: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Event {
+    sequence: u64,
+    completed_at_100ns: u64,
+    requestor_pid: u64,
+    requestor_created_100ns: u64,
+    operation: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Batch {
+    version: u32,
+    bytes: u32,
+    count: u32,
+    reserved: u32,
+    generation: u64,
+    first_available: u64,
+    last_sequence: u64,
+    events: [Event; BATCH_CAPACITY],
+}
+
+impl Batch {
+    fn validate(&self, request: &ReadRequest, minimum_sequence: u64) -> io::Result<&[Event]> {
+        if self.version != VERSION
+            || self.bytes as usize != size_of::<Self>()
+            || self.reserved != 0
+            || self.generation != request.generation
+            || self.last_sequence < minimum_sequence.max(request.after_sequence)
+            || self.last_sequence == u64::MAX
+            || self.first_available != self.last_sequence.saturating_sub(RING_CAPACITY) + 1
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let first = (request.after_sequence + 1).max(self.first_available);
+        let count = (self.last_sequence + 1 - first).min(BATCH_CAPACITY as u64);
+        if u64::from(self.count) != count {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let events = &self.events[..self.count as usize];
+        for (index, event) in events.iter().enumerate() {
+            let valid_flags = match event.operation {
+                0 => matches!(event.flags, 0 | 2 | 4),
+                3 => matches!(event.flags, 0 | 1),
+                1 | 2 | 4 | 5 => event.flags == 0,
+                _ => false,
+            };
+            if !valid_flags
+                || event.sequence != first + index as u64
+                || (event.requestor_pid == 0) != (event.requestor_created_100ns == 0)
+                || (index > 0 && event.completed_at_100ns < events[index - 1].completed_at_100ns)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[derive(Debug)]
+pub struct AuditSample {
+    pub completed: [u64; COUNT],
+    pub observed_records: u64,
+    pub records_with_requestor: u64,
+    pub dropped: u64,
+    pub evicted: u64,
+    pub reader_missed: u64,
 }
 
 fn result(status: i32) -> io::Result<()> {
@@ -85,17 +170,84 @@ fn read(port: &OwnedHandle) -> io::Result<Counters> {
         || response.version != VERSION
         || response.audit_only != 1
         || response.scope_valid > 1
+        || (response.scope_valid == 1 && response.generation == 0)
+        || response.last_sequence == u64::MAX
+        || response.evicted != response.last_sequence.saturating_sub(RING_CAPACITY)
+        || response
+            .completed
+            .iter()
+            .try_fold(0_u64, |sum, count| sum.checked_add(*count))
+            != Some(response.last_sequence)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(response)
 }
 
+fn read_batch(port: &OwnedHandle, request: &ReadRequest) -> io::Result<Batch> {
+    let mut response = Batch::default();
+    let mut returned = 0;
+    // SAFETY: the initialized, fixed-size C buffers live through this synchronous call.
+    result(unsafe {
+        FilterSendMessage(
+            port.as_raw_handle(),
+            (request as *const ReadRequest).cast(),
+            request.header.bytes,
+            (&raw mut response).cast(),
+            size_of::<Batch>() as u32,
+            &mut returned,
+        )
+    })?;
+    if returned as usize != size_of::<Batch>() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(response)
+}
+
+fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
+    let mut sample = AuditSample {
+        completed: snapshot.completed,
+        observed_records: 0,
+        records_with_requestor: 0,
+        dropped: snapshot.dropped,
+        evicted: snapshot.evicted,
+        reader_missed: 0,
+    };
+    let mut request = ReadRequest {
+        header: Header::new::<ReadRequest>(5),
+        reserved: 0,
+        generation: snapshot.generation,
+        after_sequence: snapshot.evicted,
+    };
+    let mut minimum_sequence = snapshot.last_sequence;
+    for _ in 0..RING_CAPACITY / BATCH_CAPACITY as u64 {
+        if request.after_sequence >= snapshot.last_sequence {
+            break;
+        }
+        let batch = read_batch(port, &request)?;
+        for event in batch.validate(&request, minimum_sequence)? {
+            if event.sequence > snapshot.last_sequence {
+                break;
+            }
+            sample.observed_records += 1;
+            sample.records_with_requestor += u64::from(event.requestor_pid != 0);
+        }
+        minimum_sequence = batch.last_sequence;
+        request.after_sequence = (request.after_sequence + u64::from(batch.count))
+            .max(batch.first_available - 1 + u64::from(batch.count));
+    }
+    sample.reader_missed = snapshot.last_sequence - snapshot.evicted - sample.observed_records;
+    Ok(sample)
+}
+
 /// Fortress calls this synchronous operation in a deadline-bounded child process.
-pub fn sample(root: &Path) -> io::Result<[u64; COUNT]> {
+pub fn sample(root: &Path) -> io::Result<AuditSample> {
     crate::vault::ensure_local(root)?;
     let directory = Directory::open(root)?;
     let name = directory.nt_name()?;
+    if name.len() >= SCOPE_CHARS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let port_name: Vec<_> = PORT.encode_utf16().chain([0]).collect();
     let hello = Header::new::<Header>(1);
     let mut port = null_mut();
@@ -115,13 +267,12 @@ pub fn sample(root: &Path) -> io::Result<[u64; COUNT]> {
     }
     // SAFETY: a successful connection transferred ownership of this port handle.
     let port = unsafe { OwnedHandle::from_raw_handle(port) };
-    let before = read(&port)?;
     let mut scope = Scope {
         header: Header::new::<Scope>(2),
         lifetime: 3,
         path_chars: name.len() as u16,
         path: [0; SCOPE_CHARS],
-        padding: 0,
+        reserved: 0,
     };
     scope.path[..name.len()].copy_from_slice(&name);
     let mut returned = 0;
@@ -136,18 +287,15 @@ pub fn sample(root: &Path) -> io::Result<[u64; COUNT]> {
             &mut returned,
         )
     })?;
+    if returned != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     std::thread::sleep(Duration::from_millis(600));
     let after = read(&port)?;
     if after.scope_valid != 1 {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let mut counts = [0; COUNT];
-    for (index, value) in counts.iter_mut().enumerate() {
-        *value = after.completed[index]
-            .checked_sub(before.completed[index])
-            .ok_or(io::ErrorKind::InvalidData)?;
-    }
-    Ok(counts)
+    collect(&port, after)
 }
 
 #[cfg(test)]
@@ -159,10 +307,46 @@ mod tests {
         assert_eq!(size_of::<Header>(), 12);
         assert_eq!(size_of::<Scope>(), 1044);
         assert_eq!(std::mem::offset_of!(Scope, path), 18);
-        assert_eq!(size_of::<Counters>(), 64);
+        assert_eq!(size_of::<Counters>(), 96);
+        assert_eq!(size_of::<ReadRequest>(), 32);
+        assert_eq!(size_of::<Event>(), 40);
+        assert_eq!(size_of::<Batch>(), 680);
         assert_eq!(
             result(0x80070002_u32 as i32).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn batch_validation_accounts_for_eviction_and_requires_consistent_records() {
+        let request = ReadRequest {
+            header: Header::new::<ReadRequest>(5),
+            reserved: 0,
+            generation: 4,
+            after_sequence: 1,
+        };
+        let mut batch = Batch {
+            version: VERSION,
+            bytes: size_of::<Batch>() as u32,
+            count: BATCH_CAPACITY as u32,
+            generation: 4,
+            first_available: 3,
+            last_sequence: 130,
+            ..Batch::default()
+        };
+        for (index, event) in batch.events.iter_mut().enumerate() {
+            event.sequence = 3 + index as u64;
+        }
+        assert_eq!(batch.validate(&request, 129).unwrap().len(), BATCH_CAPACITY);
+        batch.events[0].requestor_pid = 123;
+        assert!(batch.validate(&request, 129).is_err());
+        batch.events[0].requestor_created_100ns = 1;
+        batch.events[1].flags = 1;
+        assert!(batch.validate(&request, 129).is_err());
+        batch.events[1].operation = 3;
+        assert!(batch.validate(&request, 131).is_err());
+        assert!(batch.validate(&request, 130).is_ok());
+        batch.events[1].sequence += 1;
+        assert!(batch.validate(&request, 130).is_err());
     }
 }

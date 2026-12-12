@@ -1,8 +1,71 @@
 #include <windows.h>
 #include <fltuser.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <wchar.h>
 #include "fortress_audit.h"
+
+_Static_assert(sizeof(FORTRESS_HEADER) == 12, "header ABI");
+_Static_assert(sizeof(FORTRESS_SCOPE_MESSAGE) == 1044, "scope ABI");
+_Static_assert(offsetof(FORTRESS_SCOPE_MESSAGE, Path) == 18, "scope path offset");
+_Static_assert(sizeof(FORTRESS_AUDIT_COUNTERS) == 96, "counters ABI");
+_Static_assert(sizeof(FORTRESS_READ_MESSAGE) == 32, "read ABI");
+_Static_assert(sizeof(FORTRESS_EVENT) == 40, "event ABI");
+_Static_assert(sizeof(FORTRESS_BATCH) == 680, "batch ABI");
+
+static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
+{
+    FORTRESS_READ_MESSAGE request = {
+        {FORTRESS_WIRE_VERSION, FORTRESS_READ, sizeof(FORTRESS_READ_MESSAGE)},
+        0, counters->Generation, counters->Evicted
+    };
+    ULONGLONG observed = 0;
+    ULONGLONG previous = counters->LastSequence;
+    unsigned page;
+    for (page = 0; page < FORTRESS_RING_CAPACITY / FORTRESS_BATCH_CAPACITY &&
+                   request.AfterSequence < counters->LastSequence; ++page) {
+        FORTRESS_BATCH batch = {0};
+        DWORD received = 0;
+        ULONGLONG first;
+        ULONG index;
+        HRESULT status = FilterSendMessage(port, &request, (DWORD)sizeof(request),
+                                          &batch, (DWORD)sizeof(batch), &received);
+        if (FAILED(status)) {
+            return status;
+        }
+        if (received != sizeof(batch) || batch.Bytes != sizeof(batch) ||
+            batch.Version != FORTRESS_WIRE_VERSION || batch.Reserved != 0 ||
+            batch.Generation != counters->Generation || batch.LastSequence < previous ||
+            batch.LastSequence == MAXULONGLONG || batch.Count > FORTRESS_BATCH_CAPACITY ||
+            batch.FirstAvailable != (batch.LastSequence > FORTRESS_RING_CAPACITY
+                ? batch.LastSequence - FORTRESS_RING_CAPACITY + 1 : 1)) {
+            return E_UNEXPECTED;
+        }
+        first = max(request.AfterSequence + 1, batch.FirstAvailable);
+        if (batch.Count != min(batch.LastSequence + 1 - first, FORTRESS_BATCH_CAPACITY)) {
+            return E_UNEXPECTED;
+        }
+        for (index = 0; index < batch.Count; ++index) {
+            const FORTRESS_EVENT *event = &batch.Events[index];
+            if (event->Sequence != first + index || event->Operation >= FORTRESS_OPERATION_COUNT ||
+                (event->RequestorPid == 0) != (event->RequestorCreated100ns == 0)) {
+                return E_UNEXPECTED;
+            }
+            if (event->Sequence <= counters->LastSequence) {
+                ++observed;
+                wprintf(L"sequence=%llu time_100ns=%llu operation=%lu flags=%lu requestor=%llu created_100ns=%llu\n",
+                        event->Sequence, event->CompletedAt100ns, event->Operation, event->Flags,
+                        event->RequestorPid, event->RequestorCreated100ns);
+            }
+        }
+        request.AfterSequence = first + batch.Count - 1;
+        previous = batch.LastSequence;
+    }
+    wprintf(L"generation=%llu last=%llu observed=%llu dropped=%llu evicted=%llu reader_missed=%llu\n",
+            counters->Generation, counters->LastSequence, observed, counters->Dropped,
+            counters->Evicted, counters->LastSequence - counters->Evicted - observed);
+    return S_OK;
+}
 
 int wmain(int argc, wchar_t **argv)
 {
@@ -27,7 +90,7 @@ int wmain(int argc, wchar_t **argv)
     scope.Header.Version = FORTRESS_WIRE_VERSION;
     scope.Header.Command = FORTRESS_SCOPE;
     scope.Header.Bytes = sizeof(scope);
-    scope.LifetimeSeconds = 30;
+    scope.LifetimeSeconds = 45;
     scope.PathChars = (USHORT)length;
     memcpy(scope.Path, argv[1], length * sizeof(WCHAR));
     result = FilterSendMessage(port, &scope, sizeof(scope), NULL, 0, &received);
@@ -36,14 +99,23 @@ int wmain(int argc, wchar_t **argv)
         Sleep(30000);
         result = FilterSendMessage(port, &query, sizeof(query), &counters, sizeof(counters), &received);
     }
-    CloseHandle(port);
     if (FAILED(result) || received != sizeof(counters) || counters.Bytes != sizeof(counters) ||
-        counters.Version != FORTRESS_WIRE_VERSION || counters.AuditOnly != 1) {
+        counters.Version != FORTRESS_WIRE_VERSION || counters.AuditOnly != 1 ||
+        counters.ScopeValid != 1 || counters.Generation == 0 ||
+        counters.Evicted != (counters.LastSequence > FORTRESS_RING_CAPACITY
+            ? counters.LastSequence - FORTRESS_RING_CAPACITY : 0)) {
+        CloseHandle(port);
         fwprintf(stderr, L"FilterSendMessage or protocol check failed HRESULT=0x%08lx\n", (ULONG)result);
         return 1;
     }
     for (index = 0; index < FORTRESS_OPERATION_COUNT; ++index) {
         wprintf(L"operation=%u completed=%llu\n", index, counters.Completed[index]);
+    }
+    result = PrintSample(port, &counters);
+    CloseHandle(port);
+    if (FAILED(result)) {
+        fwprintf(stderr, L"Sample read failed HRESULT=0x%08lx\n", (ULONG)result);
+        return 1;
     }
     return 0;
 }

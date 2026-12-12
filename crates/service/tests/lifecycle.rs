@@ -772,6 +772,8 @@ fn unavailable_minifilter_does_not_stop_monitoring_or_grant_enforcement() {
         };
         assert!(!caps.kernel_backend_connected && !caps.automatic_recovery);
         assert!(caps.preventive_operations.is_empty());
+        assert!(caps.kernel_audit.minifilter_counts.is_none());
+        assert!(caps.kernel_audit.minifilter_sample.is_none());
         (caps.kernel_audit.state == "unavailable").then_some(())
     });
     watching(&client, id);
@@ -786,6 +788,7 @@ fn unavailable_minifilter_does_not_stop_monitoring_or_grant_enforcement() {
         panic!("missing capabilities")
     };
     assert_eq!(caps.kernel_audit.state, "stopped");
+    assert!(caps.kernel_audit.minifilter_sample.is_none());
     service.stop();
 }
 

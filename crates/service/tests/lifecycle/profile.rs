@@ -205,6 +205,17 @@ fn stage92_catalog_profile() {
 #[test]
 #[ignore = "100,000-file local capture and SHA-256 verification of selected and complete restores"]
 fn stage92_full_restore() {
+    full_restore(false);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "100,000-file restore with monitoring active on the dedicated Windows VM"]
+fn stage93_full_restore_while_watching() {
+    full_restore(true);
+}
+
+fn full_restore(watch_destination: bool) {
     use sha2::{Digest, Sha256};
 
     const COUNT: usize = 100_000;
@@ -283,7 +294,9 @@ fn stage92_full_restore() {
     let snapshot = snapshot.unwrap();
     let destination = add(&client, &target, true, Vec::new());
     watching(&client, destination);
-    client.request(Command::Pause { id: destination }).unwrap();
+    if !watch_destination {
+        client.request(Command::Pause { id: destination }).unwrap();
+    }
     let recovery = |cmd| match client.request(Command::Recovery(cmd)).unwrap() {
         Payload::Backup(data) => data,
         reply => panic!("missing recovery result: {reply:?}"),
@@ -369,6 +382,9 @@ fn stage92_full_restore() {
             } as u64;
             assert_eq!(plan["job"]["planned_files"], expected_count, "{plan}");
             assert!(target.join(label).read_dir().is_err());
+            if watch_destination {
+                watching(&client, destination);
+            }
             recovery(RecoveryCommand::Start { plan: job });
             let mut previous_step = 0;
             let mut retries = 0;
@@ -399,6 +415,13 @@ fn stage92_full_restore() {
                 };
                 let restored = result["job"]["restored_files"].as_u64().unwrap();
                 if restored / 10_000 > previous_step {
+                    if watch_destination {
+                        let monitor = details(&client, destination).summary.state;
+                        assert_ne!(monitor, MonitoringState::Paused);
+                        println!(
+                            "STAGE93_DESTINATION label={label} files={restored} monitor={monitor:?}"
+                        );
+                    }
                     println!("STAGE92_RESTORE label={label} files={restored}");
                     previous_step = restored / 10_000;
                 }
@@ -450,6 +473,9 @@ fn stage92_full_restore() {
         details(&client, origin).summary.state,
         MonitoringState::Watching
     );
+    if watch_destination {
+        watching(&client, destination);
+    }
     service.stop();
     stage9_vault_check(&fixture.root);
 }
@@ -529,29 +555,50 @@ fn stage92_native_rescan() {
     let saved = closed_snapshot(&client, origin);
     let destination = add(&client, &target, true, Vec::new());
     watching(&client, origin);
-    thread::scope(|scope| {
-        for worker in 0..4 {
-            let source = &source;
-            scope.spawn(move || {
-                for number in 0..650 {
-                    let path =
-                        source.join(format!("burst-{worker}-{number:04}-{}", "x".repeat(60)));
-                    fs::write(&path, b"transient fixture").unwrap();
-                    fs::remove_file(path).unwrap();
-                }
-            });
-        }
-        fs::write(source.join("document.txt"), changed).unwrap();
-        fs::write(source.join("remaining.txt"), b"present at convergence").unwrap();
-    });
-    let status = until(Duration::from_secs(45), || {
+    for round in 0..3 {
+        thread::scope(|scope| {
+            for worker in 0..8 {
+                let source = &source;
+                scope.spawn(move || {
+                    let suffix = "x".repeat(160);
+                    for number in 0..800 {
+                        let path = source.join(format!("burst-{worker}-{number:04}-{suffix}"));
+                        fs::write(&path, b"transient fixture").unwrap();
+                        fs::remove_file(path).unwrap();
+                    }
+                });
+            }
+        });
         let status = details(&client, origin);
-        (status.summary.state == MonitoringState::Watching
+        println!(
+            "STAGE92_BURST round={} state={:?} native_gaps={} dropped={}",
+            round + 1,
+            status.summary.state,
+            status.counters.native_gaps,
+            status.counters.dropped
+        );
+        if status.counters.native_gaps + status.counters.dropped > 0 {
+            break;
+        }
+    }
+    fs::write(source.join("document.txt"), changed).unwrap();
+    fs::write(source.join("remaining.txt"), b"present at convergence").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let status = loop {
+        let status = details(&client, origin);
+        if status.summary.state == MonitoringState::Watching
             && status.indexed_entries == 2
             && status.counters.rescans > 0
-            && status.counters.native_gaps + status.counters.dropped > 0)
-            .then_some(status)
-    });
+            && status.counters.native_gaps + status.counters.dropped > 0
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watch did not converge: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(35));
+    };
     println!(
         "STAGE92_RESCAN {}",
         serde_json::to_string(&status.counters).unwrap()

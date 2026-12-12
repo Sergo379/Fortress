@@ -4,6 +4,8 @@ use std::sync::Mutex;
 
 use fortress_core::DirectoryId;
 use fortress_ipc::KernelAuditStatus;
+#[cfg(windows)]
+use fortress_ipc::MinifilterSample;
 
 use crate::settings::Settings;
 use crate::{Journal, Stop};
@@ -46,8 +48,12 @@ impl KernelAudit {
     }
 
     pub fn cancel_scope(&self, directory: DirectoryId) {
-        if self.status().directory == Some(directory) {
-            self.live.lock().expect("kernel audit state").state = "stopped".to_owned();
+        let mut state = self.live.lock().expect("kernel audit state");
+        if state.directory == Some(directory) {
+            state.state = "stopped".to_owned();
+            state.minifilter_counts = None;
+            state.minifilter_sample = None;
+            drop(state);
             self.stop.signal();
         }
     }
@@ -79,6 +85,13 @@ impl KernelAudit {
         }
         state.state = "unavailable".to_owned();
         state.native_error = native;
+        #[cfg(windows)]
+        {
+            state.opened = 0;
+            state.overflow = 0;
+            state.minifilter_counts = None;
+            state.minifilter_sample = None;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -108,7 +121,7 @@ impl KernelAudit {
         use std::time::Duration;
         while !self.stop.wait(Some(Duration::ZERO))? {
             match self.sample(root) {
-                Ok(Some(counts)) => {
+                Ok(Some((counts, sample))) => {
                     let mut state = self.live.lock().expect("kernel audit state");
                     if state.state == "stopped" {
                         return Ok(());
@@ -119,7 +132,15 @@ impl KernelAudit {
                     state.state = "sampled".to_owned();
                     state.native_error = None;
                     state.opened = counts[0];
+                    state.overflow = sample
+                        .dropped
+                        .saturating_add(sample.evicted)
+                        .saturating_add(sample.reader_missed);
+                    if state.overflow > 0 {
+                        journal.write("WARN", "KERNEL_AUDIT_SAMPLE_GAP", state.directory, None);
+                    }
                     state.minifilter_counts = Some(counts);
+                    state.minifilter_sample = Some(sample);
                 }
                 Ok(None) => return Ok(()),
                 Err(error) => self.unavailable(&error, journal),
@@ -132,7 +153,7 @@ impl KernelAudit {
     }
 
     #[cfg(windows)]
-    fn sample(&self, root: &Path) -> io::Result<Option<[u64; 6]>> {
+    fn sample(&self, root: &Path) -> io::Result<Option<([u64; 6], MinifilterSample)>> {
         use std::io::Read;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -180,7 +201,7 @@ impl KernelAudit {
         }
         let result: ProbeResponse = serde_json::from_slice(&reply)?;
         match result {
-            ProbeResponse::Counts(counts) => Ok(Some(counts)),
+            ProbeResponse::Sample { counts, details } => Ok(Some((counts, details))),
             ProbeResponse::Unavailable(Some(code)) => Err(io::Error::from_raw_os_error(code)),
             ProbeResponse::Unavailable(None) => {
                 Err(io::Error::other("minifilter protocol unavailable"))
@@ -192,14 +213,26 @@ impl KernelAudit {
 #[cfg(windows)]
 #[derive(serde::Serialize, serde::Deserialize)]
 enum ProbeResponse {
-    Counts([u64; 6]),
+    Sample {
+        counts: [u64; 6],
+        details: MinifilterSample,
+    },
     Unavailable(Option<i32>),
 }
 
 #[cfg(windows)]
 pub fn child_sample(root: &Path) -> io::Result<()> {
     let response = match fortress_platform_windows::minifilter::sample(root) {
-        Ok(counts) => ProbeResponse::Counts(counts),
+        Ok(sample) => ProbeResponse::Sample {
+            counts: sample.completed,
+            details: MinifilterSample {
+                observed_records: sample.observed_records,
+                records_with_requestor: sample.records_with_requestor,
+                dropped: sample.dropped,
+                evicted: sample.evicted,
+                reader_missed: sample.reader_missed,
+            },
+        },
         Err(error) => ProbeResponse::Unavailable(error.raw_os_error()),
     };
     serde_json::to_writer(io::stdout().lock(), &response)?;

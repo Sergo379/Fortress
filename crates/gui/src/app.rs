@@ -1461,6 +1461,13 @@ impl App {
                     "Запрошенный адаптер ядра недоступен. Обычный мониторинг продолжается.",
                 )
                 .into();
+        } else if self.caps["kernel_audit"]["state"] == "sampled" {
+            screen.hero_body = p
+                .t(
+                    "Windows kernel audit uses short samples. Standard monitoring continues.",
+                    "Ядерный аудит Windows работает короткими выборками. Обычный мониторинг продолжается.",
+                )
+                .into();
         }
         screen.rows = rows;
         Ok(())

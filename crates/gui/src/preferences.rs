@@ -166,7 +166,7 @@ impl Preferences {
             "recovery" => ("Recovery", "Восстановление"),
             "disabled" => ("Off", "Выключено"),
             "observing" => ("Observing", "Наблюдает"),
-            "sampled" => ("Sample received", "Выборка получена"),
+            "sampled" => ("Periodic kernel sample", "Периодическая выборка ядра"),
             _ => ("—", "—"),
         };
         self.t(en, ru)
@@ -356,6 +356,10 @@ impl Preferences {
             "BACKUP_JOB_FINISHED" => ("Backup finished", "Резервирование завершено"),
             "RECOVERY_JOB_FINISHED" => ("Recovery finished", "Восстановление завершено"),
             "KERNEL_AUDIT_UNAVAILABLE" => ("Kernel adapter unavailable", "Адаптер ядра недоступен"),
+            "KERNEL_AUDIT_SAMPLE_GAP" => (
+                "Kernel sample lost records",
+                "В выборке ядра потеряны записи",
+            ),
             "RISK_INTENSITY" => ("Activity intensity", "Интенсивность активности"),
             "RISK_AFFECTED_SHARE" => ("Share of files affected", "Доля затронутых файлов"),
             "RISK_OPERATION_IMPACT" => ("Operation impact", "Влияние операций"),
