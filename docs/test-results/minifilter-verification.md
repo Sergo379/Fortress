@@ -1,6 +1,6 @@
 # Нативная приёмка FortressAudit
 
-На контрольной точке 9.3 хостовый `Get-VM -Name FORTRESS-WIN` вернул отказ и вне файловой песочницы. Владелец подтвердил PowerShell Direct из административного Windows PowerShell на SERJ под гостевой учётной записью `FORTRESS-WIN\FortressTest`. Повтор из текущего токена Codex снова получил отказ. Гостевая инвентаризация и испытания выполняются из административного окна оператора.
+Хостовый `Get-VM -Name FORTRESS-WIN` вернул отказ токену Codex и вне файловой песочницы. Оператор успешно провёл инвентаризацию через PowerShell Direct из административного PowerShell на SERJ. Гость запущен на Windows 11 Pro x64 26H2, сборка 26300.10251. На момент инвентаризации включён Secure Boot, VBS и HVCI не активны, записи TESTSIGNING нет. Гостевые испытания выполняются из административного окна оператора. [Сведения о выпуске](https://learn.microsoft.com/en-us/windows/release-health/windows11-release-information?trk=article-ssr-frontend-pulse-little-text-block)
 
 Сборка в Visual Studio 2026 с WDK 10.0.28000.3231, SDK 10.0.28000.0 и MSVC 14.53.36930 прошла в Debug и Release. Скрипт PowerShell 7 загружает подписанный WDK и официальные импорты и Spectre-библиотеки Visual Studio в `target\wdk-nuget`. Проверяет SHA‑256 трёх архивов, создаёт локальную копию VC targets и задаёт её только этому MSBuild. MSB8020 и MSB8040 устранены в этом режиме. Режим `-Analyze` запускает анализ C в обеих конфигурациях.
 
@@ -30,21 +30,29 @@ Set-Location C:\MyWorkP\Fortress
 2. До системных изменений сохраните чистую контрольную точку. Имя будет проверено скриптом. Дополнительные точки создавайте перед изменением режима подписи, первым драйверным испытанием, Verifier и проверкой автозапуска. Повторно проверяйте ID перед изменениями после разрыва сеанса. [Контрольные точки Hyper-V](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/checkpoints)
 
    ~~~powershell
-   $vm = Get-VM -Id $inventory.VmId
-   if ($vm.Name -cne 'FORTRESS-WIN' -or $vm.Generation -ne 2) { throw 'Wrong VM' }
-   Checkpoint-VM -VM $vm -SnapshotName 'FORTRESS-9.3-Clean-Baseline'
-   Get-VMSnapshot -VM $vm
+   $target = @{ DedicatedVm = $true; ExpectedVmId = $inventory.VmId }
+   $baseline = & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Clean-Baseline @target
+   $baseline | ConvertTo-Json -Depth 8
    ~~~
 
-3. Запишите фактические редакцию, номер и канал Windows 11, архитектуру AMD64, FltMgr, Secure Boot, VBS/HVCI, действующий статус тестовой подписи, vCPU, RAM и размер синтетического диска. Для варианта Insider добавьте обязательный повтор на поддерживаемом стабильном выпуске. Изменения Secure Boot, VBS/HVCI, сертификатов гостя и TESTSIGNING требуют согласования. Для тестового пакета воспользуйтесь одобренным маршрутом подписи SHA‑256. Закрытый ключ остаётся вне проекта и гостевой рабочей копии. Подписывать SYS следует до создания CAT, затем подписывается CAT. Проверьте подпись CAT, подписанный SYS и членство INF и SYS в CAT. [Тестовая подпись](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing) · [Проверка](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
+3. Сверьте `Guest.BitLocker` и список томов в свежем отчёте. Перед согласованным изменением Secure Boot гостя должна быть именованная точка `Before-Signing`. При активном BitLocker согласуйте отдельно порядок доступа к гостевой системе и ключу восстановления. Лабораторному пакету с тестовым сертификатом нужен TESTSIGNING и перезапуск гостя. Текущая политика Secure Boot требует отдельного согласия на её временное изменение в VM. Скрипт подписи не меняет параметры прошивки, BCD или VBS. [Тестовый режим Windows](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)
 4. Для Windows 11 24H2 и новее используйте схему `24H2`. Её проверили через `InfVerif /w`, а `Inf2Cat /os:10_GE_X64` создал неподписанный CAT без ошибок и предупреждений. Схема `Legacy` прошла `InfVerif /u`; текущий режим `/w` отклоняет штатное для старых Windows размещение `Instances` вне `Parameters`. Подготовьте подписанную копию с выбранным altitude. После встраивания подписи в SYS сформируйте CAT заново.
-5. После подготовки пакета и проверки выбранного altitude создайте вторую контрольную точку и выполните Stage. Скрипт проверяет подписанный каталог и SHA‑256 всех трёх файлов в госте до PnPUtil.
+5. После разрешённой настройки TESTSIGNING и загрузки гостя создайте подписанный пакет. `SignLab` проверяет хеши отдельных файлов Microsoft SDK и WDK, проверяет конфликт altitude с загруженными фильтрами, копирует только необходимые инструменты и пакет в подтверждённую VM. В госте создаётся неэкспортируемый тестовый ключ на 14 дней и импортируется его открытый сертификат в хранилища доверия гостя. Сначала подписывается SYS, затем строится и подписывается каталог. Проверяются обе подписи и членство INF и SYS в CAT. На хост возвращаются только три файла пакета и их хеши. [Тестовая подпись](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages) · [Проверка](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
 
    ~~~powershell
-   Checkpoint-VM -VM $vm -SnapshotName 'FORTRESS-9.3-Before-Driver'
-   Get-VMSnapshot -VM $vm
-   & .\scripts\fortress-minifilter-lab.ps1 -Action Stage -DedicatedVm `
-       -ExpectedVmId $inventory.VmId -Package '<каталог подписанного пакета>'
+   $preSigning = & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Before-Signing @target
+   # After the approved guest boot change and restart:
+   $signed = & .\scripts\fortress-minifilter-lab.ps1 -Action SignLab -LabAltitude 385321 @target
+   $signed | ConvertTo-Json -Depth 6
+   ~~~
+
+   Используйте `385321` как стендовое значение только после проверки конфликта. В полученном списке работающих фильтров оно отсутствует. Окончательное выделение altitude для выпуска проходит отдельно.
+
+6. После подготовки пакета создайте контрольную точку `Before-Driver` и выполните Stage. Скрипт проверяет подписанный каталог и SHA‑256 файлов в госте до PnPUtil.
+
+   ~~~powershell
+   & .\scripts\fortress-minifilter-lab.ps1 -Action Checkpoint -Checkpoint Before-Driver @target
+   & .\scripts\fortress-minifilter-lab.ps1 -Action Stage -Package $signed.Package @target
    ~~~
 
 ## Драйвер, порт и перезапуски
