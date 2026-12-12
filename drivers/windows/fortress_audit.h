@@ -1,8 +1,8 @@
 #ifndef FORTRESS_AUDIT_H
 #define FORTRESS_AUDIT_H
 
-#define FORTRESS_PORT_NAME L"\\FortressAuditV2"
-#define FORTRESS_WIRE_VERSION 2UL
+#define FORTRESS_PORT_NAME L"\\FortressAuditV3"
+#define FORTRESS_WIRE_VERSION 3UL
 #define FORTRESS_SCOPE_CHARS 512
 #define FORTRESS_HELLO 1UL
 #define FORTRESS_SCOPE 2UL
@@ -51,6 +51,11 @@ typedef struct _FORTRESS_READ_MESSAGE {
     ULONGLONG AfterSequence;
 } FORTRESS_READ_MESSAGE;
 
+typedef struct _FORTRESS_FILE_TOKEN {
+    ULONGLONG VolumeSerial;
+    UCHAR FileId[16];
+} FORTRESS_FILE_TOKEN;
+
 typedef struct _FORTRESS_EVENT {
     ULONGLONG Sequence;
     ULONGLONG CompletedAt100ns;
@@ -58,6 +63,7 @@ typedef struct _FORTRESS_EVENT {
     ULONGLONG RequestorCreated100ns;
     ULONG Operation;
     ULONG Flags;
+    FORTRESS_FILE_TOKEN File;
 } FORTRESS_EVENT;
 
 typedef struct _FORTRESS_BATCH {

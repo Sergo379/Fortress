@@ -221,6 +221,8 @@ pub struct KernelAuditStatus {
 pub struct MinifilterSample {
     pub observed_records: u64,
     pub records_with_requestor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub records_with_file_id: Option<u64>,
     pub dropped: u64,
     pub evicted: u64,
     pub reader_missed: u64,
@@ -372,6 +374,17 @@ mod tests {
                 .get("minifilter_sample")
                 .is_none()
         );
+
+        let older_sample: MinifilterSample = serde_json::from_value(serde_json::json!({
+            "observed_records": 3,
+            "records_with_requestor": 3,
+            "dropped": 0,
+            "evicted": 0,
+            "reader_missed": 0
+        }))
+        .unwrap();
+        assert_eq!(older_sample.observed_records, 3);
+        assert!(older_sample.records_with_file_id.is_none());
     }
 
     #[test]

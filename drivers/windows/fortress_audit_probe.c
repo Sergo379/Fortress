@@ -10,8 +10,9 @@ _Static_assert(sizeof(FORTRESS_SCOPE_MESSAGE) == 1044, "scope ABI");
 _Static_assert(offsetof(FORTRESS_SCOPE_MESSAGE, Path) == 18, "scope path offset");
 _Static_assert(sizeof(FORTRESS_AUDIT_COUNTERS) == 96, "counters ABI");
 _Static_assert(sizeof(FORTRESS_READ_MESSAGE) == 32, "read ABI");
-_Static_assert(sizeof(FORTRESS_EVENT) == 40, "event ABI");
-_Static_assert(sizeof(FORTRESS_BATCH) == 680, "batch ABI");
+_Static_assert(sizeof(FORTRESS_EVENT) == 64, "event ABI");
+_Static_assert(offsetof(FORTRESS_EVENT, File) == 40, "event file token offset");
+_Static_assert(sizeof(FORTRESS_BATCH) == 1064, "batch ABI");
 
 static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
 {
@@ -47,15 +48,23 @@ static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
         }
         for (index = 0; index < batch.Count; ++index) {
             const FORTRESS_EVENT *event = &batch.Events[index];
+            static const UCHAR emptyId[16] = {0};
             if (event->Sequence != first + index || event->Operation >= FORTRESS_OPERATION_COUNT ||
-                (event->RequestorPid == 0) != (event->RequestorCreated100ns == 0)) {
+                (event->RequestorPid == 0) != (event->RequestorCreated100ns == 0) ||
+                (event->File.VolumeSerial == 0) !=
+                    (memcmp(event->File.FileId, emptyId, sizeof(emptyId)) == 0)) {
                 return E_UNEXPECTED;
             }
             if (event->Sequence <= counters->LastSequence) {
+                size_t byte;
                 ++observed;
-                wprintf(L"sequence=%llu time_100ns=%llu operation=%lu flags=%lu requestor=%llu created_100ns=%llu\n",
+                wprintf(L"sequence=%llu time_100ns=%llu operation=%lu flags=%lu requestor=%llu created_100ns=%llu volume=%016llx file_id=",
                         event->Sequence, event->CompletedAt100ns, event->Operation, event->Flags,
-                        event->RequestorPid, event->RequestorCreated100ns);
+                        event->RequestorPid, event->RequestorCreated100ns, event->File.VolumeSerial);
+                for (byte = 0; byte < sizeof(event->File.FileId); ++byte) {
+                    wprintf(L"%02x", (unsigned int)event->File.FileId[byte]);
+                }
+                wprintf(L"\n");
             }
         }
         request.AfterSequence = first + batch.Count - 1;

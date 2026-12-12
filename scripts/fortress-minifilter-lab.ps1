@@ -1,13 +1,15 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('PrepareInf', 'InspectVm', 'Stage', 'Remove')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('PrepareInf', 'InspectVm', 'Stage', 'LoadCycle', 'Remove')][string]$Action,
     [string]$Package,
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$AssignedAltitude,
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$LabAltitude,
     [ValidateSet('Legacy', '24H2')][string]$WindowsLayout = '24H2',
     [ValidatePattern('^oem\d+\.inf$')][string]$PublishedInf,
     [switch]$DedicatedVm,
-    [guid]$ExpectedVmId
+    [guid]$ExpectedVmId,
+    [ValidatePattern('^[D-Z]:$')][string]$TestVolume,
+    [ValidateRange(1, 20)][int]$Cycles = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,10 +19,11 @@ if ($Action -eq 'PrepareInf') {
     }
     $directory = Resolve-Path -LiteralPath $Package
     $inputInf = Join-Path $PSScriptRoot '..\drivers\windows\FortressAudit.inf.in'
-    $registry = if ($WindowsLayout -eq '24H2') { 'Fortress.ParametersInstances' } else { 'Fortress.Instances' }
+    $registry = if ($WindowsLayout -eq '24H2') { 'Parameters\Instances' } else { 'Instances' }
+    $features = if ($WindowsLayout -eq '24H2') { 'HKR,"Parameters","SupportedFeatures",0x00010001,3' } else { '' }
     $altitude = if ($LabAltitude) { $LabAltitude } else { $AssignedAltitude }
-    (Get-Content -Raw -LiteralPath $inputInf).Replace('@INSTANCE_REGISTRY@', $registry).Replace(
-        '@ASSIGNED_ALTITUDE@', $altitude) |
+    (Get-Content -Raw -LiteralPath $inputInf).Replace('@INSTANCE_ROOT@', $registry).Replace(
+        '@SUPPORTED_FEATURES@', $features).Replace('@ASSIGNED_ALTITUDE@', $altitude) |
         Set-Content -Encoding ascii -LiteralPath (Join-Path $directory 'FortressAudit.inf')
     if ($LabAltitude) { Write-Warning 'Lab altitude. Verify conflicts on FORTRESS-WIN before attaching.' }
     return
@@ -31,6 +34,9 @@ if ($Action -ne 'InspectVm') {
         throw 'Run InspectVm first. Mutations require DedicatedVm and the observed ExpectedVmId.'
     }
     if ($Action -eq 'Stage' -and !$Package) { throw 'Stage requires the local signed package directory.' }
+    if ($Action -eq 'LoadCycle' -and (!$TestVolume -or !$PublishedInf)) {
+        throw 'LoadCycle requires the guest FORTRESS-LAB volume and the published Fortress INF name.'
+    }
     if ($Action -eq 'Remove' -and !$PublishedInf) { throw 'Remove requires the published Fortress INF name.' }
 }
 
@@ -43,10 +49,10 @@ $checkpoints = @(Get-VMSnapshot -VM $machine)
 if ($Action -ne 'InspectVm' -and 'FORTRESS-9.3-Clean-Baseline' -notin $checkpoints.Name) {
     throw 'Create the authorized clean baseline checkpoint before driver operations.'
 }
-if ($Action -eq 'Stage' -and 'FORTRESS-9.3-Before-Driver' -notin $checkpoints.Name) {
+if ($Action -in @('Stage', 'LoadCycle') -and 'FORTRESS-9.3-Before-Driver' -notin $checkpoints.Name) {
     throw 'Create the authorized pre-driver checkpoint before staging the driver.'
 }
-$credential = Get-Credential -Message 'Enter the guest credentials for FORTRESS-WIN.'
+$credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter the guest credentials for FORTRESS-WIN.'
 if (!$credential) { throw 'Guest credential prompt was cancelled.' }
 
 # Bind to the verified VM ID. There is deliberately no local or network fallback.
@@ -74,6 +80,9 @@ try {
         $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
         $filters = fltmc.exe filters
         if ($LASTEXITCODE -ne 0) { throw 'Could not inventory filters in the guest.' }
+        $bootOptions = bcdedit.exe /enum '{current}'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read the guest boot options.' }
+        $testSigning = @($bootOptions | Where-Object { $_ -match '^\s*testsigning\s+' })
         [pscustomobject]@{
             Name = $env:COMPUTERNAME
             Edition = $os.Caption
@@ -87,6 +96,8 @@ try {
             FreeBytes = (Get-PSDrive C).Free
             VbsStatus = $guard.VirtualizationBasedSecurityStatus
             SecurityServicesRunning = $guard.SecurityServicesRunning
+            TestSigningEntry = $testSigning
+            FortressService = (Get-Service -Name Fortress -ErrorAction SilentlyContinue).Status
             FilterManager = (Get-Service FltMgr).Status.ToString()
             LoadedFilters = $filters
         }
@@ -94,7 +105,8 @@ try {
     if ($Action -eq 'InspectVm') {
         [pscustomobject]@{
             VmId = $machine.Id
-            State = $machine.State
+            Generation = $machine.Generation
+            State = $machine.State.ToString()
             SecureBoot = (Get-VMFirmware -VM $machine).SecureBoot
             Checkpoints = $checkpoints.Name
             Guest = $guest
@@ -137,6 +149,53 @@ try {
             }
             pnputil.exe /add-driver (Join-Path $GuestDirectory 'FortressAudit.inf') /install
             if ($LASTEXITCODE -ne 0) { throw "Guest pnputil returned $LASTEXITCODE." }
+        }
+    } elseif ($Action -eq 'LoadCycle') {
+        Invoke-Command -Session $session -ArgumentList $PublishedInf,$TestVolume,$Cycles -ScriptBlock {
+            param($PublishedInf, $TestVolume, $Cycles)
+            $ErrorActionPreference = 'Stop'
+            $entry = Get-WindowsDriver -Online -Driver $PublishedInf
+            if ($entry.ProviderName -ne 'Fortress' -or [IO.Path]::GetFileName($entry.OriginalFileName) -ne 'FortressAudit.inf') {
+                throw 'The published name does not identify the Fortress audit driver.'
+            }
+            $volume = Get-Volume -DriveLetter $TestVolume[0]
+            if ($volume.DriveType -ne 'Fixed' -or $volume.FileSystem -ne 'NTFS' -or
+                $volume.FileSystemLabel -cne 'FORTRESS-LAB' -or
+                "$($volume.DriveLetter):" -eq $env:SystemDrive) {
+                throw 'Use a dedicated guest NTFS data volume labeled FORTRESS-LAB.'
+            }
+            $filters = fltmc.exe filters
+            if ($LASTEXITCODE -ne 0 -or $filters -match '^\s*FortressAudit\s') {
+                throw 'Stop unless FortressAudit is known to be unloaded.'
+            }
+            for ($cycle = 1; $cycle -le $Cycles; ++$cycle) {
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                $load = fltmc.exe load FortressAudit
+                if ($LASTEXITCODE -ne 0) { throw "Load failed in cycle ${cycle}. $load" }
+                try {
+                    $attach = fltmc.exe attach FortressAudit $TestVolume
+                    if ($LASTEXITCODE -ne 0) { throw "Attach failed in cycle ${cycle}. $attach" }
+                    $instances = fltmc.exe instances -f FortressAudit
+                    if ($LASTEXITCODE -ne 0 -or !$instances) {
+                        throw "Could not enumerate instances in cycle ${cycle}."
+                    }
+                } finally {
+                    $unload = fltmc.exe unload FortressAudit
+                    if ($LASTEXITCODE -ne 0) { throw "Unload failed in cycle ${cycle}. $unload" }
+                }
+                $filters = fltmc.exe filters
+                if ($LASTEXITCODE -ne 0 -or $filters -match '^\s*FortressAudit\s') {
+                    throw "The filter is still present or could not be queried after cycle ${cycle}."
+                }
+                [pscustomobject]@{
+                    Cycle = $cycle
+                    ElapsedMs = $timer.ElapsedMilliseconds
+                    Guest = $env:COMPUTERNAME
+                    TestVolume = $TestVolume
+                    InstanceListing = $instances
+                    Unloaded = $true
+                }
+            }
         }
     } else {
         Invoke-Command -Session $session -ArgumentList $PublishedInf -ScriptBlock {

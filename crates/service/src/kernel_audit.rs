@@ -228,6 +228,7 @@ pub fn child_sample(root: &Path) -> io::Result<()> {
             details: MinifilterSample {
                 observed_records: sample.observed_records,
                 records_with_requestor: sample.records_with_requestor,
+                records_with_file_id: Some(sample.records_with_file_id),
                 dropped: sample.dropped,
                 evicted: sample.evicted,
                 reader_missed: sample.reader_missed,

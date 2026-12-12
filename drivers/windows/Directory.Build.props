@@ -1,0 +1,4 @@
+<Project>
+  <Import Project="$(FortressWdkRoot)\build\native\Microsoft.Windows.WDK.x64.props"
+          Condition="'$(FortressWdkRoot)' != '' and '$(Platform)' == 'x64'" />
+</Project>

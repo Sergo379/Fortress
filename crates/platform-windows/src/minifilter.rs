@@ -11,8 +11,8 @@ use windows_sys::Win32::Storage::InstallableFileSystems::{
 
 use crate::recovery::Directory;
 
-const PORT: &str = r"\FortressAuditV2";
-const VERSION: u32 = 2;
+const PORT: &str = r"\FortressAuditV3";
+const VERSION: u32 = 3;
 const SCOPE_CHARS: usize = 512;
 const COUNT: usize = 6;
 const RING_CAPACITY: u64 = 128;
@@ -75,6 +75,8 @@ struct Event {
     requestor_created_100ns: u64,
     operation: u32,
     flags: u32,
+    volume_serial: u64,
+    file_id: [u8; 16],
 }
 
 #[repr(C)]
@@ -118,6 +120,7 @@ impl Batch {
             if !valid_flags
                 || event.sequence != first + index as u64
                 || (event.requestor_pid == 0) != (event.requestor_created_100ns == 0)
+                || (event.volume_serial == 0) != (event.file_id == [0; 16])
                 || (index > 0 && event.completed_at_100ns < events[index - 1].completed_at_100ns)
             {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -132,6 +135,7 @@ pub struct AuditSample {
     pub completed: [u64; COUNT],
     pub observed_records: u64,
     pub records_with_requestor: u64,
+    pub records_with_file_id: u64,
     pub dropped: u64,
     pub evicted: u64,
     pub reader_missed: u64,
@@ -209,6 +213,7 @@ fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
         completed: snapshot.completed,
         observed_records: 0,
         records_with_requestor: 0,
+        records_with_file_id: 0,
         dropped: snapshot.dropped,
         evicted: snapshot.evicted,
         reader_missed: 0,
@@ -231,6 +236,7 @@ fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
             }
             sample.observed_records += 1;
             sample.records_with_requestor += u64::from(event.requestor_pid != 0);
+            sample.records_with_file_id += u64::from(event.volume_serial != 0);
         }
         minimum_sequence = batch.last_sequence;
         request.after_sequence = (request.after_sequence + u64::from(batch.count))
@@ -309,8 +315,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Scope, path), 18);
         assert_eq!(size_of::<Counters>(), 96);
         assert_eq!(size_of::<ReadRequest>(), 32);
-        assert_eq!(size_of::<Event>(), 40);
-        assert_eq!(size_of::<Batch>(), 680);
+        assert_eq!(size_of::<Event>(), 64);
+        assert_eq!(std::mem::offset_of!(Event, volume_serial), 40);
+        assert_eq!(size_of::<Batch>(), 1064);
         assert_eq!(
             result(0x80070002_u32 as i32).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -345,6 +352,9 @@ mod tests {
         assert!(batch.validate(&request, 129).is_err());
         batch.events[1].operation = 3;
         assert!(batch.validate(&request, 131).is_err());
+        batch.events[1].volume_serial = 7;
+        assert!(batch.validate(&request, 130).is_err());
+        batch.events[1].file_id[0] = 1;
         assert!(batch.validate(&request, 130).is_ok());
         batch.events[1].sequence += 1;
         assert!(batch.validate(&request, 130).is_err());

@@ -32,7 +32,7 @@ pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Remove
 
 ## Windows Minifilter
 
-Экспериментальный пакет v2 собирается и поставляется отдельно. Необходимы подходящие WDK/SDK, назначенный Microsoft altitude, проверка INF/CAT, подпись для поддерживаемого канала Windows и подтверждение реальной загрузки. Сборку службы для стенда и драйвер выбирают с одним ABI. При несовместимом или недоступном порте служба отчитывается о недоступном аудите, обычный наблюдатель продолжает работу. [Проверка пакета и гостя](test-results/minifilter-verification.md)
+Экспериментальный пакет с ABI v3 собирается отдельно от Rust-приложения. Для выпуска нужны назначенный Microsoft altitude, проверка INF/CAT, поддерживаемая подпись и подтверждение реальной загрузки. Сборку службы для стенда и драйвер выбирают с одним ABI. При несовместимом или недоступном порте служба отчитывается о недоступном аудите, обычный наблюдатель продолжает работу. [Проверка пакета и гостя](test-results/minifilter-verification.md)
 
 Minifilter может наблюдать операции I/O через точки регистрации Filter Manager. В поддерживаемых pre-operation callbacks возможен отказ до завершения операции. PID может извлекаться из контекста запроса и отсутствовать при отсутствии связанного потока. Политика при сбое службы, поддержка типов I/O, границы блокировки и стоимость обработки требуют экспериментов в VM. [Pre-operation callbacks](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/writing-preoperation-and-postoperation-callback-routines) · [Идентификатор инициатора](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltgetrequestorprocessid)
 

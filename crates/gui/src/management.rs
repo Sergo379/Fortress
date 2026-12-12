@@ -1209,6 +1209,15 @@ impl App {
                         number(sample, "reader_missed"),
                     )
                     .into();
+                    if let Some(identified) = sample["records_with_file_id"].as_u64() {
+                        view.detail = format!(
+                            "{}\n{} {}",
+                            view.detail,
+                            p.t("Records with a File ID", "Записей с идентификатором файла"),
+                            identified,
+                        )
+                        .into();
+                    }
                 }
                 view.actions = vec![
                     action(

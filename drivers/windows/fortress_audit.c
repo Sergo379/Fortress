@@ -24,6 +24,7 @@ typedef struct _FORTRESS_PENDING {
     ULONGLONG RequestorCreated100ns;
     ULONG Operation;
     ULONG Flags;
+    FORTRESS_FILE_TOKEN File;
     BOOLEAN InUse;
 } FORTRESS_PENDING;
 
@@ -154,10 +155,32 @@ static FORTRESS_PENDING *Reserve(
     return record;
 }
 
+static VOID QueryFileToken(PCFLT_RELATED_OBJECTS Objects, FORTRESS_FILE_TOKEN *Token)
+{
+    static const UCHAR emptyId[16] = {0};
+    FILE_ID_INFORMATION identity = {0};
+    ULONG bytes = 0;
+    /* The file object is borrowed only while FltMgr is processing this
+     * operation. No lock or file-object reference crosses this query. */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || KeAreAllApcsDisabled() ||
+        IoGetTopLevelIrp() != NULL || Objects->FileObject == NULL ||
+        FlagOn(Objects->FileObject->Flags, FO_CLEANUP_COMPLETE)) {
+        return;
+    }
+    if (NT_SUCCESS(FltQueryInformationFile(Objects->Instance, Objects->FileObject,
+                       &identity, sizeof(identity), FileIdInformation, &bytes)) &&
+        bytes >= sizeof(identity) && identity.VolumeSerialNumber != 0 &&
+        RtlCompareMemory(identity.FileId.Identifier, emptyId, sizeof(emptyId)) != sizeof(emptyId)) {
+        Token->VolumeSerial = identity.VolumeSerialNumber;
+        RtlCopyMemory(Token->FileId, identity.FileId.Identifier, sizeof(Token->FileId));
+    }
+}
+
 static FLT_PREOP_CALLBACK_STATUS Pre(
     PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects, PVOID *Context)
 {
     PFLT_FILE_NAME_INFORMATION source = NULL;
+    FORTRESS_PENDING *record;
     PEPROCESS requestor;
     ULONGLONG generation;
     ULONGLONG pid = 0;
@@ -171,7 +194,8 @@ static FLT_PREOP_CALLBACK_STATUS Pre(
     }
     switch (Data->Iopb->MajorFunction) {
     case IRP_MJ_CREATE:
-        if (Data->Iopb->Parameters.Create.SecurityContext == NULL ||
+        if (FlagOn(Data->Iopb->OperationFlags, SL_OPEN_TARGET_DIRECTORY | SL_OPEN_PAGING_FILE) ||
+            Data->Iopb->Parameters.Create.SecurityContext == NULL ||
             !(Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess &
                  (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED))) {
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -222,8 +246,15 @@ static FLT_PREOP_CALLBACK_STATUS Pre(
             pid = 0;
         }
     }
-    *Context = Reserve(generation, operation, flags, pid, created);
-    return *Context != NULL ? FLT_PREOP_SUCCESS_WITH_CALLBACK : FLT_PREOP_SUCCESS_NO_CALLBACK;
+    record = Reserve(generation, operation, flags, pid, created);
+    if (record == NULL) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (operation != FortressOpenForWrite) {
+        QueryFileToken(Objects, &record->File);
+    }
+    *Context = record;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
 }
 
 static FLT_POSTOP_CALLBACK_STATUS Post(
@@ -232,9 +263,12 @@ static FLT_POSTOP_CALLBACK_STATUS Post(
 {
     KIRQL irql;
     FORTRESS_PENDING *record = Context;
-    UNREFERENCED_PARAMETER(Objects);
     if (record == NULL) {
         return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    if (record->Operation == FortressOpenForWrite && !(Flags & FLTFL_POST_OPERATION_DRAINING) &&
+        NT_SUCCESS(Data->IoStatus.Status) && Data->IoStatus.Status != STATUS_REPARSE) {
+        QueryFileToken(Objects, &record->File);
     }
     KeAcquireSpinLock(&TelemetryLock, &irql);
     if (record->Generation == ActiveGeneration) {
@@ -252,6 +286,7 @@ static FLT_POSTOP_CALLBACK_STATUS Post(
             event->RequestorCreated100ns = record->RequestorCreated100ns;
             event->Operation = record->Operation;
             event->Flags = record->Flags;
+            event->File = record->File;
             if (record->Operation == FortressOpenForWrite) {
                 if (Data->IoStatus.Information == FILE_CREATED) {
                     event->Flags |= FORTRESS_CREATED;
