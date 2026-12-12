@@ -7,7 +7,7 @@ param(
     [ValidateSet('Legacy', '24H2')][string]$WindowsLayout = '24H2',
     [ValidatePattern('^oem\d+\.inf$')][string]$PublishedInf,
     [switch]$DedicatedVm,
-    [guid]$ExpectedVmId,
+    [guid]$ExpectedVmId = [guid]::Empty,
     [ValidatePattern('^[D-Z]:$')][string]$TestVolume,
     [ValidateRange(1, 20)][int]$Cycles = 1
 )
@@ -40,10 +40,21 @@ if ($Action -ne 'InspectVm') {
     if ($Action -eq 'Remove' -and !$PublishedInf) { throw 'Remove requires the published Fortress INF name.' }
 }
 
-$machine = Get-VM -Name 'FORTRESS-WIN'
+$machines = @(Get-VM -Name 'FORTRESS-WIN')
+if ($machines.Count -ne 1) {
+    throw 'Expected exactly one FORTRESS-WIN VM on this Hyper-V host.'
+}
+$machine = $machines[0]
 if ($machine.Name -cne 'FORTRESS-WIN' -or $machine.Generation -ne 2 -or
-    $machine.State -ne 'Running' -or ($ExpectedVmId -ne [Guid]::Empty -and $machine.Id -ne $ExpectedVmId)) {
+    $machine.State -ne 'Running') {
     throw 'The running Generation 2 FORTRESS-WIN VM could not be verified.'
+}
+$vmId = [guid]::Empty
+if (![guid]::TryParse([string]$machine.Id, [ref]$vmId) -or $vmId -eq [guid]::Empty) {
+    throw 'Hyper-V did not return a valid FORTRESS-WIN VM ID.'
+}
+if ($ExpectedVmId -ne [guid]::Empty -and $vmId -ne $ExpectedVmId) {
+    throw 'The FORTRESS-WIN VM ID does not match ExpectedVmId.'
 }
 $checkpoints = @(Get-VMSnapshot -VM $machine)
 if ($Action -ne 'InspectVm' -and 'FORTRESS-9.3-Clean-Baseline' -notin $checkpoints.Name) {
@@ -56,7 +67,7 @@ $credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Ent
 if (!$credential) { throw 'Guest credential prompt was cancelled.' }
 
 # Bind to the verified VM ID. There is deliberately no local or network fallback.
-$session = New-PSSession -VMId $machine.Id -Credential $credential
+$session = New-PSSession -VMId $vmId -Credential $credential
 try {
     $guest = Invoke-Command -Session $session -ArgumentList $env:COMPUTERNAME -ScriptBlock {
         param($HostComputerName)
@@ -104,7 +115,7 @@ try {
     }
     if ($Action -eq 'InspectVm') {
         [pscustomobject]@{
-            VmId = $machine.Id
+            VmId = $vmId
             Generation = $machine.Generation
             State = $machine.State.ToString()
             SecureBoot = (Get-VMFirmware -VM $machine).SecureBoot

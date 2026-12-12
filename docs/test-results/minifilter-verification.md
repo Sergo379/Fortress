@@ -20,9 +20,10 @@ Set-Location C:\MyWorkP\Fortress
 1. В Windows PowerShell с правом управления Hyper-V выполните команды ниже на хосте. Сверьте ID, Generation 2, состояние Running, свободное место хоста и существующие контрольные точки. Введите учётные данные гостя в штатном диалоге Windows. При отказе остановите процедуру. [PowerShell Direct](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct)
 
    ~~~powershell
-   Get-VM -Name 'FORTRESS-WIN' | Format-List Name,Id,Generation,State
+   $hostVm = Get-VM -Name 'FORTRESS-WIN' -ErrorAction Stop
+   $hostVm | Format-List Name,Id,Generation,State
    Get-VMSnapshot -VMName 'FORTRESS-WIN'
-   $inventory = & .\scripts\fortress-minifilter-lab.ps1 -Action InspectVm
+   $inventory = & .\scripts\fortress-minifilter-lab.ps1 -Action InspectVm -ExpectedVmId $hostVm.Id
    $inventory | ConvertTo-Json -Depth 6
    ~~~
 
