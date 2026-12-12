@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,13 +6,161 @@ use fortress_core::{DirectoryId, SnapshotId};
 use fortress_ipc::{ConflictPolicy, RestoreRequest, RestoreSource};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Directory, Mark, db, existing, mark, now, sql};
-use crate::backup::objects::{Store, invalid};
+use super::{Directory, Mark, PlanningProgress, db, existing, mark, now, sql};
+use crate::backup::{
+    filesystem::Gate,
+    objects::{Store, invalid},
+};
 use crate::settings::{SavedDirectory, overlaps};
 
 pub const PLAN_MS: i64 = 10 * 60 * 1000;
 const MAX_PLANS: u32 = 8;
 const MAX_SELECTIONS: usize = 64;
+const INLINE_ENTRIES: i64 = 4096;
+
+pub fn needs_worker(conn: &Connection, source: &RestoreSource) -> io::Result<bool> {
+    let RestoreSource::Snapshot { id, .. } = source else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT count(*)>?2 FROM (
+        SELECT 1 FROM snapshot_entries WHERE snapshot_id=?1 LIMIT (?2+1))",
+        params![id.to_string(), INLINE_ENTRIES],
+        |row| row.get(0),
+    )
+    .map_err(sql)
+}
+
+pub fn enqueue(
+    conn: &mut Connection,
+    store: &Store,
+    roots: &[SavedDirectory],
+    state_root: &Path,
+    request: &RestoreRequest,
+) -> io::Result<String> {
+    let RestoreSource::Snapshot { id, paths } = &request.source else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    validate_paths(paths)?;
+    relative(request.subdirectory.as_deref().unwrap_or(""))?;
+    let source = serialized(&request.source)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    ensure_capacity(&tx)?;
+    let origin: String = tx
+        .query_row(
+            "SELECT directory_id FROM snapshots
+        WHERE id=?1 AND state IN ('completed','partial')",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    let directory = request.destination.unwrap_or(
+        origin
+            .parse()
+            .map_err(|_| invalid("snapshot directory ID"))?,
+    );
+    let path = destination(roots, directory, state_root, &store.root)?;
+    let identity = Directory::open(&path)?.identity()?;
+    let rate = rate(&tx, request, directory)?;
+    let job = SnapshotId::new().to_string();
+    tx.execute("INSERT INTO recovery_jobs(id,source,directory_id,base,base_identity,policy,rate,created,state,total_bytes)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'planning',0)", params![job,source,directory.to_string(),
+        path.to_str().ok_or(io::ErrorKind::InvalidInput)?,identity,policy(request.policy),db::integer(rate)?,now()]).map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(job)
+}
+
+fn serialized(source: &RestoreSource) -> io::Result<String> {
+    let value = serde_json::to_string(source).map_err(io::Error::other)?;
+    if value.len() > 8192 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(value)
+}
+
+fn policy(policy: ConflictPolicy) -> &'static str {
+    match policy {
+        ConflictPolicy::Skip => "skip",
+        ConflictPolicy::Rename => "rename",
+        ConflictPolicy::Overwrite => "overwrite",
+        ConflictPolicy::PreserveBoth => "preserve_both",
+        ConflictPolicy::FailOnConflict => "fail_on_conflict",
+    }
+}
+
+fn rate(conn: &Connection, request: &RestoreRequest, directory: DirectoryId) -> io::Result<u64> {
+    let rate = match request.bytes_per_second {
+        Some(rate) => rate,
+        None => db::policy(conn, Some(directory))?.bytes_per_second,
+    };
+    if rate != 0 && rate < 16_384 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(rate)
+}
+
+fn ensure_capacity(conn: &Connection) -> io::Result<()> {
+    expire(conn)?;
+    let active: u32 = conn
+        .query_row(
+            "SELECT count(*) FROM recovery_jobs WHERE state IN
+        ('planning','planned','pending','preparing','in_progress','verifying')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if active >= MAX_PLANS {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
+}
+
+pub(super) fn expire(conn: &Connection) -> io::Result<()> {
+    let timestamp = now();
+    conn.execute(
+        "UPDATE recovery_jobs SET state='expired',finished=?1 WHERE state='planned' AND created<?2",
+        params![timestamp, timestamp - PLAN_MS],
+    )
+    .map_err(sql)?;
+    conn.execute(
+        "DELETE FROM recovery_entries WHERE job IN (SELECT id FROM recovery_jobs
+        WHERE state='expired')",
+        [],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+fn validate_paths(paths: &[String]) -> io::Result<()> {
+    if paths.len() > MAX_SELECTIONS {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for path in paths {
+        if relative(path)?.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Build<'a> {
+    pub id: &'a str,
+    pub gate: &'a Gate,
+    pub progress: &'a PlanningProgress,
+}
+
+fn step(background: Option<Build<'_>>) -> io::Result<()> {
+    if let Some(build) = background {
+        build.gate.check()?;
+        build.progress.step();
+    }
+    Ok(())
+}
 
 pub struct Job {
     pub id: String,
@@ -31,6 +178,40 @@ struct Source {
     modified: i64,
     readonly: bool,
     length: u64,
+}
+
+enum Sources<'a> {
+    Snapshot { id: String, paths: &'a [String] },
+    Single(Source),
+}
+
+impl Sources<'_> {
+    fn visit(
+        self,
+        conn: &Connection,
+        background: Option<Build<'_>>,
+        mut visit: impl FnMut(Source) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Single(source) => visit(source),
+            Self::Snapshot { id, paths } => db::visit_entries(conn, &id, |mut entry| {
+                step(background)?;
+                entry.path = entry.path.replace('\\', "/");
+                if paths.is_empty()
+                    || paths.iter().any(|selected| {
+                        entry.path == *selected
+                            || entry
+                                .path
+                                .strip_prefix(selected)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
+                {
+                    visit(Source::from_entry(entry))?;
+                }
+                Ok(())
+            }),
+        }
+    }
 }
 
 impl Source {
@@ -86,183 +267,206 @@ pub fn plan(
     roots: &[SavedDirectory],
     state_root: &Path,
     request: RestoreRequest,
+    background: Option<Build<'_>>,
 ) -> io::Result<String> {
     let subdirectory = request.subdirectory.as_deref().unwrap_or("");
     relative(subdirectory)?;
-    let (origin, mut sources) = sources(conn, store, &request.source)?;
-    if sources.is_empty() && !subdirectory.is_empty() {
-        sources.push(Source::from_entry(db::Entry {
-            path: String::new(),
-            file: None,
-        }));
-    }
+    let read = conn.transaction().map_err(sql)?;
+    let serialized = serialized(&request.source)?;
+    let (origin, sources) = sources(&read, store, &request.source, background)?;
     let directory = request.destination.unwrap_or(origin);
     let base_path = destination(roots, directory, state_root, &store.root)?;
     let base = Directory::open(&base_path)?;
     let base_identity = base.identity()?;
-    let rate = request
-        .bytes_per_second
-        .unwrap_or(db::policy(conn, Some(directory))?.bytes_per_second);
-    if rate != 0 && rate < 16_384 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let serialized = serde_json::to_string(&request.source).map_err(io::Error::other)?;
-    if serialized.len() > 8192 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let id = SnapshotId::new().to_string();
-    let policy = match request.policy {
-        ConflictPolicy::Skip => "skip",
-        ConflictPolicy::Rename => "rename",
-        ConflictPolicy::Overwrite => "overwrite",
-        ConflictPolicy::PreserveBoth => "preserve_both",
-        ConflictPolicy::FailOnConflict => "fail_on_conflict",
-    };
-    let timestamp = now();
-    conn.execute(
-        "UPDATE recovery_jobs SET state='expired',finished=?1 WHERE state='planned' AND created<?2",
-        params![timestamp, timestamp - PLAN_MS],
+    let rate = rate(&read, &request, directory)?;
+    let id = background.map_or_else(
+        || SnapshotId::new().to_string(),
+        |build| build.id.to_owned(),
+    );
+    let policy = policy(request.policy);
+    read.execute_batch(
+        "CREATE TEMP TABLE plan_destinations(key TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TEMP TABLE plan_items(item INTEGER PRIMARY KEY, source_path TEXT, destination TEXT,
+        version TEXT, object TEXT, expected TEXT, anchor TEXT, anchor_identity TEXT,
+        modified INTEGER, readonly INTEGER, length INTEGER, state TEXT, conflict TEXT);",
     )
     .map_err(sql)?;
-    let mut items = Vec::with_capacity(sources.len());
-    let mut destinations = HashSet::new();
     let mut total = 0_u64;
-    for source in sources {
-        let target = if subdirectory.is_empty() {
-            source.path.clone()
-        } else if source.path.is_empty() {
-            subdirectory.to_owned()
-        } else {
-            format!("{subdirectory}/{}", source.path)
-        };
-        let mut info = inspect(
-            &base,
-            &target,
-            source.object.is_none(),
-            request.policy,
-            &id,
-            &destinations,
-        )?;
-        if !destinations.insert(path_key(&info.target)) {
-            info.state = "conflict";
-            info.conflict = Some("duplicate_destination");
-        }
-        if let Some(object) = &source.object
-            && super::available(conn, object)
-                .and_then(|obj| {
-                    let path = store.path(&obj.id)?;
-                    let stat = std::fs::symlink_metadata(path)?;
-                    if !stat.is_file() || crate::is_link(&stat) || stat.len() != obj.physical {
-                        return Err(invalid("object container metadata"));
-                    }
-                    Ok(())
-                })
-                .is_err()
-        {
-            info.state = "unavailable";
-        }
-        total = total
-            .checked_add(source.length)
-            .ok_or_else(|| invalid("recovery total"))?;
-        items.push((source, info));
-    }
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(sql)?;
-    let active: u32 = tx.query_row("SELECT count(*) FROM recovery_jobs WHERE state IN ('planned','pending','preparing','in_progress','verifying')",
-        [], |row| row.get(0)).map_err(sql)?;
-    if active >= MAX_PLANS {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    tx.execute("INSERT INTO recovery_jobs(id,source,directory_id,base,base_identity,policy,rate,created,state,total_bytes)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'planned',?9)", params![id,serialized,directory.to_string(),
-        base_path.to_str().ok_or(io::ErrorKind::InvalidInput)?,base_identity,policy,db::integer(rate)?,timestamp,
-        db::integer(total)?]).map_err(sql)?;
+    let mut count = 0_i64;
     {
-        let mut write = tx.prepare_cached("INSERT INTO recovery_entries(job,item,source_path,destination,version_id,version_label,
-            object_id,expected,anchor,anchor_identity,modified,readonly,length,state,conflict)
-            VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)").map_err(sql)?;
-        for (index, (source, mut info)) in items.into_iter().enumerate() {
+        let mut destination_exists = read
+            .prepare("SELECT 1 FROM plan_destinations WHERE key=?1")
+            .map_err(sql)?;
+        let mut destination_insert = read
+            .prepare("INSERT OR IGNORE INTO plan_destinations VALUES(?1)")
+            .map_err(sql)?;
+        let mut put = read
+            .prepare("INSERT INTO plan_items VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)")
+            .map_err(sql)?;
+        let mut stage = |source: Source| -> io::Result<()> {
+            let target = if subdirectory.is_empty() {
+                source.path.clone()
+            } else if source.path.is_empty() {
+                subdirectory.to_owned()
+            } else {
+                format!("{subdirectory}/{}", source.path)
+            };
+            let mut info = inspect(
+                &base,
+                &target,
+                source.object.is_none(),
+                request.policy,
+                &id,
+                |key| destination_exists.exists([key]).map_err(sql),
+            )?;
+            if destination_insert
+                .execute([path_key(&info.target)])
+                .map_err(sql)?
+                == 0
+            {
+                info.state = "conflict";
+                info.conflict = Some("duplicate_destination");
+            }
             if let Some(object) = &source.object
-                && info.state == "planned"
-                && super::available(&tx, object).is_err()
+                && super::available(&read, object)
+                    .and_then(|obj| {
+                        let path = store.path(&obj.id)?;
+                        let stat = std::fs::symlink_metadata(path)?;
+                        if !stat.is_file() || crate::is_link(&stat) || stat.len() != obj.physical {
+                            return Err(invalid("object container metadata"));
+                        }
+                        Ok(())
+                    })
+                    .is_err()
             {
                 info.state = "unavailable";
             }
+            total = total
+                .checked_add(source.length)
+                .ok_or_else(|| invalid("recovery total"))?;
             let expected = info
                 .expected
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(io::Error::other)?;
-            write
-                .execute(params![
-                    id,
-                    index as i64,
-                    source.path,
-                    info.target,
-                    source.version,
-                    source.object,
-                    expected,
-                    info.anchor,
-                    info.anchor_identity,
-                    source.modified,
-                    source.readonly,
-                    db::integer(source.length)?,
-                    info.state,
-                    info.conflict
-                ])
+            put.execute(params![
+                count,
+                source.path,
+                info.target,
+                source.version,
+                source.object,
+                expected,
+                info.anchor,
+                info.anchor_identity,
+                source.modified,
+                source.readonly,
+                db::integer(source.length)?,
+                info.state,
+                info.conflict
+            ])
+            .map_err(sql)?;
+            count += 1;
+            Ok(())
+        };
+        sources.visit(&read, background, &mut stage)?;
+        if !subdirectory.is_empty() {
+            // Inspect an empty snapshot's requested destination directory too.
+            let empty = read
+                .query_row("SELECT NOT EXISTS(SELECT 1 FROM plan_items)", [], |row| {
+                    row.get::<_, bool>(0)
+                })
                 .map_err(sql)?;
+            if empty {
+                stage(Source::from_entry(db::Entry {
+                    path: String::new(),
+                    file: None,
+                }))?;
+            }
         }
     }
+    read.commit().map_err(sql)?;
+    #[cfg(test)]
+    crate::inventory::report_workspace("plan", conn);
+    if let Some(build) = background {
+        build.gate.check()?;
+    }
+    let timestamp = now();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    if let RestoreSource::Snapshot { id, .. } = &request.source {
+        let exists = tx
+            .prepare_cached(
+                "SELECT 1 FROM snapshots WHERE id=?1 AND state IN ('completed','partial')",
+            )
+            .map_err(sql)?
+            .exists([id.to_string()])
+            .map_err(sql)?;
+        if !exists {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+    }
+    let base_path = base_path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    if background.is_some() {
+        if tx.execute("UPDATE recovery_jobs SET state='planned',created=?2,total_bytes=?3
+            WHERE id=?1 AND state='planning' AND cancel=0 AND directory_id=?4 AND base=?5 AND base_identity=?6",
+            params![id,timestamp,db::integer(total)?,directory.to_string(),base_path,base_identity]).map_err(sql)? != 1
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    } else {
+        ensure_capacity(&tx)?;
+        tx.execute("INSERT INTO recovery_jobs(id,source,directory_id,base,base_identity,policy,rate,created,state,total_bytes)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'planned',?9)", params![id,serialized,directory.to_string(),
+            base_path,base_identity,policy,db::integer(rate)?,timestamp,db::integer(total)?]).map_err(sql)?;
+    }
+    tx.execute("INSERT INTO recovery_entries(job,item,source_path,destination,version_id,version_label,
+            object_id,expected,anchor,anchor_identity,modified,readonly,length,state,conflict)
+        SELECT ?1,p.item,p.source_path,p.destination,v.id,p.version,o.id,p.expected,p.anchor,
+            p.anchor_identity,p.modified,p.readonly,p.length,
+            CASE WHEN p.state='planned' AND ((p.object IS NOT NULL AND o.state IS NOT 'ready')
+                OR (p.version IS NOT NULL AND v.id IS NULL)) THEN 'unavailable' ELSE p.state END,p.conflict
+        FROM plan_items p LEFT JOIN file_versions v ON v.id=p.version
+        LEFT JOIN storage_objects o ON o.id=p.object ORDER BY p.item", [&id]).map_err(sql)?;
     tx.commit().map_err(sql)?;
+    let _ = conn.execute_batch("DROP TABLE plan_items; DROP TABLE plan_destinations;");
     Ok(id)
 }
 
-fn sources(
+fn sources<'a>(
     conn: &Connection,
     store: &Store,
-    source: &RestoreSource,
-) -> io::Result<(DirectoryId, Vec<Source>)> {
+    source: &'a RestoreSource,
+    background: Option<Build<'_>>,
+) -> io::Result<(DirectoryId, Sources<'a>)> {
     match source {
         RestoreSource::Snapshot { id, paths } => {
-            if paths.len() > MAX_SELECTIONS {
-                return Err(io::ErrorKind::InvalidInput.into());
+            validate_paths(paths)?;
+            let id = id.to_string();
+            if let Some(build) = background {
+                let entries = conn
+                    .query_row(
+                        "SELECT count(*) FROM snapshot_entries WHERE snapshot_id=?1",
+                        [&id],
+                        |row| db::natural(row, 0),
+                    )
+                    .map_err(sql)?;
+                build.progress.begin(entries);
             }
+            let directory = db::read_manifest(conn, &store.keys, &id, |_| step(background))?;
+            let mut find = conn
+                .prepare_cached(
+                    "SELECT 1 FROM snapshot_entries
+                WHERE snapshot_id=?1 AND replace(path,char(92),'/')=?2",
+                )
+                .map_err(sql)?;
             for path in paths {
-                if relative(path)?.is_empty() {
-                    return Err(io::ErrorKind::InvalidInput.into());
+                if !find.exists(params![id, path]).map_err(sql)? {
+                    return Err(io::ErrorKind::NotFound.into());
                 }
             }
-            let id = id.to_string();
-            let raw: String = conn.query_row("SELECT directory_id FROM snapshots WHERE id=?1 AND state IN ('completed','partial')",
-                [&id], |row| row.get(0)).optional().map_err(sql)?.ok_or(io::ErrorKind::NotFound)?;
-            let directory = raw.parse().map_err(|_| invalid("snapshot directory ID"))?;
-            let mut entries = db::load_manifest(conn, &store.keys, &id)?;
-            for entry in &mut entries {
-                entry.path = entry.path.replace('\\', "/");
-            }
-            if paths
-                .iter()
-                .any(|path| !entries.iter().any(|entry| entry.path == *path))
-            {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            let chosen = entries
-                .into_iter()
-                .filter(|entry| {
-                    paths.is_empty()
-                        || paths.iter().any(|selected| {
-                            entry.path == *selected
-                                || entry
-                                    .path
-                                    .strip_prefix(selected)
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                })
-                .map(Source::from_entry)
-                .collect();
-            Ok((directory, chosen))
+            Ok((directory, Sources::Snapshot { id, paths }))
         }
         RestoreSource::Version { id } => {
             let id = id.to_string();
@@ -282,14 +486,14 @@ fn sources(
                 .optional()
                 .map_err(sql)?;
             if let Some(snapshot) = linked {
-                db::load_manifest(conn, &store.keys, &snapshot)?;
+                db::read_manifest(conn, &store.keys, &snapshot, |_| Ok(()))?;
             }
             Ok((
                 value
                     .0
                     .parse()
                     .map_err(|_| invalid("version directory ID"))?,
-                vec![value.1],
+                Sources::Single(value.1),
             ))
         }
         RestoreSource::Original { job, item } => {
@@ -308,7 +512,7 @@ fn sources(
                     .0
                     .parse()
                     .map_err(|_| invalid("original directory ID"))?,
-                vec![original.1],
+                Sources::Single(original.1),
             ))
         }
     }
@@ -320,7 +524,7 @@ fn inspect(
     directory: bool,
     policy: ConflictPolicy,
     id: &str,
-    destinations: &HashSet<String>,
+    mut destination_exists: impl FnMut(String) -> io::Result<bool>,
 ) -> io::Result<Inspection> {
     let components = relative(target)?;
     let (leaf, parents) = components.split_last().ok_or(io::ErrorKind::InvalidInput)?;
@@ -403,7 +607,7 @@ fn inspect(
                     format!("fortress-{id}{suffix}")
                 };
                 let full = format!("{prefix}{alternative}");
-                if !destinations.contains(&path_key(&full))
+                if !destination_exists(path_key(&full))?
                     && matches!(existing(&parent, OsStr::new(&alternative)), Ok(None))
                 {
                     inspection.target = full;
@@ -541,8 +745,9 @@ pub fn load_job(conn: &Connection, id: &str) -> io::Result<Job> {
 }
 
 pub fn next_item(conn: &Connection, id: &str, after: i64) -> io::Result<Option<Item>> {
-    conn.query_row("SELECT item,destination,object_id,expected,prepared,anchor,anchor_identity,modified,readonly,state
-        FROM recovery_entries WHERE job=?1 AND item>?2 ORDER BY item LIMIT 1", params![id,after], |row| {
+    conn.prepare_cached("SELECT item,destination,object_id,expected,prepared,anchor,anchor_identity,modified,readonly,state
+        FROM recovery_entries WHERE job=?1 AND item>?2 ORDER BY item LIMIT 1").map_err(sql)?
+        .query_row(params![id,after], |row| {
         let expected = row.get::<_,Option<String>>(3)?.as_deref().map(serde_json::from_str).transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Item { index:row.get(0)?,destination:row.get(1)?,object:row.get(2)?,expected,prepared:row.get(4)?,

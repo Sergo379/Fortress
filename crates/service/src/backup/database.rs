@@ -50,7 +50,9 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
     db.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048;
-        PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=256;",
+        PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048;
+        PRAGMA temp.max_page_count=262144;
+        PRAGMA wal_autocheckpoint=256;",
     )
     .map_err(sql)?;
     super::browser::register(&db)?;
@@ -113,6 +115,22 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
             .map_err(sql)?;
         if check != "ok" || invalid_fk {
             return Err(invalid("SQLite integrity check failed"));
+        }
+        // The derived index is additive. Older readers continue to open the
+        // catalog and their entry writes maintain it through SQLite triggers.
+        let totals: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE type='table' AND name='recovery_totals')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !totals {
+            let tx = db.transaction().map_err(sql)?;
+            tx.execute_batch(include_str!("recovery-totals.sql"))
+                .map_err(sql)?;
+            tx.commit().map_err(sql)?;
         }
     }
     Ok(db)
@@ -347,7 +365,7 @@ pub fn status(db: &Connection, orphan_names: u64) -> Result<Value> {
     Ok(value)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub struct FileRef {
     pub version: String,
     pub tracked: String,
@@ -379,20 +397,28 @@ pub struct Entry {
     pub file: Option<FileRef>,
 }
 
-pub fn entries(db: &Connection, snapshot: &str) -> Result<Vec<Entry>> {
-    use crate::settings::MAX_TRACKED_ENTRIES;
+pub fn visit_entries(
+    db: &Connection,
+    snapshot: &str,
+    mut visit: impl FnMut(Entry) -> Result<()>,
+) -> Result<()> {
     let mut stmt = db.prepare_cached(
-        "SELECT e.path,v.id,v.tracked_id,f.identity,o.id,o.sha256,o.length,o.physical,o.compression,v.modified_utc_ns,
-                v.change_stamp,v.backed_up_utc_ms,v.readonly
+        "SELECT CASE WHEN length(CAST(e.path AS BLOB)) BETWEEN 1 AND 32768 THEN e.path END,
+                CASE WHEN length(CAST(e.version_id AS BLOB))<=64 THEN e.version_id END,
+                CASE WHEN length(CAST(v.tracked_id AS BLOB))<=64 THEN v.tracked_id END,
+                CASE WHEN length(CAST(f.identity AS BLOB))<=256 THEN f.identity END,
+                CASE WHEN length(CAST(o.id AS BLOB))<=64 THEN o.id END,
+                CASE WHEN length(o.sha256)=32 THEN o.sha256 END,
+                o.length,o.physical,o.compression,v.modified_utc_ns,
+                v.change_stamp,v.backed_up_utc_ms,v.readonly,e.version_id IS NOT NULL
          FROM snapshot_entries e LEFT JOIN file_versions v ON v.id=e.version_id
          LEFT JOIN tracked_files f ON f.id=v.tracked_id LEFT JOIN storage_objects o ON o.id=v.object_id
-         WHERE e.snapshot_id=?1 ORDER BY e.path LIMIT ?2").map_err(sql)?;
+         WHERE e.snapshot_id=?1 ORDER BY e.path").map_err(sql)?;
     let rows = stmt
-        .query_map(params![snapshot, (MAX_TRACKED_ENTRIES + 1) as i64], |row| {
-            let version = row.get::<_, Option<String>>(1)?;
-            let file = if let Some(version) = version {
+        .query_map([snapshot], |row| {
+            let file = if row.get::<_, bool>(13)? {
                 Some(FileRef {
-                    version,
+                    version: row.get(1)?,
                     tracked: row.get(2)?,
                     identity: row.get(3)?,
                     object: row.get(4)?,
@@ -414,43 +440,85 @@ pub fn entries(db: &Connection, snapshot: &str) -> Result<Vec<Entry>> {
             })
         })
         .map_err(sql)?;
-    let mut records = Vec::new();
-    let mut path_bytes = 0;
+    let mut budget = crate::inventory::Budget::default();
     for row in rows {
-        let entry = row.map_err(sql)?;
-        path_bytes += entry.path.len() * 2;
-        if records.len() == MAX_TRACKED_ENTRIES
-            || entry.path.len() > 32_768
-            || path_bytes > super::filesystem::MAX_PATH_BYTES
-        {
-            return Err(invalid("manifest limits"));
-        }
-        records.push(entry);
+        let entry = row.map_err(|error| match error {
+            rusqlite::Error::InvalidColumnType(..) => invalid("manifest entry metadata"),
+            _ => sql(error),
+        })?;
+        budget
+            .add(entry.path.len())
+            .map_err(|_| invalid("manifest limits"))?;
+        visit(entry)?;
     }
-    Ok(records)
+    Ok(())
 }
 
-pub fn manifest(keys: &Keys, id: &str, directory: &str, entries: &[Entry]) -> Result<Vec<u8>> {
-    let mut hash = keys.mac();
-    hash.update(b"snapshot-v1\0");
-    hash.update(id.as_bytes());
-    hash.update(directory.as_bytes());
-    for entry in entries {
+pub struct Manifest(blake3::Hasher);
+
+impl Manifest {
+    pub fn new(keys: &Keys, id: &str, directory: &str) -> Self {
+        let mut hash = keys.mac();
+        hash.update(b"snapshot-v1\0");
+        hash.update(id.as_bytes());
+        hash.update(directory.as_bytes());
+        Self(hash)
+    }
+
+    pub fn add(&mut self, entry: &Entry) -> Result<()> {
         let value = serde_json::to_vec(entry).map_err(io::Error::other)?;
-        hash.update(&(value.len() as u64).to_le_bytes());
-        hash.update(&value);
+        self.0.update(&(value.len() as u64).to_le_bytes());
+        self.0.update(&value);
+        Ok(())
     }
-    Ok(hash.finalize().as_bytes().to_vec())
+
+    pub fn finish(self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
 }
 
-pub fn load_manifest(db: &Connection, keys: &Keys, id: &str) -> Result<Vec<Entry>> {
-    let (directory, saved): (String, Vec<u8>) = db.query_row(
-        "SELECT directory_id,manifest FROM snapshots WHERE id=?1 AND state IN ('completed','partial')",
-        [id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(sql)?;
-    let entries = entries(db, id)?;
-    if manifest(keys, id, &directory, &entries)? != saved {
+// A visitor may stage records privately. Its output must never become visible
+// before this function returns successfully.
+pub fn read_manifest(
+    db: &Connection,
+    keys: &Keys,
+    id: &str,
+    mut visit: impl FnMut(Entry) -> Result<()>,
+) -> Result<DirectoryId> {
+    let mut header = db
+        .prepare_cached(
+            "SELECT directory_id,
+        CASE WHEN length(manifest)=32 THEN manifest END FROM snapshots
+        WHERE id=?1 AND state IN ('completed','partial')",
+        )
+        .map_err(sql)?;
+    // Keep the header cursor open while reading entries so both reads see the
+    // same SQLite snapshot even on an autocommit connection.
+    let mut rows = header.query([id]).map_err(sql)?;
+    let row = rows.next().map_err(sql)?.ok_or(io::ErrorKind::NotFound)?;
+    let directory: String = row.get(0).map_err(sql)?;
+    let saved: Option<Vec<u8>> = row.get(1).map_err(sql)?;
+    let saved = saved.ok_or_else(|| invalid("snapshot manifest authentication"))?;
+    let mut manifest = Manifest::new(keys, id, &directory);
+    visit_entries(db, id, |entry| {
+        manifest.add(&entry)?;
+        visit(entry)
+    })?;
+    if manifest.finish().as_slice() != saved {
         return Err(invalid("snapshot manifest authentication"));
     }
+    directory
+        .parse()
+        .map_err(|_| invalid("snapshot directory ID"))
+}
+
+#[cfg(test)]
+pub fn load_manifest(db: &Connection, keys: &Keys, id: &str) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    read_manifest(db, keys, id, |entry| {
+        entries.push(entry);
+        Ok(())
+    })?;
     Ok(entries)
 }
 

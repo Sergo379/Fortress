@@ -710,9 +710,17 @@ impl Fixture {
     }
 
     fn start_with(&self, allow_owner: bool, args: &[&str]) -> Service {
+        self.start_binary(
+            Path::new(env!("CARGO_BIN_EXE_fortress-service")),
+            allow_owner,
+            args,
+        )
+    }
+
+    fn start_binary(&self, binary: &Path, allow_owner: bool, args: &[&str]) -> Service {
         let output = self.root.join("stdout.log");
         let errors = self.root.join("stderr.log");
-        let mut command = Process::new(env!("CARGO_BIN_EXE_fortress-service"));
+        let mut command = Process::new(binary);
         command
             .args(["run", "--state-dir"])
             .arg(self.root.join("state"))

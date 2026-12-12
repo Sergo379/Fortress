@@ -120,8 +120,7 @@ impl Harness {
 }
 
 #[test]
-fn oversized_catalog_is_rejected_and_another_point_remains_readable() {
-    use crate::settings::MAX_TRACKED_ENTRIES;
+fn unpublished_large_catalog_is_rejected_and_another_point_remains_readable() {
     let mut h = Harness::new();
     disk::write(h.source.join("preserved.txt"), b"original fixture").unwrap();
     h.capture(&BackupPolicy::default(), Changes::default(), Fault::None)
@@ -138,14 +137,58 @@ fn oversized_catalog_is_rejected_and_another_point_remains_readable() {
     h.db.execute(
         "WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<?2)
          INSERT INTO snapshot_entries(snapshot_id,path) SELECT ?1,printf('fixture-%05d',n) FROM rows",
-        rusqlite::params![invalid, (MAX_TRACKED_ENTRIES + 1) as i64],
+        rusqlite::params![invalid, 16_385],
     ).unwrap();
     assert_eq!(
-        db::entries(&h.db, &invalid).unwrap_err().kind(),
+        db::load_manifest(&h.db, &h.store.keys, &invalid)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    h.db.execute(
+        "UPDATE snapshots SET state='completed',manifest=zeroblob(32) WHERE id=?1",
+        [&invalid],
+    )
+    .unwrap();
+    assert_eq!(
+        db::load_manifest(&h.db, &h.store.keys, &invalid)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::InvalidData
     );
+    h.db.execute("DELETE FROM snapshots WHERE id=?1", [&invalid])
+        .unwrap();
     assert_eq!(h.snapshot(), preserved);
     assert_eq!(h.entries()[0].path, "preserved.txt");
+}
+
+#[test]
+fn manifest_detects_a_missing_entry_and_sqlite_rejects_a_duplicate_path() {
+    let mut h = Harness::new();
+    disk::write(h.source.join("first.txt"), b"first").unwrap();
+    disk::write(h.source.join("second.txt"), b"second").unwrap();
+    h.capture(&BackupPolicy::default(), Changes::default(), Fault::None)
+        .1
+        .unwrap();
+    let point = h.snapshot();
+    let repeated =
+        h.db.execute(
+            "INSERT INTO snapshot_entries
+        SELECT * FROM snapshot_entries WHERE snapshot_id=?1 AND path='first.txt'",
+            [&point],
+        )
+        .unwrap_err();
+    assert_eq!(
+        repeated.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
+    h.db.execute(
+        "DELETE FROM snapshot_entries WHERE snapshot_id=?1 AND path='second.txt'",
+        [&point],
+    )
+    .unwrap();
+    let error = db::read_manifest(&h.db, &h.store.keys, &point, |_| Ok(())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
 
 #[test]

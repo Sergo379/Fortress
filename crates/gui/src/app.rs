@@ -871,7 +871,18 @@ impl App {
                 self.info("Recovery queued.", "Восстановление поставлено в очередь.");
             }
             Dialog::CancelJob => {
-                let job = self.restore_job.ok_or_else(invalid)?;
+                let job = self
+                    .restore_job
+                    .or_else(|| {
+                        self.plan
+                            .as_ref()?
+                            .get("job")?
+                            .get("id")?
+                            .as_str()?
+                            .parse()
+                            .ok()
+                    })
+                    .ok_or_else(invalid)?;
                 self.session
                     .request(Command::Recovery(RecoveryCommand::Cancel { job }))?;
             }
@@ -1901,7 +1912,14 @@ fn metric(label: &str, value: String, foot: impl Into<SharedString>) -> Metric {
 fn active_job(state: &str) -> bool {
     matches!(
         state,
-        "running" | "preparing" | "pending" | "verifying" | "in_progress" | "publishing" | "queued"
+        "running"
+            | "planning"
+            | "preparing"
+            | "pending"
+            | "verifying"
+            | "in_progress"
+            | "publishing"
+            | "queued"
     )
 }
 
@@ -1947,7 +1965,16 @@ impl App {
             )
         } else if let Some(plan) = &self.plan {
             let job = text(&plan["job"], "id").parse().map_err(|_| invalid())?;
-            if self.page == 0 {
+            if text(&plan["job"], "state") == "planning" {
+                let latest = self
+                    .session
+                    .data(Command::Recovery(RecoveryCommand::Status {
+                        job,
+                        page: self.page(),
+                    }))?;
+                self.plan = Some(latest.clone());
+                Some(latest)
+            } else if self.page == 0 {
                 Some(plan.clone())
             } else {
                 Some(
@@ -2021,7 +2048,7 @@ impl App {
                 }
             )
             .into();
-            if planned {
+            if planned && text(job, "state") == "planned" {
                 tools.push(action(
                     "prepare",
                     p.t("Change plan", "Изменить план"),
@@ -2044,6 +2071,36 @@ impl App {
                     ));
                 }
                 screen.detail_actions = actions;
+            } else if planned {
+                if text(job, "state") == "planning" {
+                    let steps = &job["planning"];
+                    let done = steps["processed_steps"].as_u64().unwrap_or_default();
+                    let total = steps["total_steps"].as_u64().unwrap_or_default();
+                    screen.progress_label = if total == 0 {
+                        p.state("planning").into()
+                    } else {
+                        format!("{} · {done} / {total}", p.state("planning")).into()
+                    };
+                    screen.progress = if total == 0 {
+                        -1.0
+                    } else {
+                        (done as f32 / total as f32).min(1.0)
+                    };
+                    screen.detail_actions = vec![action(
+                        "cancel-job",
+                        p.t("Cancel plan", "Отменить план"),
+                        false,
+                    )];
+                } else {
+                    if let Some(code) = job["message"].as_str() {
+                        screen.detail = format!("{}\n\n{}", screen.detail, p.error(code)).into();
+                    }
+                    tools.push(action(
+                        "prepare",
+                        p.t("Change plan", "Изменить план"),
+                        false,
+                    ));
+                }
             } else {
                 progress(
                     screen,
@@ -2998,6 +3055,16 @@ mod windows_test {
     #[test]
     #[ignore = "requires a built local service supplied in FORTRESS_GUI_TEST_SERVICE"]
     fn gui_controller_restores_one_file_and_verifies_sha256() {
+        gui_restore(0);
+    }
+
+    #[test]
+    #[ignore = "requires a built local service to exercise GUI polling of a large plan"]
+    fn stage92_gui_controller_prepares_large_plan() {
+        gui_restore(5_000);
+    }
+
+    fn gui_restore(extra_files: usize) {
         let executable = std::env::var_os("FORTRESS_GUI_TEST_SERVICE").unwrap();
         let unique = DirectoryId::new();
         let endpoint = format!("gui-test-{unique}");
@@ -3024,6 +3091,13 @@ mod windows_test {
         let file = source.join("accepted.txt");
         fs::write(&file, original).unwrap();
         fs::write(source.join("other.txt"), b"outside the restore selection").unwrap();
+        for index in 0..extra_files {
+            fs::write(
+                source.join(format!("fixture-{index:06}.txt")),
+                b"deduplicated fixture",
+            )
+            .unwrap();
+        }
 
         let mut app = App::new();
         app.session = Session::isolated(endpoint.clone());
@@ -3062,6 +3136,15 @@ mod windows_test {
         click(&mut app, "restore-selected", "", 0);
         assert!(app.restore_job.is_none());
         app.submit("verified", "", 0).unwrap();
+        if extra_files != 0 {
+            assert_eq!(app.plan.as_ref().unwrap()["job"]["state"], "planning");
+            assert!(!source.join("verified").exists());
+            wait_for(|| {
+                app.present();
+                app.plan.as_ref().unwrap()["job"]["state"] == "planned"
+            });
+            assert!(!source.join("verified").exists());
+        }
         assert_eq!(app.plan.as_ref().unwrap()["job"]["planned_files"], 1);
         click(&mut app, "start", "", 0);
         assert!(app.restore_job.is_none());

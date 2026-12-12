@@ -36,7 +36,26 @@ pub struct Capabilities {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MonitorUpdate {
     File(FileEvent),
-    RescanRequired(DirectoryId),
+    RescanRequired(DirectoryId, MonitorGap),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MonitorGap {
+    KernelOverflow,
+    MalformedBatch,
+    UnpairedRename,
+    WatchTreeChanged,
+}
+
+impl MonitorGap {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::KernelOverflow => "MONITOR_KERNEL_OVERFLOW",
+            Self::MalformedBatch => "MONITOR_MALFORMED_BATCH",
+            Self::UnpairedRename => "MONITOR_UNPAIRED_RENAME",
+            Self::WatchTreeChanged => "MONITOR_WATCH_TREE_CHANGED",
+        }
+    }
 }
 
 pub trait DirectoryMonitor {

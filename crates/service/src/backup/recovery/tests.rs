@@ -52,6 +52,7 @@ fn plan(h: &mut Harness, source: RestoreSource, policy: ConflictPolicy, into: Op
             policy,
             bytes_per_second: None,
         },
+        None,
     )
     .unwrap();
     planner::load_job(&h.db, &plan).unwrap()
@@ -71,6 +72,81 @@ fn execute(h: &Harness, plan: &Job) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn unfinished_background_plan_has_no_entries_and_is_interrupted_on_reopen() {
+    let mut h = Harness::new();
+    fs::write(h.source.join("archived.txt"), b"retained before planning").unwrap();
+    let point = backup(&mut h);
+    let state = h.source.with_file_name("state");
+    let roots = std::slice::from_ref(&h.directory);
+    let request = RestoreRequest {
+        source: restore_source(point, &[]),
+        destination: None,
+        subdirectory: Some("unconfirmed".into()),
+        policy: ConflictPolicy::FailOnConflict,
+        bytes_per_second: None,
+    };
+    let job = planner::enqueue(&mut h.db, &h.store, roots, &state, &request).unwrap();
+    let rejected = Arc::new(AtomicBool::new(true));
+    let gate = Gate::new(Stop::new().unwrap(), 0).cancellable(rejected);
+    let error = planner::plan(
+        &mut h.db,
+        &h.store,
+        roots,
+        &state,
+        request,
+        Some(planner::Build {
+            id: &job,
+            gate: &gate,
+            progress: &PlanningProgress::default(),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(planner::next_item(&h.db, &job, -1).unwrap().is_none());
+    reconcile(&h.db, roots, &h.gate).unwrap();
+    let result = status(&h.db, &job, &Page::default()).unwrap();
+    assert_eq!(result["job"]["state"], "interrupted");
+    assert_eq!(result["job"]["message"], "SERVICE_INTERRUPTED");
+    assert!(!h.source.join("unconfirmed").exists());
+    assert_eq!(h.entries()[0].path, "archived.txt");
+}
+
+#[test]
+fn recovery_totals_backfill_an_old_catalog_and_follow_durable_changes() {
+    let mut h = Harness::new();
+    let bytes = b"fixture payload";
+    fs::write(h.source.join("archived.txt"), bytes).unwrap();
+    let snapshot = backup(&mut h);
+    let ready = plan(
+        &mut h,
+        restore_source(snapshot, &[]),
+        ConflictPolicy::FailOnConflict,
+        Some("output"),
+    );
+    let before = status(&h.db, &ready.id, &Page::default()).unwrap();
+    assert_eq!(before["job"]["planned_files"], 1);
+    assert_eq!(before["job"]["restored_files"], 0);
+    h.db.execute_batch(
+        "DROP TRIGGER recovery_totals_insert; DROP TRIGGER recovery_totals_update;
+        DROP TRIGGER recovery_totals_delete; DROP TABLE recovery_totals;",
+    )
+    .unwrap();
+    h.db = db::open(&h.store.root, true).unwrap();
+    assert_eq!(status(&h.db, &ready.id, &Page::default()).unwrap(), before);
+    execute(&h, &ready).unwrap();
+    let completed = status(&h.db, &ready.id, &Page::default()).unwrap();
+    assert_eq!(completed["job"]["restored_files"], 1);
+    assert_eq!(completed["job"]["processed_entries"], 1);
+    assert_eq!(completed["job"]["published_bytes"], bytes.len() as u64);
+    assert_eq!(completed["job"]["processed_bytes"], bytes.len() as u64);
+    h.db.execute("DELETE FROM recovery_entries WHERE job=?1", [&ready.id])
+        .unwrap();
+    let cleared = status(&h.db, &ready.id, &Page::default()).unwrap();
+    assert_eq!(cleared["job"]["restored_files"], 0);
+    assert_eq!(cleared["job"]["planned_files"], 0);
 }
 
 #[test]

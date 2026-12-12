@@ -17,5 +17,6 @@ pub use events::{
     IncidentId, ObjectKind, RelativePath, RiskLevel,
 };
 pub use platform::{
-    Capabilities, DirectoryMonitor, MonitorUpdate, MonitoringState, PlatformAdapter, ServiceState,
+    Capabilities, DirectoryMonitor, MonitorGap, MonitorUpdate, MonitoringState, PlatformAdapter,
+    ServiceState,
 };

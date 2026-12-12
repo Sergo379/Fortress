@@ -18,6 +18,16 @@ struct TestAccount {
 #[test]
 #[ignore = "requires the isolated SFTP fixture started by scripts/test-sftp-fixture.py"]
 fn remote_sftp_incremental_then_independent_recovery() {
+    sftp_round_trip(0);
+}
+
+#[test]
+#[ignore = "100,000-file loopback SFTP replica with incremental upload and independent recovery"]
+fn stage92_large_sftp_catalog() {
+    sftp_round_trip(99_998);
+}
+
+fn sftp_round_trip(extra: usize) {
     let file = std::env::var_os("FORTRESS_SFTP_TEST_FIXTURE").expect("loopback SFTP fixture path");
     let account: TestAccount = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(account.profile.host, "127.0.0.1");
@@ -37,6 +47,13 @@ fn remote_sftp_incremental_then_independent_recovery() {
     let mut h = Harness::new();
     fs::write(h.source.join("selected.txt"), b"fortress receipt one").unwrap();
     fs::write(h.source.join("neighbour.txt"), b"neighbour unaffected").unwrap();
+    for index in 0..extra {
+        fs::write(
+            h.source.join(format!("f{index:06}.txt")),
+            b"shared remote fixture",
+        )
+        .unwrap();
+    }
     let policy = BackupPolicy::default();
     h.capture(&policy, Changes::default(), Fault::None)
         .1
@@ -54,13 +71,13 @@ fn remote_sftp_incremental_then_independent_recovery() {
     )
     .unwrap();
     let initial_ms = start.elapsed().as_millis();
-    assert_eq!(initial, 2);
+    assert_eq!(initial, if extra == 0 { 2 } else { 3 });
     let original = b"fortress second version";
     fs::write(h.source.join("selected.txt"), original).unwrap();
     h.capture(&policy, Changes::default(), Fault::None)
         .1
         .unwrap();
-    let source = h.snapshot().parse().unwrap();
+    let source: SnapshotId = h.snapshot().parse().unwrap();
     let start = Instant::now();
     let (receipt, delta_bytes, uploaded) = replica::sync(
         &backup,
@@ -135,6 +152,16 @@ fn remote_sftp_incremental_then_independent_recovery() {
     )
     .unwrap();
     let retrieve_ms = before.elapsed().as_millis();
+    let downloaded = crate::backup::database::open(&new_root, false).unwrap();
+    let entries: i64 = downloaded
+        .query_row(
+            "SELECT count(*) FROM snapshot_entries WHERE snapshot_id=?1",
+            [source.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(entries, extra as i64 + 2);
+    drop(downloaded);
     let independent_stop = Stop::new().unwrap();
     let fresh = Backup::open(
         &new_root,
@@ -165,12 +192,10 @@ fn remote_sftp_incremental_then_independent_recovery() {
         panic!("restore plan")
     };
     let job = response["job"]["id"].as_str().unwrap().parse().unwrap();
-    fresh
-        .recovery_command(RecoveryCommand::Start { plan: job }, true, &state)
-        .unwrap();
     let complete = thread::scope(|threads| {
         let thread = threads.spawn(|| fresh.run_recovery(&state, &independent_stop, &journal));
         let end = Instant::now() + Duration::from_secs(15);
+        let mut started = false;
         let completed = loop {
             let response = fresh.recovery_command(
                 RecoveryCommand::Status {
@@ -180,8 +205,15 @@ fn remote_sftp_incremental_then_independent_recovery() {
                 true,
                 &state,
             );
-            if matches!(response,Ok(Payload::Backup(data)) if data["job"]["state"]=="completed") {
-                break true;
+            if let Ok(Payload::Backup(data)) = response {
+                if data["job"]["state"] == "completed" {
+                    break true;
+                }
+                if !started && data["job"]["state"] == "planned" {
+                    started = fresh
+                        .recovery_command(RecoveryCommand::Start { plan: job }, true, &state)
+                        .is_ok();
+                }
             }
             if Instant::now() >= end {
                 break false;
@@ -202,11 +234,22 @@ fn remote_sftp_incremental_then_independent_recovery() {
         b"keep this existing file"
     );
     let objects = artifacts.join("objects");
-    for object in fs::read_dir(objects).unwrap() {
-        fs::write(object.unwrap().path(), b"tampered ciphertext").unwrap();
-    }
+    let catalog = artifacts
+        .join("points")
+        .join(format!("{}.cat", receipt.point));
+    let mut encrypted = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&catalog)
+        .unwrap();
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let offset = encrypted.seek(SeekFrom::End(-1)).unwrap();
+    let mut tail = [0];
+    encrypted.read_exact(&mut tail).unwrap();
+    encrypted.seek(SeekFrom::Start(offset)).unwrap();
+    encrypted.write_all(&[tail[0] ^ 1]).unwrap();
     let rejected = h.source.parent().unwrap().join("rejected-vault");
-    assert!(
+    let try_retrieve = || {
         replica::retrieve(
             &account.profile,
             account.password.bytes(),
@@ -219,8 +262,27 @@ fn remote_sftp_incremental_then_independent_recovery() {
             },
             &stop,
         )
-        .is_err()
-    );
+    };
+    assert!(try_retrieve().is_err());
+    assert!(!rejected.exists());
+    encrypted.seek(SeekFrom::Start(offset)).unwrap();
+    encrypted.write_all(&tail).unwrap();
+    drop(encrypted);
+    let first = fs::read_dir(&objects)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let hidden = artifacts.join("temporarily-absent-object");
+    fs::rename(&first, &hidden).unwrap();
+    assert!(try_retrieve().is_err());
+    assert!(!rejected.exists());
+    fs::rename(&hidden, &first).unwrap();
+    for object in fs::read_dir(objects).unwrap() {
+        fs::write(object.unwrap().path(), b"tampered ciphertext").unwrap();
+    }
+    assert!(try_retrieve().is_err());
     assert!(!rejected.exists());
     println!(
         "initial_objects={initial} initial_bytes={full_bytes} initial_ms={initial_ms} incremental_objects={uploaded} incremental_bytes={delta_bytes} incremental_ms={delta_ms} retrieve_ms={retrieve_ms} sha256={}",

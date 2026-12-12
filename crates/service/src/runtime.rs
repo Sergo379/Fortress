@@ -23,6 +23,8 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
     let started = Instant::now();
     let store = Store::open(&options.state, &options.endpoint)?;
     let state_root = store.root().to_path_buf();
+    #[cfg(windows)]
+    crate::inventory::configure_workspace(&state_root)?;
     let journal = Journal::open(store.root())?;
     journal.write("INFO", "SERVICE_STARTING", None, None);
     let settings = store.load().map_err(|error| {

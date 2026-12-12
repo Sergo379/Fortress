@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fortress_core::{
     DirectoryConfig, DirectoryId, DirectoryMonitor, Error, EventSource, FileChange, FileEvent,
-    FileVersion, MessageCode, MonitorUpdate, ObjectKind, RelativePath,
+    FileVersion, MessageCode, MonitorGap, MonitorUpdate, ObjectKind, RelativePath,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -144,14 +144,21 @@ impl Watch {
             )
         };
         self.pending = false;
-        let updates = if result == 0 {
+        let gap = if result == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(ERROR_NOTIFY_ENUM_DIR as i32) {
                 return Err(read_error(error));
             }
-            VecDeque::from([MonitorUpdate::RescanRequired(self.id)])
-        } else if bytes == 0 || bytes as usize > BUFFER_BYTES {
-            VecDeque::from([MonitorUpdate::RescanRequired(self.id)])
+            Some(MonitorGap::KernelOverflow)
+        } else if bytes == 0 {
+            Some(MonitorGap::KernelOverflow)
+        } else if bytes as usize > BUFFER_BYTES {
+            Some(MonitorGap::MalformedBatch)
+        } else {
+            None
+        };
+        let updates = if let Some(cause) = gap {
+            VecDeque::from([MonitorUpdate::RescanRequired(self.id, cause)])
         } else {
             // SAFETY: I/O completed and the byte length fits the initialized allocation.
             let buffer = unsafe {
@@ -286,7 +293,7 @@ fn root_changed(update: &MonitorUpdate, root: &Path) -> bool {
             }
             _ => false,
         },
-        MonitorUpdate::RescanRequired(_) => !accessible(root),
+        MonitorUpdate::RescanRequired(..) => !accessible(root),
     }
 }
 
@@ -305,11 +312,12 @@ fn read_error(error: io::Error) -> Error {
 fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<MonitorUpdate> {
     let mut updates = VecDeque::new();
     let mut from = None;
-    let rescan = MonitorUpdate::RescanRequired(directory_id);
+    let rescan = MonitorUpdate::RescanRequired(directory_id, MonitorGap::UnpairedRename);
+    let malformed = MonitorUpdate::RescanRequired(directory_id, MonitorGap::MalformedBatch);
 
     loop {
         let Some(record) = Record::decode(buffer) else {
-            return VecDeque::from([rescan]);
+            return VecDeque::from([malformed]);
         };
         let Record {
             next,
@@ -344,7 +352,7 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
                     None
                 }
             },
-            _ => return VecDeque::from([rescan]),
+            _ => return VecDeque::from([malformed]),
         };
         if let Some(change) = change {
             let mut event = FileEvent::observed(directory_id, change);
@@ -463,7 +471,7 @@ mod tests {
     #[test]
     fn truncated_and_unpaired_records_request_a_rescan() {
         let id = DirectoryId::new();
-        for buffer in [
+        for (index, buffer) in [
             vec![0; 7],
             record(
                 (HEADER_BYTES + 4) as u32,
@@ -472,10 +480,20 @@ mod tests {
             ),
             record(0, FILE_ACTION_RENAMED_OLD_NAME, u16::from(b'a')),
             record(0, FILE_ACTION_RENAMED_NEW_NAME, u16::from(b'b')),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 decode_batch(&buffer, id),
-                [MonitorUpdate::RescanRequired(id)]
+                [MonitorUpdate::RescanRequired(
+                    id,
+                    if index < 2 {
+                        MonitorGap::MalformedBatch
+                    } else {
+                        MonitorGap::UnpairedRename
+                    }
+                )]
             );
         }
     }
@@ -530,7 +548,10 @@ mod tests {
         );
         assert_eq!(
             decode_batch(&different, id),
-            [MonitorUpdate::RescanRequired(id)]
+            [MonitorUpdate::RescanRequired(
+                id,
+                MonitorGap::UnpairedRename
+            )]
         );
     }
 }

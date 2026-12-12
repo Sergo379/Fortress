@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fortress_core::{
     DirectoryConfig, DirectoryId, DirectoryMonitor, Error, EventSource, FileChange, FileEvent,
-    MessageCode, MonitorUpdate, ObjectKind, RelativePath,
+    MessageCode, MonitorGap, MonitorUpdate, ObjectKind, RelativePath,
 };
 
 use crate::native::{Ready, Stop};
@@ -117,7 +117,7 @@ impl Monitor {
 
     fn parse(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let Some(records) = decode(bytes) else {
-            self.rescan();
+            self.rescan(MonitorGap::MalformedBatch);
             return Ok(());
         };
         let mut moved_in = HashMap::new();
@@ -132,7 +132,7 @@ impl Monitor {
                 continue;
             }
             if record.mask & libc::IN_Q_OVERFLOW != 0 {
-                self.rescan();
+                self.rescan(MonitorGap::KernelOverflow);
                 break;
             }
             let Some(base) = self.paths.get(&record.key).cloned() else {
@@ -176,24 +176,24 @@ impl Monitor {
                         };
                         paired[target] = true;
                         if directory {
-                            self.rescan();
+                            self.rescan(MonitorGap::WatchTreeChanged);
                         }
                         FileChange::Renamed { from: path, to }
                     } else {
                         if directory {
-                            self.rescan();
+                            self.rescan(MonitorGap::WatchTreeChanged);
                         }
                         FileChange::Removed(path)
                     }
                 } else {
                     if directory {
-                        self.rescan();
+                        self.rescan(MonitorGap::WatchTreeChanged);
                     }
                     FileChange::Removed(path)
                 }
             } else if record.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
                 if self.recursive && directory && self.add_tree(path.as_path()).is_err() {
-                    self.rescan();
+                    self.rescan(MonitorGap::WatchTreeChanged);
                 }
                 FileChange::Created(path)
             } else if record.mask & libc::IN_DELETE != 0 {
@@ -207,35 +207,34 @@ impl Monitor {
             self.updates.push_back(MonitorUpdate::File(event));
         }
         // A rebuild follows the delivered events so structural events survive the signal.
-        if self
-            .updates
-            .iter()
-            .any(|update| matches!(update, MonitorUpdate::RescanRequired(_)))
-        {
+        if let Some(cause) = self.updates.iter().rev().find_map(|update| match update {
+            MonitorUpdate::RescanRequired(_, cause) => Some(*cause),
+            _ => None,
+        }) {
             self.updates
                 .retain(|update| matches!(update, MonitorUpdate::File(_)));
-            self.rescan();
+            self.rescan(cause);
         }
         Ok(())
     }
 
     fn relative(&mut self, base: &Path, name: &[u8]) -> Option<RelativePath> {
         if name.contains(&b'/') || name == b"." || name == b".." {
-            self.rescan();
+            self.rescan(MonitorGap::MalformedBatch);
             return None;
         }
         match RelativePath::new(base.join(OsString::from_vec(name.to_vec()))) {
             Ok(path) => Some(path),
             Err(_) => {
-                self.rescan();
+                self.rescan(MonitorGap::MalformedBatch);
                 None
             }
         }
     }
 
-    fn rescan(&mut self) {
+    fn rescan(&mut self, cause: MonitorGap) {
         self.updates
-            .push_back(MonitorUpdate::RescanRequired(self.id));
+            .push_back(MonitorUpdate::RescanRequired(self.id, cause));
     }
 }
 

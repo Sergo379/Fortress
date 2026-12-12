@@ -102,6 +102,7 @@ impl Preferences {
             "running" | "watching" | "ready" => ("Active", "Активно"),
             "starting" | "pending" | "queued" => ("Starting", "Запуск"),
             "in_progress" => ("In progress", "Выполняется"),
+            "planning" => ("Preparing recovery plan", "Подготовка плана восстановления"),
             "preparing" | "prepared" => ("Preparing", "Подготовка"),
             "verifying" => ("Verifying", "Проверка"),
             "publishing" => ("Publishing", "Публикация"),
@@ -225,6 +226,22 @@ impl Preferences {
             "BACKUP_INVENTORY_LIMIT" => (
                 "The directory exceeds the backup inventory limit.",
                 "Каталог превышает лимит инвентаризации резервной копии.",
+            ),
+            "MONITOR_KERNEL_OVERFLOW" => (
+                "The operating system dropped filesystem notifications. A reconciliation is required.",
+                "Операционная система потеряла уведомления файловой системы. Требуется сверка.",
+            ),
+            "MONITOR_MALFORMED_BATCH" | "MONITOR_UNPAIRED_RENAME" => (
+                "Some filesystem notifications could not be interpreted. A reconciliation is required.",
+                "Часть уведомлений файловой системы не удалось обработать. Требуется сверка.",
+            ),
+            "MONITOR_WATCH_TREE_CHANGED" | "MONITOR_DRAIN_LIMIT" | "QUEUE_OVERFLOW" => (
+                "Monitoring is incomplete. The service will retry the reconciliation.",
+                "Данные мониторинга неполны. Служба повторит сверку.",
+            ),
+            "MONITOR_INDEX_LIMIT" | "MONITOR_RESCAN_FAILED" | "MONITOR_COMPARISON_FAILED" => (
+                "The service could not reconcile the monitored folder.",
+                "Служба не смогла сверить наблюдаемый каталог.",
             ),
             "CONFIG_OVERLAPPING_ROOTS" | "BACKUP_STORAGE_OVERLAP" => (
                 "The folder overlaps another protected location.",

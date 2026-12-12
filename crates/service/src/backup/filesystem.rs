@@ -9,18 +9,20 @@ use std::sync::{
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fortress_core::RelativePath;
+use rusqlite::{Connection, OptionalExtension, params};
 
+use super::database::sql;
 use crate::{
-    Stop, is_link,
-    settings::{MAX_TRACKED_ENTRIES, SavedDirectory, verify_components},
+    Stop,
+    inventory::Budget,
+    is_link,
+    settings::{SavedDirectory, verify_components},
 };
 
 #[cfg(target_os = "linux")]
 pub use fortress_platform_linux::vault as native;
 #[cfg(windows)]
 pub use fortress_platform_windows::vault as native;
-
-pub(super) const MAX_PATH_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct Gate {
     stop: Stop,
@@ -195,109 +197,146 @@ pub fn mark(file: &File) -> io::Result<Mark> {
 
 pub struct Scan {
     pub root: PathBuf,
-    pub paths: Vec<(String, PathBuf, bool)>,
+    pub count: usize,
     pub skipped: u64,
 }
 
-pub fn scan(saved: &SavedDirectory, vault: &Path, gate: &Gate) -> io::Result<Scan> {
+pub fn scan(
+    db: &Connection,
+    saved: &SavedDirectory,
+    vault: &Path,
+    gate: &Gate,
+) -> io::Result<Scan> {
     let configured = Path::new(&saved.options.path);
     verify_components(configured)?;
     let root = fs::canonicalize(configured)?;
+    let tx = db.unchecked_transaction().map_err(sql)?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE inventory(path TEXT PRIMARY KEY, directory INTEGER NOT NULL,
+        pending INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE INDEX inventory_pending ON inventory(path) WHERE pending=1;",
+    )
+    .map_err(sql)?;
     #[cfg(windows)]
     let _ = vault;
     #[cfg(target_os = "linux")]
-    let mut visited = {
-        use std::collections::HashSet;
+    let mut visit = {
         use std::os::unix::fs::MetadataExt;
+        tx.execute_batch(
+            "CREATE TEMP TABLE visited(device INTEGER, inode INTEGER,
+            PRIMARY KEY(device,inode)) WITHOUT ROWID;",
+        )
+        .map_err(sql)?;
+        let mut insert = tx
+            .prepare_cached("INSERT OR IGNORE INTO visited VALUES (?1,?2)")
+            .map_err(sql)?;
+        let mut visit = move |metadata: &fs::Metadata| {
+            insert
+                .execute(params![metadata.dev() as i64, metadata.ino() as i64])
+                .map(|count| count != 0)
+                .map_err(sql)
+        };
         let vault = fs::metadata(vault)?;
         let root_meta = fs::metadata(&root)?;
-        let mut visited = HashSet::from([(vault.dev(), vault.ino())]);
-        if !visited.insert((root_meta.dev(), root_meta.ino())) {
+        visit(&vault)?;
+        if !visit(&root_meta)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source points to vault",
             ));
         }
-        visited
+        visit
     };
-    let mut visited_bytes = 0;
-    let mut tree = Scan {
-        root,
-        paths: Vec::new(),
-        skipped: 0,
-    };
-    let mut pending = vec![PathBuf::new()];
-    while let Some(relative) = pending.pop() {
+    let mut budget = Budget::default();
+    let mut skipped = 0;
+    let mut relative = String::new();
+    let mut next = tx
+        .prepare_cached("SELECT path FROM inventory WHERE pending=1 ORDER BY path LIMIT 1")
+        .map_err(sql)?;
+    let mut pop = tx
+        .prepare_cached("UPDATE inventory SET pending=0 WHERE path=?1")
+        .map_err(sql)?;
+    let mut insert = tx
+        .prepare_cached("INSERT INTO inventory VALUES (?1,?2,?3)")
+        .map_err(sql)?;
+    loop {
         gate.check()?;
-        let path = tree.root.join(&relative);
+        let path = root.join(&relative);
         #[cfg(windows)]
         let entries = verify_components(&path).and_then(|()| fs::read_dir(&path));
         #[cfg(target_os = "linux")]
         let entries = fortress_platform_linux::read_directory(&path);
-        let entries = match entries {
-            Ok(entries) => entries,
-            Err(error) if relative.as_os_str().is_empty() => return Err(error),
-            Err(_) => {
-                tree.skipped += 1;
-                continue;
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let (_directory, entries) = entries;
-        for entry in entries {
-            gate.check()?;
-            let Ok(entry) = entry else {
-                tree.skipped += 1;
-                continue;
-            };
-            let relative = relative.join(entry.file_name());
-            if saved.ignores(&relative)
-                || relative
-                    .file_name()
-                    .is_some_and(super::recovery::is_temporary_name)
-            {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata() else {
-                tree.skipped += 1;
-                continue;
-            };
-            if is_link(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
-                tree.skipped += 1;
-                continue;
-            }
-            #[cfg(target_os = "linux")]
-            if metadata.is_dir() {
-                use std::os::unix::fs::MetadataExt;
-                if !visited.insert((metadata.dev(), metadata.ino())) {
-                    tree.skipped += 1;
-                    continue;
+        match entries {
+            Ok(entries) => {
+                #[cfg(target_os = "linux")]
+                let (_directory, entries) = entries;
+                for entry in entries {
+                    gate.check()?;
+                    let Ok(entry) = entry else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let relative = Path::new(&relative).join(entry.file_name());
+                    if saved.ignores(&relative)
+                        || relative
+                            .file_name()
+                            .is_some_and(super::recovery::is_temporary_name)
+                    {
+                        continue;
+                    }
+                    let Ok(metadata) = entry.metadata() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if is_link(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
+                        skipped += 1;
+                        continue;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if metadata.is_dir() && !visit(&metadata)? {
+                        skipped += 1;
+                        continue;
+                    }
+                    let Some(path) = relative.to_str() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if RelativePath::new(relative.clone()).is_err() {
+                        skipped += 1;
+                        continue;
+                    }
+                    budget.add(path.len())?;
+                    insert
+                        .execute(params![
+                            path,
+                            metadata.is_dir(),
+                            metadata.is_dir() && saved.options.recursive
+                        ])
+                        .map_err(sql)?;
                 }
             }
-            let Some(path) = relative.to_str() else {
-                tree.skipped += 1;
-                continue;
-            };
-            if RelativePath::new(relative.clone()).is_err() {
-                tree.skipped += 1;
-                continue;
-            }
-            visited_bytes += path.len() * 2;
-            if visited_bytes > MAX_PATH_BYTES || tree.paths.len() >= MAX_TRACKED_ENTRIES {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "backup inventory budget exceeded",
-                ));
-            }
-            tree.paths
-                .push((path.to_owned(), relative.clone(), metadata.is_dir()));
-            if metadata.is_dir() && saved.options.recursive {
-                pending.push(relative);
-            }
+            Err(error) if relative.is_empty() => return Err(error),
+            Err(_) => skipped += 1,
         }
+        let Some(path) = next
+            .query_row([], |row| row.get(0))
+            .optional()
+            .map_err(sql)?
+        else {
+            break;
+        };
+        relative = path;
+        pop.execute([&relative]).map_err(sql)?;
     }
-    tree.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(tree)
+    drop((next, pop, insert));
+    #[cfg(target_os = "linux")]
+    drop(visit);
+    tx.commit().map_err(sql)?;
+    Ok(Scan {
+        root,
+        count: budget.entries,
+        skipped,
+    })
 }
 
 pub fn restate(root: &Path, relative: &Path, file: &File, original: &Mark) -> io::Result<()> {

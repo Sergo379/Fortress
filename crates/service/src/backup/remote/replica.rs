@@ -99,10 +99,37 @@ fn snapshot(from: &Connection, output: &Path, gate: &Gate) -> io::Result<Connect
     }
     target
         .execute_batch(
-            "PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;",
+            "PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;
+            PRAGMA cache_size=-2048; PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-2048;",
         )
         .map_err(sql)?;
     Ok(target)
+}
+
+fn verify_catalog(db: &Connection, keys: &Keys, gate: &Gate) -> io::Result<()> {
+    gate.check()?;
+    let integrity: String = db
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(sql)?;
+    if integrity != "ok"
+        || db
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(sql)?
+            .exists([])
+            .map_err(sql)?
+    {
+        return Err(invalid("remote catalog consistency"));
+    }
+    let mut list = db
+        .prepare("SELECT id FROM snapshots WHERE state IN ('completed','partial') ORDER BY id")
+        .map_err(sql)?;
+    let mut rows = list.query([]).map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        gate.check()?;
+        let id: String = row.get(0).map_err(sql)?;
+        database::read_manifest(db, keys, &id, |_| gate.check())?;
+    }
+    Ok(())
 }
 
 fn objects_of(
@@ -164,6 +191,7 @@ fn prepare(backup: &Backup, point: SnapshotId, gate: &Gate) -> io::Result<(Stage
             fs::hard_link(&source, pin.join(object.id))
         })?;
     }
+    verify_catalog(&db, &backup.store.keys, gate)?;
     drop(db);
     let sealed = stage.dir.join(CATALOG_FILE);
     objects::seal_catalog(
@@ -424,6 +452,7 @@ pub(super) fn retrieve(
     if database::existing_key_id(&db)? != Some(database::key_id(&keys)) {
         return Err(invalid("remote vault identifier"));
     }
+    verify_catalog(&db, &keys, &gate)?;
     let store = Store {
         root: vault.clone(),
         keys,
@@ -502,7 +531,7 @@ pub(super) fn relocate(
     }
     let active:bool=input.query_row("SELECT EXISTS(SELECT 1 FROM pending_operations)
         OR EXISTS(SELECT 1 FROM backup_jobs WHERE state IN ('pending','running'))
-        OR EXISTS(SELECT 1 FROM recovery_jobs WHERE state IN ('pending','preparing','in_progress','verifying','recovery_required'))",
+        OR EXISTS(SELECT 1 FROM recovery_jobs WHERE state IN ('planning','pending','preparing','in_progress','verifying','recovery_required'))",
         [], |row|row.get(0)).map_err(sql)?;
     if active {
         return Err(io::ErrorKind::WouldBlock.into());
@@ -536,6 +565,7 @@ pub(super) fn relocate(
     filesystem::private_directory(&vault.join("staging"))?;
     let gate = Gate::new(stop.clone(), 0);
     let db = snapshot(&input, &vault.join("metadata.db"), &gate)?;
+    verify_catalog(&db, &store.keys, &gate)?;
     let mut ready = db
         .prepare("SELECT id FROM storage_objects WHERE state='ready'")
         .map_err(sql)?;

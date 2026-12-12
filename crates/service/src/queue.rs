@@ -67,6 +67,15 @@ impl Queue {
         }
     }
 
+    pub fn reconciled(&self, directory: DirectoryId, files: usize, after_gap: bool) {
+        if after_gap && let Some(backup) = &self.backup {
+            // Recheck source contents after the monitor has a trustworthy
+            // index. An earlier capture may have run while a gap was open.
+            backup.gap(directory);
+        }
+        self.known(directory, files, true);
+    }
+
     pub fn gap(&self, directory: DirectoryId) {
         if let Some(backup) = &self.backup {
             backup.gap(directory);
@@ -85,13 +94,10 @@ impl Queue {
             .as_ref()
             .is_some_and(|risk| !risk.event(&work.event))
         {
-            self.gap(work.event.directory_id);
             return false;
         }
         let mut buffer = self.buffer.lock().expect("event queue lock");
         if buffer.closed || buffer.items.len() >= self.capacity {
-            drop(buffer);
-            self.gap(work.event.directory_id);
             return false;
         }
         buffer.items.push_back(work);

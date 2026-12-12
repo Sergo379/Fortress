@@ -9,12 +9,12 @@ use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fortress_core::SnapshotId;
-use fortress_ipc::{Page, Payload, RecoveryCommand, ReplyError};
+use fortress_ipc::{Page, Payload, RecoveryCommand, ReplyError, RestoreRequest};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -35,7 +35,47 @@ use fortress_platform_windows::recovery::{Directory, file_identity};
 #[derive(Default)]
 pub struct Signals {
     wake: Condvar,
-    locked: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    locked: Mutex<Work>,
+}
+
+#[derive(Default)]
+struct Work {
+    running: Option<Active>,
+    draft: Option<Draft>,
+}
+
+struct Active {
+    id: String,
+    cancelled: Arc<AtomicBool>,
+    progress: Option<Arc<PlanningProgress>>,
+}
+
+struct Draft {
+    id: String,
+    request: RestoreRequest,
+    progress: Arc<PlanningProgress>,
+}
+
+#[derive(Default)]
+struct PlanningProgress {
+    total: AtomicU64,
+    done: AtomicU64,
+}
+
+impl PlanningProgress {
+    fn begin(&self, entries: u64) {
+        self.total
+            .store(entries.saturating_mul(2), Ordering::Relaxed);
+    }
+
+    fn step(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn value(&self) -> Value {
+        json!({"processed_steps":self.done.load(Ordering::Relaxed),
+            "total_steps":self.total.load(Ordering::Relaxed)})
+    }
 }
 
 impl Signals {
@@ -45,13 +85,31 @@ impl Signals {
     }
 
     fn cancel(&self, id: &str) {
-        let state = self.locked.lock().expect("recovery wake lock");
-        if let Some((job, flag)) = &*state
-            && job == id
+        let mut state = self.locked.lock().expect("recovery wake lock");
+        if let Some(job) = &state.running
+            && job.id == id
         {
-            flag.store(true, Ordering::Release);
+            job.cancelled.store(true, Ordering::Release);
+        }
+        if state.draft.as_ref().is_some_and(|job| job.id == id) {
+            state.draft = None;
         }
         self.wake.notify_one();
+    }
+
+    fn progress(&self, id: &str) -> Value {
+        let work = self.locked.lock().expect("recovery wake lock");
+        work.running
+            .as_ref()
+            .filter(|job| job.id == id)
+            .and_then(|job| job.progress.as_deref())
+            .or_else(|| {
+                work.draft
+                    .as_ref()
+                    .filter(|job| job.id == id)
+                    .map(|job| job.progress.as_ref())
+            })
+            .map_or(Value::Null, PlanningProgress::value)
     }
 }
 
@@ -97,11 +155,37 @@ impl Backup {
                     .directories
                     .clone();
                 let mut conn = db::open(&self.store.root, false)?;
-                let job = planner::plan(&mut conn, &self.store, &roots, state_root, request)?;
+                let job = if planner::needs_worker(&conn, &request.source)? {
+                    let mut work = self.recovery.locked.lock().expect("recovery wake lock");
+                    if work.draft.is_some() {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    let job =
+                        planner::enqueue(&mut conn, &self.store, &roots, state_root, &request)?;
+                    let progress = Arc::new(PlanningProgress::default());
+                    work.draft = Some(Draft {
+                        id: job.clone(),
+                        request,
+                        progress: progress.clone(),
+                    });
+                    self.recovery.wake.notify_one();
+                    let mut response = status(&conn, &job, &Page::default())?;
+                    response["job"]["planning"] = progress.value();
+                    return Ok(response);
+                } else {
+                    planner::plan(&mut conn, &self.store, &roots, state_root, request, None)?
+                };
                 status(&conn, &job, &Page::default())
             }
             RecoveryCommand::Start { plan } | RecoveryCommand::StartForIncident { plan, .. } => {
                 let id = plan.to_string();
+                let roots = self
+                    .signals
+                    .work
+                    .lock()
+                    .expect("backup schedule lock")
+                    .directories
+                    .clone();
                 let mut conn = db::open(&self.store.root, false)?;
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -110,6 +194,11 @@ impl Backup {
                 if tx.execute("UPDATE recovery_jobs SET state='pending' WHERE id=?1 AND state='planned' AND created>=?2",
                     params![id, started-planner::PLAN_MS]).map_err(sql)? != 1 {
                     return Err(io::ErrorKind::NotFound.into());
+                }
+                let job = planner::load_job(&tx, &id)?;
+                let root = destination(&roots, job.directory, state_root, &self.store.root)?;
+                if root != job.base || Directory::open(&root)?.identity()? != job.base_identity {
+                    return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 if let RecoveryCommand::StartForIncident { incident, .. } = command {
                     crate::risk::repository::approve_recovery(&tx, incident, &id, started)?;
@@ -120,14 +209,26 @@ impl Backup {
             }
             RecoveryCommand::Cancel { job } => {
                 let id = job.to_string();
-                let conn = self.db.lock().expect("backup query lock");
-                if conn.execute("UPDATE recovery_jobs SET cancel=1,
-                    state=CASE WHEN state IN ('planned','pending') THEN 'cancelled' ELSE state END,
-                    finished=CASE WHEN state IN ('planned','pending') THEN ?2 ELSE finished END
-                    WHERE id=?1 AND state IN ('planned','pending','preparing','in_progress','verifying')",
+                let mut conn = self.db.lock().expect("backup query lock");
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                // These rows belong to an unconfirmed preview. Clean them in
+                // the same transaction that prevents a concurrent Start.
+                tx.execute(
+                    "DELETE FROM recovery_entries WHERE job=?1 AND EXISTS(
+                    SELECT 1 FROM recovery_jobs WHERE id=?1 AND state='planned')",
+                    [&id],
+                )
+                .map_err(sql)?;
+                if tx.execute("UPDATE recovery_jobs SET cancel=1,
+                    state=CASE WHEN state IN ('planning','planned','pending') THEN 'cancelled' ELSE state END,
+                    finished=CASE WHEN state IN ('planning','planned','pending') THEN ?2 ELSE finished END
+                    WHERE id=?1 AND state IN ('planning','planned','pending','preparing','in_progress','verifying')",
                     params![id,now()]).map_err(sql)? != 1 {
                     return Err(io::ErrorKind::NotFound.into());
                 }
+                tx.commit().map_err(sql)?;
                 drop(conn);
                 self.recovery.cancel(&id);
                 Ok(json!({"job":job,"cancellation_requested":true}))
@@ -142,11 +243,14 @@ impl Backup {
                     job_row,
                 )
             }
-            RecoveryCommand::Status { job, page } => status(
-                &self.db.lock().expect("backup query lock"),
-                &job.to_string(),
-                &page,
-            ),
+            RecoveryCommand::Status { job, page } => {
+                let id = job.to_string();
+                let mut response = status(&self.db.lock().expect("backup query lock"), &id, &page)?;
+                if response["job"]["state"] == "planning" {
+                    response["job"]["planning"] = self.recovery.progress(&id);
+                }
+                Ok(response)
+            }
             command => browser::query(&self.db.lock().expect("backup query lock"), &command),
         }
     }
@@ -159,7 +263,7 @@ impl Backup {
     ) -> io::Result<()> {
         let conn = db::open(&self.store.root, false)?;
         loop {
-            let (job, cancelled) = {
+            let (job, cancelled, draft) = {
                 let mut work = self.recovery.locked.lock().expect("recovery wake lock");
                 loop {
                     if stop.wait(Some(Duration::ZERO))? {
@@ -171,12 +275,57 @@ impl Backup {
                     if let Some(id) = pending
                         && conn.execute("UPDATE recovery_jobs SET state='preparing' WHERE id=?1 AND state='pending'", [&id]).map_err(sql)? == 1 {
                         let flag = Arc::new(AtomicBool::new(false));
-                        *work = Some((id.clone(), flag.clone()));
-                        break (id, flag);
+                        work.running = Some(Active { id: id.clone(), cancelled: flag.clone(), progress: None });
+                        break (id, flag, None);
+                    }
+                    if let Some(draft) = work.draft.take() {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        let id = draft.id.clone();
+                        work.running = Some(Active {
+                            id: id.clone(),
+                            cancelled: flag.clone(),
+                            progress: Some(draft.progress.clone()),
+                        });
+                        break (id, flag, Some(draft));
                     }
                     work = self.recovery.wake.wait(work).expect("recovery wake lock");
                 }
             };
+            if let Some(draft) = draft {
+                let roots = self
+                    .signals
+                    .work
+                    .lock()
+                    .expect("backup schedule lock")
+                    .directories
+                    .clone();
+                let gate = Gate::new(stop.clone(), 0).cancellable(cancelled);
+                let result = db::open(&self.store.root, false).and_then(|mut stage| {
+                    planner::plan(
+                        &mut stage,
+                        &self.store,
+                        &roots,
+                        state_root,
+                        draft.request,
+                        Some(planner::Build {
+                            id: &job,
+                            gate: &gate,
+                            progress: &draft.progress,
+                        }),
+                    )
+                });
+                if let Err(error) = result {
+                    conn.execute("UPDATE recovery_jobs SET state=?2,message=?3,finished=?4 WHERE id=?1 AND state='planning'",
+                        params![job, if error.kind() == io::ErrorKind::Interrupted { "interrupted" } else { "failed" },
+                            error_code(&error), now()]).map_err(sql)?;
+                }
+                self.recovery
+                    .locked
+                    .lock()
+                    .expect("recovery wake lock")
+                    .running = None;
+                continue;
+            }
             let job = planner::load_job(&conn, &job)?;
             let gate = Gate::new(stop.clone(), job.rate).cancellable(cancelled);
             let result = self.run_recovery_job(&conn, &job, state_root, &gate);
@@ -196,7 +345,11 @@ impl Backup {
             } else {
                 finish(&conn, &job.id, None, None)?;
             }
-            *self.recovery.locked.lock().expect("recovery wake lock") = None;
+            self.recovery
+                .locked
+                .lock()
+                .expect("recovery wake lock")
+                .running = None;
         }
     }
 
@@ -212,6 +365,11 @@ impl Backup {
             [&job.id], |row| row.get::<_,bool>(0)).map_err(sql)? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        conn.execute(
+            "UPDATE recovery_jobs SET state='in_progress' WHERE id=?1",
+            [&job.id],
+        )
+        .map_err(sql)?;
         let mut previous = -1_i64;
         while let Some(item) = planner::next_item(conn, &job.id, previous)? {
             previous = item.index;
@@ -254,16 +412,9 @@ impl Backup {
 
 const JOB_SELECT: &str = "
     SELECT j.id,j.state,j.source,j.directory_id,j.created,j.finished,j.total_bytes,j.message,j.policy,j.cancel,
-        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND (e.object_id IS NOT NULL OR e.version_label IS NOT NULL)),
-        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state NOT IN ('planned','preparing','prepared','publishing','verifying')),
-        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state='completed' AND (e.object_id IS NOT NULL OR e.version_label IS NOT NULL)),
-        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state='skipped'),
-        (SELECT count(*) FROM recovery_entries e WHERE e.job=j.id AND e.state IN ('failed','conflict','unavailable','recovery_required')),
-        (SELECT coalesce(sum(length),0) FROM recovery_entries e WHERE e.job=j.id AND e.state='completed'),
-        (SELECT coalesce(sum(processed_bytes),0) FROM recovery_entries e WHERE e.job=j.id),
-        (SELECT coalesce(sum(length + coalesce(json_extract(expected,'$.length'),0)),0)
-          FROM recovery_entries e WHERE e.job=j.id AND e.state NOT IN ('skipped','unavailable','conflict','directory_exists'))
-    FROM recovery_jobs j";
+        coalesce(t.files,0),coalesce(t.processed,0),coalesce(t.restored,0),coalesce(t.skipped,0),
+        coalesce(t.errors,0),coalesce(t.published_bytes,0),coalesce(t.processed_bytes,0),coalesce(t.estimated_bytes,0)
+    FROM recovery_jobs j LEFT JOIN recovery_totals t ON t.job=j.id";
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let source: String = row.get(2)?;
@@ -380,10 +531,11 @@ fn execute_item(
     if item.expected.is_some() && !parent.private_owner()? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    conn.execute(
-        "UPDATE recovery_jobs SET state='in_progress' WHERE id=?1",
-        [&job.id],
+    conn.prepare_cached(
+        "UPDATE recovery_jobs SET state='in_progress' WHERE id=?1 AND state='planned'",
     )
+    .map_err(sql)?
+    .execute([&job.id])
     .map_err(sql)?;
     set_entry(conn, job, item, "preparing", None)?;
     let temp = temporary_name(&job.id, item.index);
@@ -413,7 +565,6 @@ fn execute_item(
             checkpoint: 0,
         };
         store.restore(&object, &mut writer, gate)?;
-        writer.snapshot()?;
         let offset = Duration::from_nanos(item.modified.unsigned_abs());
         let time = if item.modified < 0 {
             UNIX_EPOCH.checked_sub(offset)
@@ -424,8 +575,8 @@ fn execute_item(
             staged.set_times(FileTimes::new().set_modified(time))?;
         }
         staged.sync_all()?;
-        set_entry(conn, job, item, "prepared", None)?;
         if let (Some(target), Some(expected)) = (target.as_mut(), &item.expected) {
+            set_entry(conn, job, item, "prepared", None)?;
             preserve(conn, store, job, item, target, expected, gate)?;
             fault.at("original")?;
         }
@@ -458,19 +609,19 @@ fn execute_item(
         )?;
         return Err(error);
     }
-    set_entry(conn, job, item, "publishing", None)?;
+    conn.prepare_cached(
+        "UPDATE recovery_entries SET state='publishing',processed_bytes=?3
+        WHERE job=?1 AND item=?2",
+    )
+    .map_err(sql)?
+    .execute(params![job.id, item.index, db::integer(object.length)?])
+    .map_err(sql)?;
     fault.at("before")?;
     // The journal is durable before the rename. Errors here can still mean the file
     // was published and a subsequent directory sync failed, so recovery inspects it.
     parent.publish(temp, leaf, item.expected.is_some(), &staged)?;
     drop(target);
     fault.at("after")?;
-    set_entry(conn, job, item, "verifying", None)?;
-    conn.execute(
-        "UPDATE recovery_jobs SET state='verifying' WHERE id=?1",
-        [&job.id],
-    )
-    .map_err(sql)?;
     if item.readonly {
         let mut permissions = staged.metadata()?.permissions();
         permissions.set_readonly(true);
@@ -607,11 +758,10 @@ fn set_entry(
     state: &str,
     message: Option<&str>,
 ) -> io::Result<()> {
-    conn.execute(
-        "UPDATE recovery_entries SET state=?3,message=?4 WHERE job=?1 AND item=?2",
-        params![job.id, item.index, state, message],
-    )
-    .map_err(sql)?;
+    conn.prepare_cached("UPDATE recovery_entries SET state=?3,message=?4 WHERE job=?1 AND item=?2")
+        .map_err(sql)?
+        .execute(params![job.id, item.index, state, message])
+        .map_err(sql)?;
     Ok(())
 }
 
@@ -737,6 +887,9 @@ pub fn is_own_temporary(path: &Path) -> bool {
 }
 
 pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io::Result<()> {
+    planner::expire(conn)?;
+    conn.execute("UPDATE recovery_jobs SET state='interrupted',message='SERVICE_INTERRUPTED',finished=?1 WHERE state='planning'",
+        [now()]).map_err(sql)?;
     let mut jobs = conn.prepare("SELECT id FROM recovery_jobs WHERE state IN ('pending','preparing','in_progress','verifying','recovery_required') ORDER BY id").map_err(sql)?;
     let mut rows = jobs.query([]).map_err(sql)?;
     while let Some(row) = rows.next().map_err(sql)? {
@@ -745,12 +898,16 @@ pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io
         let location = roots
             .iter()
             .any(|root| root.id == job.directory && Path::new(&root.options.path) == job.base);
+        conn.execute(
+            "UPDATE recovery_entries SET state='cancelled',message='SERVICE_INTERRUPTED'
+            WHERE job=?1 AND state='planned'",
+            [&id],
+        )
+        .map_err(sql)?;
         let mut previous = -1;
         while let Some(item) = planner::next_item(conn, &id, previous)? {
             previous = item.index;
-            if item.state == "planned" {
-                set_entry(conn, &job, &item, "cancelled", Some("SERVICE_INTERRUPTED"))?;
-            } else if matches!(
+            if matches!(
                 item.state.as_str(),
                 "preparing" | "prepared" | "publishing" | "verifying" | "recovery_required"
             ) {

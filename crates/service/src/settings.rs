@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::{is_link, path_starts_with};
 
 pub const MAX_DIRECTORIES: usize = 16;
-pub const MAX_TRACKED_ENTRIES: usize = 16_384;
 const FORMAT: u16 = 1;
 const MAX_CONFIG: u64 = 1024 * 1024;
 const MAX_FIELD: usize = 8192;

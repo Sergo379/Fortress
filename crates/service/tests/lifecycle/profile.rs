@@ -17,10 +17,20 @@ fn counters(pid: u32, volume: char) -> Value {
          disk_read=$disk.DiskReadBytesPersec; disk_write=$disk.DiskWriteBytesPersec; \
          cpus=[Environment]::ProcessorCount}} | ConvertTo-Json -Compress"
     );
-    let child = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .unwrap();
+    let child = until(
+        Duration::from_secs(8),
+        || match std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        {
+            Ok(child) => Some(child),
+            Err(error) if error.raw_os_error() == Some(32) => {
+                thread::sleep(Duration::from_millis(150));
+                None
+            }
+            Err(error) => panic!("Windows process counters unavailable: {error}"),
+        },
+    );
     assert!(
         child.status.success(),
         "Windows process counters unavailable: {}",
@@ -122,6 +132,659 @@ fn volume_of(path: &Path) -> char {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
         _ => panic!("fixture needs a local disk"),
     }
+}
+
+#[test]
+#[ignore = "native large-tree benchmark; run serially on a local disk"]
+fn stage92_catalog_profile() {
+    let baseline = std::env::var_os("FORTRESS_STAGE92_BASELINE").is_some();
+    let counts: &[usize] = if baseline {
+        &[1_000, 10_000, 16_384, 16_385]
+    } else {
+        &[1_000, 10_000, 16_384, 16_385, 50_000, 100_000]
+    };
+    for &count in counts {
+        let fixture = Fixture::new();
+        let source = fixture.root.join("catalog");
+        fs::create_dir(&source).unwrap();
+        for index in 0..count {
+            fs::write(source.join(format!("f{index:06}.txt")), b"fixture\n").unwrap();
+        }
+        let service = fixture.start(true);
+        let client = fixture.administrator();
+        phase(
+            &format!("catalog-{count}"),
+            service.0.as_ref().unwrap().id(),
+            volume_of(&source),
+            || {
+                let directory = add(&client, &source, true, Vec::new());
+                let job = until(Duration::from_secs(300), || {
+                    let result = store_result(
+                        &client,
+                        BackupCommand::Jobs {
+                            after: None,
+                            limit: 4,
+                        },
+                    );
+                    result["items"]
+                        .as_array()?
+                        .iter()
+                        .find(|job| !matches!(job["state"].as_str(), Some("pending" | "running")))
+                        .cloned()
+                });
+                let expected = if baseline && count > 16_384 {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                assert_eq!(job["state"], expected, "{job}");
+                if expected == "failed" {
+                    assert_eq!(job["message"], "BACKUP_INVENTORY_LIMIT");
+                } else {
+                    let points = store_result(
+                        &client,
+                        BackupCommand::Snapshots {
+                            directory: Some(directory),
+                            after: None,
+                            limit: 4,
+                        },
+                    );
+                    let point = &points["items"][0];
+                    assert_eq!(point["files"], count as u64, "{point}");
+                    assert_eq!(point["skipped"], 0, "{point}");
+                }
+                println!(
+                    "STAGE92_BOUNDARY count={count} job={job} monitor={:?}",
+                    details(&client, directory).summary.state
+                );
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore = "100,000-file local capture and SHA-256 verification of selected and complete restores"]
+fn stage92_full_restore() {
+    use sha2::{Digest, Sha256};
+
+    const COUNT: usize = 100_000;
+    let fixture = Fixture::new();
+    let source = fixture.root.join("mixed");
+    let target = fixture.root.join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let nested = format!(
+        "каталог/{}/{}/данные",
+        "long-".repeat(17),
+        "path-".repeat(17)
+    );
+    fs::create_dir_all(source.join(&nested)).unwrap();
+    fs::create_dir(source.join("empty-directory")).unwrap();
+    let path = |index: usize| {
+        if index >= COUNT - 4 {
+            format!("{nested}/файл-{index}.txt")
+        } else {
+            format!("f{index:06}.txt")
+        }
+    };
+    let contents = |index: usize| {
+        if index.is_multiple_of(1024) {
+            Vec::new()
+        } else if index.is_multiple_of(2053) || index >= COUNT - 4 {
+            format!("synthetic unique object {index}\n").into_bytes()
+        } else {
+            b"repeated content\n".to_vec()
+        }
+    };
+    for index in 0..COUNT {
+        fs::write(source.join(path(index)), contents(index)).unwrap();
+    }
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let pid = service.0.as_ref().unwrap().id();
+    let volume = volume_of(&source);
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: fortress_ipc::BackupPolicy {
+                mode: fortress_ipc::BackupMode::Manual,
+                ..Default::default()
+            },
+        },
+    );
+    let mut origin = None;
+    let mut snapshot = None;
+    phase("mixed-catalog-and-watch", pid, volume, || {
+        let id = add(&client, &source, true, Vec::new());
+        let point = until(Duration::from_secs(300), || {
+            let value = store_result(
+                &client,
+                BackupCommand::Snapshots {
+                    directory: Some(id),
+                    after: None,
+                    limit: 1,
+                },
+            );
+            value["items"]
+                .as_array()?
+                .iter()
+                .find(|point| !matches!(point["state"].as_str(), Some("pending" | "running")))
+                .cloned()
+        });
+        assert_eq!(point["state"], "completed", "{point}");
+        assert_eq!(point["files"], COUNT as u64, "{point}");
+        assert_eq!(point["skipped"], 0, "{point}");
+        watching(&client, id);
+        origin = Some(id);
+        snapshot = Some(point["id"].as_str().unwrap().parse().unwrap());
+    });
+    let origin = origin.unwrap();
+    let snapshot = snapshot.unwrap();
+    let destination = add(&client, &target, true, Vec::new());
+    watching(&client, destination);
+    client.request(Command::Pause { id: destination }).unwrap();
+    let recovery = |cmd| match client.request(Command::Recovery(cmd)).unwrap() {
+        Payload::Backup(data) => data,
+        reply => panic!("missing recovery result: {reply:?}"),
+    };
+    for offset in [1, 50_001, 99_951] {
+        let page = recovery(RecoveryCommand::Browse {
+            id: snapshot,
+            parent: String::new(),
+            page: Page {
+                offset,
+                limit: Some(32),
+            },
+        });
+        assert_eq!(
+            page["items"][0]["path"],
+            path(offset as usize - 1),
+            "{page}"
+        );
+        assert_eq!(page["next_offset"], offset + 32, "{page}");
+    }
+    let page = recovery(RecoveryCommand::Browse {
+        id: snapshot,
+        parent: nested.clone(),
+        page: Page::default(),
+    });
+    assert_eq!(page["items"].as_array().unwrap().len(), 4);
+    let selected = [0, COUNT / 2, COUNT - 1];
+    for (label, indices) in [("selected", selected.as_slice()), ("complete", &[][..])] {
+        if indices.is_empty() {
+            fs::write(source.join(path(2)), b"second point only\n").unwrap();
+            let incremental = capture_snapshot(&client, origin);
+            let point = store_result(&client, BackupCommand::Snapshot { id: incremental });
+            assert_eq!(point["files"], COUNT as u64, "{point}");
+            assert_eq!(point["changed"], 1, "{point}");
+            for index in 0..COUNT {
+                fs::remove_file(source.join(path(index))).unwrap();
+            }
+        }
+        phase(&format!("mixed-{label}-restore"), pid, volume, || {
+            let planning_started = Instant::now();
+            let plan = recovery(RecoveryCommand::Plan(RestoreRequest {
+                source: RestoreSource::Snapshot {
+                    id: snapshot,
+                    paths: indices.iter().map(|&index| path(index)).collect(),
+                },
+                destination: Some(destination),
+                subdirectory: Some(label.into()),
+                policy: ConflictPolicy::FailOnConflict,
+                bytes_per_second: None,
+            }));
+            let reply_ms = planning_started.elapsed().as_millis();
+            let job = plan["job"]["id"].as_str().unwrap().parse().unwrap();
+            assert_eq!(plan["job"]["state"], "planning", "{plan}");
+            assert!(
+                client
+                    .request(Command::Recovery(RecoveryCommand::Start { plan: job }))
+                    .is_err()
+            );
+            let plan = until(Duration::from_secs(180), || {
+                let result = recovery(RecoveryCommand::Status {
+                    job,
+                    page: Page {
+                        offset: 0,
+                        limit: Some(1),
+                    },
+                });
+                if result["job"]["state"] == "planning" {
+                    thread::sleep(Duration::from_millis(100));
+                    None
+                } else {
+                    Some(result)
+                }
+            });
+            assert_eq!(plan["job"]["state"], "planned", "{plan}");
+            println!(
+                "STAGE92_PLAN label={label} reply_ms={reply_ms} ready_ms={}",
+                planning_started.elapsed().as_millis()
+            );
+            let expected_count = if indices.is_empty() {
+                COUNT
+            } else {
+                indices.len()
+            } as u64;
+            assert_eq!(plan["job"]["planned_files"], expected_count, "{plan}");
+            assert!(target.join(label).read_dir().is_err());
+            recovery(RecoveryCommand::Start { plan: job });
+            let mut previous_step = 0;
+            let mut retries = 0;
+            let mut consecutive = 0;
+            let mut max_ipc_ms = 0;
+            let result = until(Duration::from_secs(2700), || {
+                let poll = Instant::now();
+                let response = client.request(Command::Recovery(RecoveryCommand::Status {
+                    job,
+                    page: Page {
+                        offset: 0,
+                        limit: Some(1),
+                    },
+                }));
+                let result = match response {
+                    Ok(Payload::Backup(data)) => {
+                        consecutive = 0;
+                        max_ipc_ms = max_ipc_ms.max(poll.elapsed().as_millis());
+                        data
+                    }
+                    Err(error) if error.code == "TRANSPORT_UNAVAILABLE" && consecutive < 3 => {
+                        retries += 1;
+                        consecutive += 1;
+                        thread::sleep(Duration::from_secs(1));
+                        return None;
+                    }
+                    reply => panic!("restore status unavailable: {reply:?}"),
+                };
+                let restored = result["job"]["restored_files"].as_u64().unwrap();
+                if restored / 10_000 > previous_step {
+                    println!("STAGE92_RESTORE label={label} files={restored}");
+                    previous_step = restored / 10_000;
+                }
+                if matches!(
+                    result["job"]["state"].as_str(),
+                    Some("pending" | "preparing" | "in_progress" | "verifying")
+                ) {
+                    thread::sleep(Duration::from_millis(900));
+                    None
+                } else {
+                    Some(result)
+                }
+            });
+            assert_eq!(result["job"]["state"], "completed", "{result}");
+            assert_eq!(result["job"]["restored_files"], expected_count, "{result}");
+            println!(
+                "STAGE92_STATUS label={label} transport_retries={retries} max_successful_ms={max_ipc_ms}"
+            );
+        });
+        let verify = |index| {
+            let relative = path(index);
+            let saved = fs::read(target.join(label).join(&relative)).unwrap();
+            assert_eq!(
+                Sha256::digest(saved),
+                Sha256::digest(contents(index)),
+                "{relative}"
+            );
+        };
+        if indices.is_empty() {
+            for index in 0..COUNT {
+                verify(index);
+            }
+            assert!(target.join(label).join("empty-directory").is_dir());
+            assert_eq!(fs::read_dir(target.join(label)).unwrap().count(), COUNT - 2);
+            assert_eq!(
+                fs::read_dir(target.join(label).join(&nested))
+                    .unwrap()
+                    .count(),
+                4
+            );
+        } else {
+            for &index in indices {
+                verify(index);
+            }
+            assert!(!target.join(label).join(path(1)).exists());
+        }
+    }
+    assert_eq!(
+        details(&client, origin).summary.state,
+        MonitoringState::Watching
+    );
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
+#[test]
+#[ignore = "requires the previous Fortress release built from ea7cd197 for bidirectional compatibility"]
+fn stage92_previous_binary() {
+    use sha2::{Digest, Sha256};
+    let previous =
+        std::env::var_os("FORTRESS_STAGE92_PREVIOUS_SERVICE").expect("previous release path");
+    let fixture = Fixture::new();
+    let input = fixture.root.join("legacy");
+    let output = fixture.root.join("new-restore");
+    let legacy_output = fixture.root.join("legacy-restore");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::create_dir(&legacy_output).unwrap();
+    let first = b"legacy point fixture";
+    let second = b"new point fixture";
+    fs::write(input.join("saved.txt"), first).unwrap();
+    let service = fixture.start_binary(Path::new(&previous), true, &[]);
+    let client = fixture.administrator();
+    let origin = add(&client, &input, true, Vec::new());
+    let point = closed_snapshot(&client, origin);
+    service.stop();
+
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let destination = add(&client, &output, true, Vec::new());
+    restore_file(&client, point, "saved.txt", destination, &output);
+    assert_eq!(
+        Sha256::digest(fs::read(output.join("verified/saved.txt")).unwrap()),
+        Sha256::digest(first)
+    );
+    fs::write(input.join("saved.txt"), second).unwrap();
+    let converted = capture_snapshot(&client, origin);
+    service.stop();
+
+    let service = fixture.start_binary(Path::new(&previous), true, &[]);
+    let client = fixture.administrator();
+    let destination = add(&client, &legacy_output, true, Vec::new());
+    restore_file(&client, converted, "saved.txt", destination, &legacy_output);
+    assert_eq!(
+        Sha256::digest(fs::read(legacy_output.join("verified/saved.txt")).unwrap()),
+        Sha256::digest(second)
+    );
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
+#[test]
+#[ignore = "native burst, lost notifications, and convergence on the Windows fixture"]
+fn stage92_native_rescan() {
+    use fortress_ipc::{BackupMode, BackupPolicy};
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let source = fixture.root.join("observed");
+    let target = fixture.root.join("restored");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let original = b"stable before burst";
+    let changed = b"fresh after burst";
+    fs::write(source.join("document.txt"), original).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: BackupPolicy {
+                mode: BackupMode::Manual,
+                ..Default::default()
+            },
+        },
+    );
+    let origin = add(&client, &source, true, Vec::new());
+    let saved = closed_snapshot(&client, origin);
+    let destination = add(&client, &target, true, Vec::new());
+    watching(&client, origin);
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let source = &source;
+            scope.spawn(move || {
+                for number in 0..650 {
+                    let path =
+                        source.join(format!("burst-{worker}-{number:04}-{}", "x".repeat(60)));
+                    fs::write(&path, b"transient fixture").unwrap();
+                    fs::remove_file(path).unwrap();
+                }
+            });
+        }
+        fs::write(source.join("document.txt"), changed).unwrap();
+        fs::write(source.join("remaining.txt"), b"present at convergence").unwrap();
+    });
+    let status = until(Duration::from_secs(45), || {
+        let status = details(&client, origin);
+        (status.summary.state == MonitoringState::Watching
+            && status.indexed_entries == 2
+            && status.counters.rescans > 0
+            && status.counters.native_gaps + status.counters.dropped > 0)
+            .then_some(status)
+    });
+    println!(
+        "STAGE92_RESCAN {}",
+        serde_json::to_string(&status.counters).unwrap()
+    );
+    let renewed = capture_snapshot(&client, origin);
+    restore_file(&client, saved, "document.txt", destination, &target);
+    assert_eq!(
+        Sha256::digest(fs::read(target.join("verified/document.txt")).unwrap()),
+        Sha256::digest(original)
+    );
+    restore_file(&client, renewed, "remaining.txt", destination, &target);
+    assert_eq!(
+        Sha256::digest(fs::read(target.join("verified/remaining.txt")).unwrap()),
+        Sha256::digest(b"present at convergence")
+    );
+    assert_eq!(fs::read(source.join("document.txt")).unwrap(), changed);
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
+#[test]
+#[ignore = "stop the isolated Windows service during a backup above the previous limit"]
+fn stage92_interrupted_large_capture() {
+    use fortress_ipc::{BackupMode, BackupPolicy};
+    let fixture = Fixture::new();
+    let source = fixture.root.join("interrupted");
+    let target = fixture.root.join("retained");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let bytes = b"previous point";
+    fs::write(source.join("prior.txt"), bytes).unwrap();
+    let mut service = fixture.start(true);
+    let client = fixture.administrator();
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: BackupPolicy {
+                mode: BackupMode::Manual,
+                ..Default::default()
+            },
+        },
+    );
+    let origin = add(&client, &source, true, Vec::new());
+    let before = closed_snapshot(&client, origin);
+    for index in 0..16_385 {
+        fs::write(
+            source.join(format!("f{index:06}.txt")),
+            b"remaining fixture",
+        )
+        .unwrap();
+    }
+    let job = store_result(&client, BackupCommand::Create { directory: origin })["job"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    until(Duration::from_secs(25), || {
+        let status = store_result(&client, BackupCommand::Job { id: job });
+        (status["state"] == "running" && status["processed"].as_u64()? > 0).then_some(())
+    });
+    let child = service.0.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(service);
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let status = store_result(&client, BackupCommand::Job { id: job });
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert!(status["snapshot"].is_null(), "{status}");
+    let destination = add(&client, &target, true, Vec::new());
+    restore_file(&client, before, "prior.txt", destination, &target);
+    assert_eq!(fs::read(target.join("verified/prior.txt")).unwrap(), bytes);
+    let recovered = capture_snapshot(&client, origin);
+    assert_ne!(recovered, before);
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
+#[test]
+#[ignore = "Windows IPC progress, cancellation, authorization and single-use confirmation of large plans"]
+fn stage92_plan_control() {
+    use fortress_ipc::{BackupMode, BackupPolicy};
+    const COUNT: usize = 24_000;
+    let fixture = Fixture::new();
+    let source = fixture.root.join("planning-source");
+    let target = fixture.root.join("planning-destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    for index in 0..COUNT {
+        fs::write(
+            source.join(format!("f{index:06}.txt")),
+            b"protected fixture",
+        )
+        .unwrap();
+    }
+    let mut service = fixture.start(true);
+    let mut client = fixture.administrator();
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: BackupPolicy {
+                mode: BackupMode::Manual,
+                ..Default::default()
+            },
+        },
+    );
+    let origin = add(&client, &source, true, Vec::new());
+    let output = add(&client, &target, true, Vec::new());
+    client.request(Command::Pause { id: output }).unwrap();
+    let point = until(Duration::from_secs(300), || {
+        let values = store_result(
+            &client,
+            BackupCommand::Snapshots {
+                directory: Some(origin),
+                after: None,
+                limit: 1,
+            },
+        );
+        let point = values["items"].as_array()?.first()?;
+        (point["state"] == "completed").then(|| point["id"].as_str().unwrap().parse().unwrap())
+    });
+    let new_plan = |client: &Client, paths| {
+        let Payload::Backup(result) = client
+            .request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+                source: RestoreSource::Snapshot { id: point, paths },
+                destination: Some(output),
+                subdirectory: Some("confirmed".into()),
+                policy: ConflictPolicy::FailOnConflict,
+                bytes_per_second: None,
+            })))
+            .unwrap()
+        else {
+            panic!("expected a recovery plan")
+        };
+        assert_eq!(result["job"]["state"], "planning");
+        assert!(result["job"]["planning"]["total_steps"].is_number());
+        result["job"]["id"].as_str().unwrap().parse().unwrap()
+    };
+    let status = |client: &Client, job| {
+        let Payload::Backup(result) = client
+            .request(Command::Recovery(RecoveryCommand::Status {
+                job,
+                page: Page {
+                    offset: 0,
+                    limit: Some(1),
+                },
+            }))
+            .unwrap()
+        else {
+            panic!("expected recovery status")
+        };
+        result
+    };
+    let cancelled = new_plan(&client, Vec::new());
+    assert!(
+        client
+            .request(Command::Recovery(RecoveryCommand::Start {
+                plan: cancelled
+            }))
+            .is_err()
+    );
+    let progress = until(Duration::from_secs(20), || {
+        let result = status(&client, cancelled);
+        if result["job"]["state"] == "planning" {
+            assert!(result["entries"]["items"].as_array().unwrap().is_empty());
+        }
+        let steps = &result["job"]["planning"];
+        (steps["processed_steps"].as_u64()? > 0).then(|| steps.clone())
+    });
+    assert_eq!(progress["total_steps"], 2 * COUNT as u64);
+    assert!(progress["processed_steps"].as_u64().unwrap() <= 2 * COUNT as u64);
+    client
+        .request(Command::Recovery(RecoveryCommand::Cancel {
+            job: cancelled,
+        }))
+        .unwrap();
+    assert_eq!(status(&client, cancelled)["job"]["state"], "cancelled");
+    assert!(!target.join("confirmed").exists());
+
+    let interrupted = new_plan(&client, Vec::new());
+    until(Duration::from_secs(20), || {
+        (status(&client, interrupted)["job"]["planning"]["processed_steps"].as_u64()? > 0)
+            .then_some(())
+    });
+    let child = service.0.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(service);
+    service = fixture.start(true);
+    client = fixture.administrator();
+    assert_eq!(status(&client, interrupted)["job"]["state"], "interrupted");
+    assert!(!target.join("confirmed").exists());
+
+    let ready = new_plan(&client, vec!["f000001.txt".into()]);
+    until(Duration::from_secs(30), || {
+        (status(&client, ready)["job"]["state"] == "planned").then_some(())
+    });
+    assert!(!target.join("confirmed").exists());
+    client
+        .request(Command::Admin(AdminCommand::Logout))
+        .unwrap();
+    assert!(
+        client
+            .request(Command::Recovery(RecoveryCommand::Start { plan: ready }))
+            .is_err()
+    );
+    client = fixture.administrator();
+    client
+        .request(Command::Recovery(RecoveryCommand::Start { plan: ready }))
+        .unwrap();
+    assert!(
+        client
+            .request(Command::Recovery(RecoveryCommand::Start { plan: ready }))
+            .is_err()
+    );
+    until(Duration::from_secs(20), || {
+        (status(&client, ready)["job"]["state"] == "completed").then_some(())
+    });
+    assert_eq!(
+        fs::read(target.join("confirmed/f000001.txt")).unwrap(),
+        b"protected fixture"
+    );
+    println!("STAGE92_PLAN_CONTROL {progress}");
+    service.stop();
+    assert!(
+        fs::read_dir(fixture.root.join("state/sqlite-temp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    stage9_vault_check(&fixture.root);
 }
 
 #[test]

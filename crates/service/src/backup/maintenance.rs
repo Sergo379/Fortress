@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 
@@ -170,13 +169,25 @@ pub fn verify(
         VerifyTarget::Object(id) => examine(&id)?,
         VerifyTarget::Snapshot(id) => {
             let id = id.to_string();
-            match db::load_manifest(db, &store.keys, &id) {
-                Ok(entries) => {
-                    let mut ids = HashSet::new();
-                    for file in entries.into_iter().filter_map(|entry| entry.file) {
-                        if ids.insert(file.object.clone()) {
-                            examine(&file.object)?;
-                        }
+            match db::read_manifest(db, &store.keys, &id, |_| gate.check()) {
+                Ok(_) => {
+                    let mut stmt = db
+                        .prepare_cached(
+                            "SELECT DISTINCT v.object_id
+                        FROM snapshot_entries e JOIN file_versions v ON v.id=e.version_id
+                        WHERE e.snapshot_id=?1 ORDER BY v.object_id",
+                        )
+                        .map_err(sql)?;
+                    let mut rows = stmt.query([&id]).map_err(sql)?;
+                    while let Some(row) = rows.next().map_err(sql)? {
+                        gate.check()?;
+                        examine(
+                            row.get_ref(0)
+                                .and_then(|value| {
+                                    value.as_str().map_err(|_| rusqlite::Error::InvalidQuery)
+                                })
+                                .map_err(sql)?,
+                        )?;
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => damaged += 1,
@@ -224,7 +235,10 @@ pub fn verify(
                 }
                 for id in ids {
                     gate.check()?;
-                    if db::load_manifest(db, &store.keys, &id).is_err() {
+                    if let Err(error) = db::read_manifest(db, &store.keys, &id, |_| gate.check()) {
+                        if error.kind() != io::ErrorKind::InvalidData {
+                            return Err(error);
+                        }
                         damaged += 1;
                         db.execute(
                             "UPDATE snapshots SET integrity='damaged' WHERE id=?1",
@@ -303,6 +317,8 @@ fn candidates(db: &Connection, automatic: bool) -> io::Result<Vec<String>> {
         let mut stmt = db.prepare_cached("SELECT id,created_utc_ms,pinned,
             EXISTS(SELECT 1 FROM snapshot_entries e JOIN file_versions v ON v.id=e.version_id WHERE e.snapshot_id=s.id AND v.protected=1)
             OR EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=s.id)
+            OR EXISTS(SELECT 1 FROM recovery_jobs j WHERE j.state='planning' AND j.cancel=0
+                AND json_extract(j.source,'$.id')=s.id)
             OR EXISTS(SELECT 1 FROM incident_points p WHERE p.snapshot=s.id AND p.leased=1)
             FROM snapshots s WHERE directory_id=?1 AND state IN ('completed','partial') ORDER BY id DESC").map_err(sql)?;
         let mut versions = stmt.query([id]).map_err(sql)?;
@@ -371,8 +387,7 @@ pub fn prune(
     gate: &Gate,
     automatic: bool,
 ) -> io::Result<Value> {
-    let selected = candidates(db, automatic)?;
-    if automatic && selected.is_empty() {
+    if automatic && candidates(db, true)?.is_empty() {
         return Ok(json!({"snapshots_removed":0,"objects_removed":0}));
     }
     // Verify the reference graphs before any destructive operation. The worker
@@ -389,21 +404,30 @@ pub fn prune(
         }
         for id in ids {
             gate.check()?;
-            db::load_manifest(db, &store.keys, &id)?;
+            db::read_manifest(db, &store.keys, &id, |_| gate.check())?;
             cursor = id;
         }
     }
     let mut removed = 0;
     {
-        let tx = db.transaction().map_err(sql)?;
-        for id in &selected {
-            if tx.execute("DELETE FROM snapshots WHERE id=?1 AND pinned=0
-                AND NOT EXISTS(SELECT 1 FROM leased_recovery_entries r WHERE json_extract(r.source,'$.id')=?1)
-                AND NOT EXISTS(SELECT 1 FROM incident_points p WHERE p.snapshot=?1 AND p.leased=1)",
-                [id]).map_err(sql)? == 1 {
-                tx.execute("UPDATE backup_jobs SET snapshot_id=NULL WHERE snapshot_id=?1", [id]).map_err(sql)?;
-                removed+=1;
-            }
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        // Policies, pins and recovery/incident leases may have changed while
+        // reading the manifests. Re-evaluate under the publication lock.
+        let selected = candidates(&tx, automatic)?;
+        if automatic && selected.is_empty() {
+            return Ok(json!({"snapshots_removed":0,"objects_removed":0}));
+        }
+        for id in selected {
+            removed += tx
+                .execute("DELETE FROM snapshots WHERE id=?1", [&id])
+                .map_err(sql)?;
+            tx.execute(
+                "UPDATE backup_jobs SET snapshot_id=NULL WHERE snapshot_id=?1",
+                [&id],
+            )
+            .map_err(sql)?;
         }
         tx.execute("DELETE FROM file_versions AS v WHERE protected=0 AND NOT EXISTS(
             SELECT 1 FROM snapshot_entries e WHERE e.version_id=v.id)

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fortress_core::{
-    DirectoryConfig, DirectoryId, DirectoryMonitor, FileChange, FileOperation, MonitorUpdate,
-    PlatformAdapter, ProtectionPolicy,
+    DirectoryConfig, DirectoryId, DirectoryMonitor, FileChange, FileOperation, MonitorGap,
+    MonitorUpdate, PlatformAdapter, ProtectionPolicy,
 };
 use fortress_platform_windows::WindowsAdapter;
 
@@ -55,8 +55,9 @@ fn native_queue_overflow_is_reported() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "expected overflow indication");
         match monitor.next(Some(remaining)).unwrap() {
-            Some(MonitorUpdate::RescanRequired(directory_id)) => {
+            Some(MonitorUpdate::RescanRequired(directory_id, gap)) => {
                 assert_eq!(directory_id, id);
+                assert_eq!(gap, MonitorGap::KernelOverflow);
                 break;
             }
             Some(MonitorUpdate::File(_)) => {}

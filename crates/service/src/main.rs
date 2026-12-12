@@ -3,6 +3,7 @@
 mod admin;
 mod backup;
 mod integrity;
+mod inventory;
 mod journal;
 mod kernel_audit;
 mod queue;
@@ -319,7 +320,7 @@ fn legacy_watch(root: PathBuf) -> io::Result<()> {
                 record.event_id = Some(event.id);
                 record
             }
-            MonitorUpdate::RescanRequired(id) => {
+            MonitorUpdate::RescanRequired(id, _) => {
                 let mut record = LogRecord::new(LogLevel::Warn, MessageCode::MonitorRescanRequired);
                 record.directory_id = Some(id);
                 record
