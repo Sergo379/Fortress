@@ -135,6 +135,14 @@ impl FileChange {
     }
 }
 
+/// Opaque version evidence in the filesystem namespace of the watched root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileVersion {
+    pub file_id: u64,
+    pub creation_token: i64,
+    pub change_token: i64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileEvent {
     pub id: EventId,
@@ -147,6 +155,7 @@ pub struct FileEvent {
     pub file_size: Option<u64>,
     pub previous_file_size: Option<u64>,
     pub modified_at: Option<SystemTime>,
+    pub version: Option<FileVersion>,
     pub is_link: bool,
 }
 
@@ -163,6 +172,7 @@ impl FileEvent {
             file_size: None,
             previous_file_size: None,
             modified_at: None,
+            version: None,
             is_link: false,
         }
     }

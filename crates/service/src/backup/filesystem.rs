@@ -27,6 +27,7 @@ pub struct Gate {
     rate: u64,
     cancellation: Option<Arc<AtomicBool>>,
     paced_until: Cell<Option<Instant>>,
+    deadline: Option<Instant>,
 }
 
 impl Gate {
@@ -36,6 +37,7 @@ impl Gate {
             rate,
             cancellation: None,
             paced_until: Cell::new(None),
+            deadline: None,
         }
     }
 
@@ -48,16 +50,28 @@ impl Gate {
         Self::new(self.stop.clone(), self.rate)
     }
 
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     pub fn unpaced(&self) -> Self {
         Self {
             stop: self.stop.clone(),
             rate: 0,
             cancellation: self.cancellation.clone(),
             paced_until: Cell::new(None),
+            deadline: self.deadline,
         }
     }
 
     pub fn check(&self) -> io::Result<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         if self
             .cancellation
             .as_ref()

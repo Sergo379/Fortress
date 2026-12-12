@@ -127,3 +127,12 @@ pub fn identity(file: &File) -> io::Result<(String, i64)> {
         ctime,
     ))
 }
+
+pub fn watch_version(_identity: &str, _change_token: i64) -> Option<fortress_core::FileVersion> {
+    // Inotify notifications do not carry a comparable descriptor version.
+    None
+}
+
+pub fn source_busy(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+}

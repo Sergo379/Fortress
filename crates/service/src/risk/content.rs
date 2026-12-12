@@ -2,6 +2,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use fortress_core::FileVersion;
 use serde::Serialize;
 
 use crate::{
@@ -14,6 +15,7 @@ use super::model::ContentSignal;
 const VERIFIED_ZERO_FILL: &str = "CONTENT_VERIFIED_ZERO_FILL";
 const MINIMUM_COMPARABLE_BYTES: usize = 64;
 const MINIMUM_NONZERO_REFERENCE_BYTES: usize = 16;
+pub(super) const BUDGET_LIMIT: &str = "CONTENT_BUDGET_OR_CANCELLED";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
@@ -28,6 +30,19 @@ pub struct Report {
 }
 
 impl Report {
+    pub(super) fn missing(code: &'static str, relative: &Path) -> Self {
+        Self {
+            code,
+            format: format(relative),
+            bytes: 0,
+            file_size: None,
+            entropy_milli: None,
+            entropy_change_milli: None,
+            size_changed: None,
+            feature_bp: None,
+        }
+    }
+
     pub(super) fn signal(&self) -> Option<ContentSignal> {
         self.feature_bp.map(|score| {
             if self.code == VERIFIED_ZERO_FILL {
@@ -46,6 +61,7 @@ pub struct Sample<'a> {
     pub until: Instant,
     pub stop: &'a Stop,
     pub previous: Option<&'a [u8]>,
+    pub expected: Option<(FileVersion, u64)>,
 }
 
 pub fn inspect(sample: Sample<'_>) -> Report {
@@ -53,22 +69,24 @@ pub fn inspect(sample: Sample<'_>) -> Report {
 }
 
 pub(super) fn inspect_with(sample: Sample<'_>, after_read: impl FnOnce()) -> Report {
-    let format = format(sample.relative);
-    let mut report = Report {
-        code: "CONTENT_UNAVAILABLE",
-        format,
-        bytes: 0,
-        file_size: None,
-        entropy_milli: None,
-        entropy_change_milli: None,
-        size_changed: None,
-        feature_bp: None,
-    };
+    let mut report = Report::missing("CONTENT_UNAVAILABLE", sample.relative);
     let result = (|| -> io::Result<()> {
         check(sample.stop, sample.until)?;
-        let mut file = native::read_source(sample.root, sample.relative)?;
+        let opened = native::read_source(sample.root, sample.relative);
+        if opened.as_ref().is_err_and(native::source_busy) {
+            report.code = "CONTENT_READ_BUSY";
+            return Ok(());
+        }
+        let mut file = opened?;
         let before = mark(&file)?;
         report.file_size = Some(before.length);
+        if let Some((version, length)) = sample.expected
+            && (native::watch_version(&before.identity, before.changed) != Some(version)
+                || before.length != length)
+        {
+            report.code = "CONTENT_OBSERVED_VERSION_UNAVAILABLE";
+            return Ok(());
+        }
         let mut prefix = zeroize::Zeroizing::new(vec![0; sample.limit.min(8192)]);
         let mut read = 0;
         while read < prefix.len() {
@@ -84,7 +102,7 @@ pub(super) fn inspect_with(sample: Sample<'_>, after_read: impl FnOnce()) -> Rep
         crate::backup::filesystem::restate(sample.root, sample.relative, &file, &before)?;
         check(sample.stop, sample.until)?;
         let mut determined = analyze(
-            format,
+            report.format,
             &prefix[..read],
             before.length <= read as u64,
             sample.previous,
@@ -95,8 +113,9 @@ pub(super) fn inspect_with(sample: Sample<'_>, after_read: impl FnOnce()) -> Rep
     })();
     if let Err(error) = result {
         report.code = match error.kind() {
-            io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => "CONTENT_BUDGET_OR_CANCELLED",
+            io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => BUDGET_LIMIT,
             io::ErrorKind::WouldBlock => "CONTENT_CHANGED_DURING_READ",
+            io::ErrorKind::PermissionDenied => "CONTENT_READ_DENIED",
             _ => "CONTENT_UNAVAILABLE",
         };
     }

@@ -1,3 +1,4 @@
+mod analysis;
 mod content;
 mod model;
 mod policy;
@@ -25,14 +26,11 @@ use crate::{
     backup::{Backup, database, filesystem::now, recovery},
     settings::SavedDirectory,
 };
+use analysis::{Analysis, Candidate};
 use model::{AssessmentInput, Level, Model, Observation};
 
 const CAPACITY: usize = 512;
-const SAMPLE_PATHS: usize = 8;
-const SAMPLE_PATH_BYTES: usize = 1024;
 const TICK_MS: u64 = 125;
-const SAMPLE_INTERVAL: u64 = 1_500;
-const CONTENT_LIFETIME: u64 = 10_000;
 const DATABASE_UPDATE_INTERVAL: u64 = 1_000;
 
 #[derive(Clone, Default, Serialize)]
@@ -51,11 +49,18 @@ struct Feed {
 struct Input {
     directories: Vec<SavedDirectory>,
     stats: HashMap<DirectoryId, Feed>,
-    events: VecDeque<(DirectoryId, Observation)>,
+    events: VecDeque<(DirectoryId, InputEvent)>,
     closed: bool,
     refresh: bool,
     changed: bool,
     high_water: usize,
+}
+
+struct InputEvent {
+    observation: Observation,
+    candidate: Option<Candidate>,
+    invalidates: Option<u64>,
+    missing_path: bool,
 }
 
 pub struct Signals {
@@ -205,39 +210,62 @@ impl Signals {
         };
         let sample = event.object == ObjectKind::File
             && matches!(operation, FileOperation::Modify | FileOperation::Rename);
-        let sample = sample
-            .then(|| {
-                path.to_str()
-                    .filter(|path| path.len() <= SAMPLE_PATH_BYTES)
-                    .map(str::to_owned)
-            })
-            .flatten();
+        let tick = self.tick();
         let utc = event
             .observed_at
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis()
             .min(i64::MAX as u128) as i64;
+        let fingerprint = self.hashing.hash_one(path);
+        let size_changed = event
+            .file_size
+            .zip(event.previous_file_size)
+            .map(|(size, before)| size != before);
+        let sample = sample
+            .then(|| {
+                path.to_str()
+                    .filter(|path| path.len() <= analysis::PATH_BYTES)
+                    .map(|path| {
+                        Candidate::new(
+                            path,
+                            fingerprint,
+                            event.version.zip(event.file_size),
+                            tick,
+                            utc,
+                            extension_changed || size_changed == Some(true),
+                        )
+                    })
+            })
+            .flatten();
+        let missing_path = sample.is_none()
+            && event.object == ObjectKind::File
+            && matches!(operation, FileOperation::Modify | FileOperation::Rename);
+        let invalidates = match &event.change {
+            FileChange::Renamed { from, .. } => Some(self.hashing.hash_one(from.as_path())),
+            _ => None,
+        };
         input.events.push_back((
             event.directory_id,
-            Observation {
-                tick: self.tick(),
-                utc,
-                fingerprint: self.hashing.hash_one(path),
-                operation,
-                object: event.object,
-                extension_changed: extension_changed && !publishing,
-                moved: moved && !publishing,
-                size_changed: event
-                    .file_size
-                    .zip(event.previous_file_size)
-                    .map(|(size, before)| size != before),
-                truncated: event.file_size == Some(0)
-                    && event.previous_file_size.is_some_and(|size| size != 0),
-                nonempty: event.file_size.is_some_and(|size| size != 0),
-                attributed: event.process_id.is_some(),
-                path: sample,
-                known_before: event.previous_file_size.is_some(),
+            InputEvent {
+                candidate: sample,
+                invalidates,
+                missing_path,
+                observation: Observation {
+                    tick,
+                    utc,
+                    fingerprint,
+                    operation,
+                    object: event.object,
+                    extension_changed: extension_changed && !publishing,
+                    moved: moved && !publishing,
+                    size_changed,
+                    truncated: event.file_size == Some(0)
+                        && event.previous_file_size.is_some_and(|size| size != 0),
+                    nonempty: event.file_size.is_some_and(|size| size != 0),
+                    attributed: event.process_id.is_some(),
+                    known_before: event.previous_file_size.is_some(),
+                },
             },
         ));
         input.high_water = input.high_water.max(input.events.len());
@@ -259,6 +287,7 @@ struct Live {
     maximum_registration_us: u64,
     persistence_errors: u64,
     ring_bytes: usize,
+    analysis_restart_gap: bool,
 }
 
 pub struct Risk {
@@ -277,15 +306,12 @@ struct View {
     reconciled: u64,
     recorded: Option<String>,
     next_write: u64,
-    next_sample: u64,
-    candidates: VecDeque<(u64, String)>,
-    reports: Vec<content::Report>,
-    last_sample: u64,
+    analysis: Analysis,
+    next_analysis_warning: u64,
     contextual: bool,
     current: Level,
     incomplete_until: u64,
     reviewed_event: Option<u64>,
-    discarded_candidates: u64,
 }
 
 impl View {
@@ -300,28 +326,29 @@ impl View {
             reconciled: 0,
             recorded: None,
             next_write: 0,
-            next_sample: 0,
-            candidates: VecDeque::with_capacity(SAMPLE_PATHS),
-            reports: Vec::new(),
-            last_sample: 0,
+            analysis: Analysis::default(),
+            next_analysis_warning: 0,
             contextual: false,
             current: Level::Normal,
             incomplete_until: 0,
             reviewed_event: None,
-            discarded_candidates: 0,
         }
     }
 
-    fn observe(&mut self, event: Observation) {
+    fn observe(&mut self, input: InputEvent) {
+        let event = input.observation;
         self.latest = Some(event.tick);
         self.model.record(&event);
-        if let Some(path) = event.path {
-            self.candidates.retain(|(_, candidate)| candidate != &path);
-            if self.candidates.len() == SAMPLE_PATHS {
-                self.candidates.pop_front();
-                self.discarded_candidates += 1;
+        if self.policy.analysis == fortress_ipc::AnalysisDepth::Full {
+            if let Some(previous) = input.invalidates {
+                self.analysis.invalidate(previous, None, event.tick);
             }
-            self.candidates.push_back((event.tick, path));
+            self.analysis
+                .invalidate(event.fingerprint, input.candidate, event.tick);
+            if input.missing_path {
+                self.analysis
+                    .note("CONTENT_OBSERVED_PATH_UNAVAILABLE", event.tick);
+            }
         }
     }
 }
@@ -388,6 +415,9 @@ impl Risk {
                     "inspections":live.inspections,"content_bytes":live.content_bytes,"analysis_limits":live.content_budget_limited,
                     "evaluations":live.evaluations,"maximum_queue_ms":live.maximum_queue_ms,
                     "maximum_evaluation_us":live.maximum_evaluation_us,"maximum_registration_us":live.maximum_registration_us,
+                    "analysis_restart_gap":live.analysis_restart_gap,
+                    "analysis_queue_memory_bound_bytes":Analysis::memory_bound()*input.directories.len(),
+                    "content_analysis":live.entries.iter().map(|(id, entry)| json!({"directory":id,"analysis":entry["analysis"]})).collect::<Vec<_>>(),
                     "persistence_errors":live.persistence_errors,
                     "raw":input.stats.values().map(|feed|feed.raw).sum::<u64>(),
                     "normalized":input.stats.values().map(|feed|feed.normalized).sum::<u64>(),
@@ -464,7 +494,25 @@ impl Risk {
         let database = self.database().ok();
         self.live.lock().expect("risk status").database_ok = database.is_some();
         let conn = database.as_ref();
+        let restart_gap = match conn.map(repository::begin_analysis_session) {
+            Some(Ok(previous)) => previous,
+            Some(Err(error)) => {
+                journal.write(
+                    "WARN",
+                    "RISK_ANALYSIS_SESSION_UNAVAILABLE",
+                    None,
+                    error.raw_os_error(),
+                );
+                true
+            }
+            None => true,
+        };
+        self.live.lock().expect("risk status").analysis_restart_gap = restart_gap;
+        if restart_gap {
+            journal.write("WARN", "RISK_ANALYSIS_RESTART_GAP", None, None);
+        }
         let mut roots = HashMap::<DirectoryId, View>::new();
+        let mut startup_gap = restart_gap;
         let mut pending = VecDeque::with_capacity(CAPACITY);
         let mut next_tick = 0_u64;
         let mut next_rotation = 0;
@@ -474,10 +522,11 @@ impl Risk {
                 while input.events.is_empty() && !input.changed && !input.closed {
                     let tick = self.signals.tick();
                     let active = roots.values().any(|root| {
-                        root.latest.is_some_and(|last| {
-                            tick.saturating_sub(last)
-                                < u64::from(root.policy.windows_seconds[2]) * 1000 + 2_500
-                        })
+                        root.analysis.active()
+                            || root.latest.is_some_and(|last| {
+                                tick.saturating_sub(last)
+                                    < u64::from(root.policy.windows_seconds[2]) * 1000 + 2_500
+                            })
                     });
                     if active {
                         let delta = next_tick.saturating_sub(tick);
@@ -495,6 +544,21 @@ impl Risk {
                     }
                 }
                 if input.closed {
+                    let unfinished = !input.events.is_empty()
+                        || roots.values().any(|root| root.analysis.has_pending());
+                    drop(input);
+                    if unfinished {
+                        journal.write("WARN", "RISK_ANALYSIS_SHUTDOWN_PENDING", None, None);
+                    } else if let Some(conn) = conn
+                        && let Err(error) = repository::finish_analysis_session(conn)
+                    {
+                        journal.write(
+                            "WARN",
+                            "RISK_ANALYSIS_SESSION_UNAVAILABLE",
+                            None,
+                            error.raw_os_error(),
+                        );
+                    }
                     return Ok(());
                 }
                 std::mem::swap(&mut pending, &mut input.events);
@@ -509,16 +573,22 @@ impl Risk {
                     let (revision, policy) = conn
                         .and_then(|db| repository::effective(db, Some(saved.id)).ok())
                         .unwrap_or_else(|| (1, DetectionPolicy::default()));
-                    let root = roots
-                        .entry(saved.id)
-                        .or_insert_with(|| View::new(saved.clone(), revision, policy.clone()));
+                    let root = roots.entry(saved.id).or_insert_with(|| {
+                        let mut view = View::new(saved.clone(), revision, policy.clone());
+                        if startup_gap {
+                            view.analysis
+                                .note("RISK_ANALYSIS_RESTART_GAP", self.signals.tick());
+                        }
+                        view
+                    });
                     if root.policy.windows_seconds != policy.windows_seconds
                         || root.saved.paused != saved.paused
                     {
                         root.model = Model::new(&policy);
                         root.latest = None;
-                        root.reports.clear();
-                        root.candidates.clear();
+                        root.analysis.invalidate_all(self.signals.tick());
+                    } else if root.revision != revision || root.saved.options != saved.options {
+                        root.analysis.invalidate_all(self.signals.tick());
                     }
                     root.revision = revision;
                     root.policy = policy;
@@ -531,11 +601,12 @@ impl Risk {
                     root.recorded = recorded;
                     root.saved = saved;
                 }
+                startup_gap = false;
             }
             let tick = self.signals.tick();
             let mut queue_max = 0;
             for (id, event) in pending.drain(..) {
-                queue_max = queue_max.max(tick.saturating_sub(event.tick));
+                queue_max = queue_max.max(tick.saturating_sub(event.observation.tick));
                 if let Some(root) = roots.get_mut(&id)
                     && !root.saved.paused
                 {
@@ -571,18 +642,14 @@ impl Risk {
                 let reconciled = stats.reconciled != root.reconciled;
                 let gap = stats.gaps != stats.reconciled;
                 if recent {
+                    root.analysis.invalidate_all(tick);
                     root.incomplete_until =
                         tick.saturating_add(u64::from(root.policy.windows_seconds[2]) * 1000);
                 }
                 let incomplete = gap || recent || tick < root.incomplete_until;
-                let peak_content = if tick.saturating_sub(root.last_sample) <= CONTENT_LIFETIME {
-                    root.reports
-                        .iter()
-                        .filter_map(content::Report::signal)
-                        .max_by_key(|signal| signal.points())
-                } else {
-                    None
-                };
+                root.analysis.advance(tick);
+                let peak_content = root.analysis.signal();
+                let reports = root.analysis.reports();
                 let start = Instant::now();
                 let score = root.model.assess(AssessmentInput {
                     directory: *id,
@@ -598,12 +665,37 @@ impl Risk {
                 });
                 let evaluation = start.elapsed().as_micros() as u64;
                 root.contextual = score.contextual;
-                let decision = policy::decide(
+                let mut decision = policy::decide(
                     &score,
                     gap || recent,
                     root.saved.options.profile,
                     &root.policy,
                 );
+                if root.analysis.request(score.next_analysis, tick) && !root.saved.paused {
+                    let due = (root.analysis.next_pass, *id, score.onset_utc);
+                    if content_due.is_none_or(|current: (u64, DirectoryId, i64)| due.0 < current.0)
+                    {
+                        content_due = Some(due);
+                    }
+                }
+                let analysis = root.analysis.status(tick);
+                if analysis.unresolved() && !root.saved.paused {
+                    if !decision.investigation {
+                        decision.investigation = true;
+                        decision.audit_plan.push("investigate");
+                    }
+                    if !decision.register_incident && score.level == Level::Normal {
+                        decision.recommendation = "RISK_ANALYSIS_UNCERTAIN";
+                    }
+                }
+                if analysis.incomplete && tick >= root.next_analysis_warning && !root.saved.paused {
+                    if let Some(reason) = analysis.last_reason
+                        && reason != "RISK_ANALYSIS_RESTART_GAP"
+                    {
+                        journal.write("WARN", reason, Some(*id), None);
+                    }
+                    root.next_analysis_warning = tick.saturating_add(analysis::LIFETIME);
+                }
                 let upgrade = score.level > root.current;
                 root.current = score.level;
                 let mut write_us = 0;
@@ -625,7 +717,7 @@ impl Risk {
                             decision: &decision,
                             gap: gap || recent,
                             reconciled,
-                            content: &root.reports,
+                            content: &reports,
                         },
                     ) {
                         Ok(record) => {
@@ -659,21 +751,13 @@ impl Risk {
                     root.gaps = stats.gaps;
                     root.reconciled = stats.reconciled;
                 }
-                if content_due.is_none()
-                    && score.next_analysis
-                    && !root.saved.paused
-                    && tick >= root.next_sample
-                    && !root.candidates.is_empty()
-                {
-                    content_due = Some((*id, score.onset_utc));
-                }
                 let window_age = root.latest.map(|last| tick.saturating_sub(last));
                 latest.insert(
                     *id,
                     json!({"directory":id,"name":root.saved.options.name,"assessment":score,
                     "incident":root.recorded,"telemetry":stats,"last_event_age_ms":window_age,
-                    "decision":decision,"content":root.reports,"paused":root.saved.paused,
-                    "content_candidates_discarded":root.discarded_candidates}),
+                    "decision":decision,"content":reports,"analysis":analysis,"paused":root.saved.paused,
+                    "content_candidates_discarded":root.analysis.counters.overflow}),
                 );
                 let mut live = self.live.lock().expect("risk status");
                 live.evaluations += 1;
@@ -689,7 +773,7 @@ impl Risk {
                     .sum();
                 live.entries = latest;
             }
-            if let Some((id, onset)) = content_due
+            if let Some((_, id, onset)) = content_due
                 && let Some(view) = roots.get_mut(&id)
             {
                 self.sample(view, backup.zip(conn), onset, tick, stop);
@@ -715,54 +799,80 @@ impl Risk {
         tick: u64,
         stop: &Stop,
     ) {
-        root.next_sample = tick.saturating_add(SAMPLE_INTERVAL);
-        root.last_sample = tick;
-        root.reports.clear();
+        root.analysis.next_pass = tick.saturating_add(analysis::INTERVAL);
         let deadline =
             Instant::now() + Duration::from_millis(u64::from(root.policy.content_budget_ms));
         let mut total = 0;
         let mut limited = 0;
+        let mut inspected = 0;
         let mut reference_bytes = 0;
+        root.analysis.advance(self.signals.tick());
         for _ in 0..root.policy.content_files {
             if Instant::now() >= deadline || stop.wait(Some(Duration::ZERO)).unwrap_or(true) {
                 limited += 1;
                 break;
             }
-            let Some((observed, path)) = root.candidates.pop_back() else {
+            let Some(candidate) = root.analysis.take(self.signals.tick(), onset) else {
                 break;
             };
-            if tick.saturating_sub(observed) > CONTENT_LIFETIME {
-                continue;
-            }
-            let previous = backup.and_then(|(backup, db)| {
-                backup
-                    .risk_reference(
-                        db,
-                        root.saved.id,
-                        &path,
-                        onset,
-                        root.policy.content_bytes,
-                        stop,
-                    )
-                    .ok()
-                    .flatten()
-            });
-            reference_bytes += previous.as_ref().map_or(0, |bytes| bytes.len());
-            let report = content::inspect(content::Sample {
-                root: Path::new(&root.saved.options.path),
-                relative: Path::new(&path),
-                limit: root.policy.content_bytes.into(),
-                until: deadline,
-                stop,
-                previous: previous.as_ref().map(|bytes| bytes.as_slice()),
-            });
+            let (report, reference) = inspect_candidate(root, &candidate, backup, deadline, stop);
+            reference_bytes += reference;
             total += report.bytes;
-            limited += u64::from(report.code == "CONTENT_BUDGET_OR_CANCELLED");
-            root.reports.push(report);
+            limited += u64::from(report.code == content::BUDGET_LIMIT);
+            root.analysis.finish(candidate, report, self.signals.tick());
+            inspected += 1;
         }
         let mut live = self.live.lock().expect("risk status");
-        live.inspections += root.reports.len() as u64;
+        live.inspections += inspected;
         live.content_bytes += (total + reference_bytes) as u64;
         live.content_budget_limited += limited;
     }
+}
+
+fn inspect_candidate(
+    root: &View,
+    candidate: &Candidate,
+    backup: Option<(&Backup, &Connection)>,
+    deadline: Instant,
+    stop: &Stop,
+) -> (content::Report, usize) {
+    let relative = Path::new(candidate.path.as_ref());
+    if candidate.version.is_none() {
+        return (Analysis::missing_version(candidate), 0);
+    }
+    let gate = crate::backup::filesystem::Gate::new(stop.clone(), 0).until(deadline);
+    let previous = match backup
+        .map(|(backup, db)| {
+            backup.risk_reference(
+                db,
+                root.saved.id,
+                &candidate.path,
+                candidate.onset,
+                root.policy.content_bytes,
+                &gate,
+            )
+        })
+        .transpose()
+    {
+        Ok(value) => value.flatten(),
+        Err(error) => {
+            let code = match error.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut => content::BUDGET_LIMIT,
+                io::ErrorKind::WouldBlock => "CONTENT_REFERENCE_BUSY",
+                _ => "CONTENT_REFERENCE_UNAVAILABLE",
+            };
+            return (content::Report::missing(code, relative), 0);
+        }
+    };
+    let bytes = previous.as_ref().map_or(0, |sample| sample.len());
+    let report = content::inspect(content::Sample {
+        root: Path::new(&root.saved.options.path),
+        relative,
+        limit: root.policy.content_bytes.into(),
+        until: deadline,
+        stop,
+        previous: previous.as_ref().map(|sample| sample.as_slice()),
+        expected: candidate.version,
+    });
+    (report, bytes)
 }

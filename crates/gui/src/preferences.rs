@@ -256,6 +256,46 @@ impl Preferences {
 
     pub fn signal(self, code: &str) -> &str {
         let (en, ru) = match code {
+            "RISK_ANALYSIS_RESTART_GAP" => (
+                "Some analysis may be missing after the service restart",
+                "После перезапуска часть проверок могла быть потеряна",
+            ),
+            "CONTENT_QUEUE_SATURATED" => (
+                "Some file checks could not be queued",
+                "Для части файлов не хватило места в очереди проверок",
+            ),
+            "CONTENT_RETRIES_EXHAUSTED" | "CONTENT_ANALYSIS_EXPIRED" => (
+                "Additional file analysis could not be completed in time",
+                "Дополнительный анализ файла не удалось завершить вовремя",
+            ),
+            "CONTENT_READ_BUSY" | "CONTENT_REFERENCE_BUSY" => (
+                "The file or its reference is temporarily busy",
+                "Файл или его резервная версия временно заняты",
+            ),
+            "CONTENT_BUDGET_OR_CANCELLED" => {
+                ("The reading budget was exhausted", "Истёк бюджет чтения")
+            }
+            "CONTENT_OBSERVED_VERSION_UNAVAILABLE"
+            | "CONTENT_EVENT_SUPERSEDED"
+            | "CONTENT_CHANGED_DURING_READ" => (
+                "The file version from the event could not be confirmed",
+                "Не удалось подтвердить версию файла из события",
+            ),
+            "CONTENT_UNAVAILABLE"
+            | "CONTENT_READ_DENIED"
+            | "CONTENT_REFERENCE_UNAVAILABLE"
+            | "CONTENT_OBSERVED_PATH_UNAVAILABLE" => (
+                "Part of the evidence could not be read",
+                "Часть свидетельств недоступна для чтения",
+            ),
+            "CONTENT_OBSERVATION_GAP" => (
+                "A notification gap interrupted additional analysis",
+                "Из-за пропуска событий дополнительный анализ прерван",
+            ),
+            "CONTENT_FORMAT_UNDETERMINED" => (
+                "The sample did not provide enough evidence to assess its contents",
+                "Образец не дал достаточно сведений для оценки содержимого",
+            ),
             "RISK_VERIFIED_PREFIX_REGRESSION" => (
                 "Previously valid file format changed",
                 "Ранее корректный формат изменился",

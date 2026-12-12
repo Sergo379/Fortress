@@ -321,3 +321,26 @@ pub fn identity(file: &File) -> io::Result<(String, i64)> {
         basic.ChangeTime,
     ))
 }
+
+pub fn watch_version(identity: &str, change_token: i64) -> Option<fortress_core::FileVersion> {
+    let mut parts = identity.split(':');
+    let _volume = parts.next()?.parse::<u32>().ok()?;
+    let high = parts.next()?.parse::<u32>().ok()?;
+    let low = parts.next()?.parse::<u32>().ok()?;
+    let creation_token = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(fortress_core::FileVersion {
+        file_id: (u64::from(high) << 32) | u64::from(low),
+        creation_token,
+        change_token,
+    })
+}
+
+pub fn source_busy(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+    error.raw_os_error().is_some_and(|code| {
+        code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32
+    })
+}

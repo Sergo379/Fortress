@@ -100,14 +100,14 @@ impl Queue {
         true
     }
 
-    fn take(&self, until: Option<Instant>) -> Take {
+    fn take(&self, until: Option<Instant>) -> Result<Option<Work>, Closed> {
         let mut buffer = self.buffer.lock().expect("event queue lock");
         while buffer.items.is_empty() && !buffer.closed {
             match until {
                 Some(until) => {
                     let remaining = until.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return Take::Deadline;
+                        return Ok(None);
                     }
                     buffer = self
                         .ready
@@ -118,7 +118,7 @@ impl Queue {
                 None => buffer = self.ready.wait(buffer).expect("event queue lock"),
             }
         }
-        buffer.items.pop_front().map_or(Take::Closed, Take::Work)
+        buffer.items.pop_front().map(Some).ok_or(Closed)
     }
 
     pub fn snapshot(&self) -> (usize, usize, usize) {
@@ -132,11 +132,7 @@ impl Queue {
     }
 }
 
-enum Take {
-    Work(Work),
-    Deadline,
-    Closed,
-}
+struct Closed;
 
 struct Pending {
     item: Work,
@@ -169,9 +165,9 @@ pub fn process(queue: &Queue) {
         }
         let deadline = pending.values().map(|item| item.expires).min();
         match queue.take(deadline) {
-            Take::Work(item) => process_one(&mut pending, item, queue.risk.as_deref()),
-            Take::Deadline => {}
-            Take::Closed => break,
+            Ok(Some(item)) => process_one(&mut pending, item, queue.risk.as_deref()),
+            Ok(None) => {}
+            Err(Closed) => break,
         }
     }
     for (_, item) in pending {

@@ -298,6 +298,256 @@ fn stage91_native_profile() {
     stage9_vault_check(&fixture.root);
 }
 
+fn risk_data(client: &Client, command: RiskCommand) -> Value {
+    match client.request(Command::Risk(command)).unwrap() {
+        Payload::Risk(value) => value,
+        other => panic!("expected a risk response: {other:?}"),
+    }
+}
+
+fn closed_snapshot(client: &Client, directory: DirectoryId) -> fortress_core::SnapshotId {
+    until(Duration::from_secs(15), || {
+        let points = store_result(
+            client,
+            BackupCommand::Snapshots {
+                directory: Some(directory),
+                after: None,
+                limit: 4,
+            },
+        );
+        points["items"]
+            .as_array()?
+            .iter()
+            .find(|point| point["state"] == "completed")?["id"]
+            .as_str()?
+            .parse()
+            .ok()
+    })
+}
+
+fn hold_zeroed_fixture(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut writer = OpenOptions::new().write(true).open(path).unwrap();
+    writer.write_all(&[0; 96]).unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .unwrap()
+}
+
+fn wait_for_retry(client: &Client, id: DirectoryId) -> Value {
+    until(Duration::from_secs(8), || {
+        let row = risk_data(client, RiskCommand::Directory { id });
+        (row["analysis"]["retry_pending"].as_u64().unwrap_or(0) > 0).then_some(row)
+    })
+}
+
+#[test]
+#[ignore = "exercise deferred version checks under a live Windows watcher and concurrent jobs"]
+fn stage911_native_retry_under_load() {
+    use fortress_ipc::{BackupMode, BackupPolicy, RemoteCommand};
+    let fixture = Fixture::new();
+    let protected = fixture.root.join("retry-source");
+    let workload = fixture.root.join("retry-workload");
+    let output = fixture.root.join("retry-restore");
+    for path in [&protected, &workload, &output] {
+        fs::create_dir(path).unwrap();
+    }
+    let victim = protected.join("opaque.bin");
+    let original = [0x42; 96];
+    fs::write(&victim, original).unwrap();
+    let mut random = vec![0; 4 * 1024 * 1024];
+    getrandom::fill(&mut random).unwrap();
+    fs::write(workload.join("restore.bin"), &random).unwrap();
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: BackupPolicy {
+                mode: BackupMode::Manual,
+                ..BackupPolicy::default()
+            },
+        },
+    );
+    let source = add(&client, &protected, true, Vec::new());
+    let load = add(&client, &workload, true, Vec::new());
+    let target = add(&client, &output, true, Vec::new());
+    watching(&client, source);
+    watching(&client, load);
+    watching(&client, target);
+    let retained = closed_snapshot(&client, source);
+    let sample = closed_snapshot(&client, load);
+    let remote = configure_loopback(&client, 512 * 1024);
+    if remote {
+        remote_operation(&client, RemoteCommand::Sync);
+        until(Duration::from_secs(15), || {
+            (remote_operation(&client, RemoteCommand::Details)["state"] == "transferring")
+                .then_some(())
+        });
+    }
+    let pid = service.0.as_ref().unwrap().id();
+    phase(
+        "stage911_retry_and_concurrent_jobs",
+        pid,
+        volume_of(&protected),
+        || {
+            thread::scope(|threads| {
+                let changes = threads.spawn(|| {
+                    for index in 0..2_000 {
+                        fs::write(
+                            workload.join(format!("generated-{index:04}.txt")),
+                            b"isolated workload",
+                        )
+                        .unwrap();
+                    }
+                    capture_snapshot(&client, load)
+                });
+                let restoration =
+                    threads.spawn(|| restore_file(&client, sample, "restore.bin", target, &output));
+                let began = Instant::now();
+                let lock = hold_zeroed_fixture(&victim);
+                let before = wait_for_retry(&client, source);
+                assert_eq!(before["analysis"]["last_reason"], "CONTENT_READ_BUSY");
+                assert!(before["incident"].is_null());
+                assert_eq!(before["decision"]["investigation"], true);
+                drop(lock);
+                let detected = until(Duration::from_secs(9), || {
+                    let row = risk_data(&client, RiskCommand::Directory { id: source });
+                    row["incident"].is_string().then_some(row)
+                });
+                assert_eq!(detected["analysis"]["counters"]["retry_completed"], 1);
+                assert_eq!(detected["analysis"]["retry_pending"], 0);
+                assert_eq!(detected["decision"]["prevention_available"], false);
+                assert!(
+                    detected["assessment"]["incident_signals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|code| code == "RISK_VERIFIED_ZERO_FILL")
+                );
+                if let Some(cli) = std::env::var_os("FORTRESS_STAGE91_TEST_CLI") {
+                    let reply = Process::new(cli)
+                        .args([
+                            "--endpoint",
+                            &fixture.endpoint,
+                            "--json",
+                            "risk",
+                            "explain",
+                            &source.to_string(),
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        reply.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&reply.stderr)
+                    );
+                    let Payload::Risk(data) = serde_json::from_slice(&reply.stdout).unwrap() else {
+                        panic!("expected risk explanation")
+                    };
+                    assert_eq!(data["analysis"]["counters"]["retry_completed"], 1);
+                }
+                println!(
+                    "STAGE911_RETRY={}",
+                    json!({"detected_ms":began.elapsed().as_millis(),"before":before["analysis"],"after":detected["analysis"],"telemetry":detected["telemetry"],"remote":remote})
+                );
+                changes.join().unwrap();
+                restoration.join().unwrap();
+            });
+        },
+    );
+    if remote {
+        until(Duration::from_secs(60), || {
+            let result = remote_operation(&client, RemoteCommand::Details);
+            assert!(result["last_error"].is_null(), "{}", result["last_error"]);
+            (result["state"] == "completed" && result["last_point"].is_object()).then_some(())
+        });
+    }
+    restore_file(&client, retained, "opaque.bin", target, &output);
+    assert_eq!(
+        fs::read(output.join("verified/opaque.bin")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read(output.join("verified/restore.bin")).unwrap(),
+        random
+    );
+    assert_eq!(fs::read(victim).unwrap(), [0; 96]);
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
+#[test]
+#[ignore = "kill the isolated Windows service with a deferred content observation"]
+fn stage911_restart_during_pending_analysis() {
+    let fixture = Fixture::new();
+    let source = fixture.root.join("restart-risk");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("record.bin");
+    fs::write(&file, [0x33; 96]).unwrap();
+    let mut service = fixture.start(true);
+    let client = fixture.administrator();
+    let id = add(&client, &source, true, Vec::new());
+    watching(&client, id);
+    let snapshot = closed_snapshot(&client, id);
+    let lock = hold_zeroed_fixture(&file);
+    assert_eq!(
+        wait_for_retry(&client, id)["analysis"]["last_reason"],
+        "CONTENT_READ_BUSY"
+    );
+    let process = service.0.as_mut().unwrap();
+    process.kill().unwrap();
+    process.wait().unwrap();
+    drop(service);
+    drop(lock);
+    let service = fixture.start(true);
+    let client = fixture.administrator();
+    let status = risk_data(&client, RiskCommand::Diagnostics);
+    assert_eq!(status["analysis_restart_gap"], true);
+    let result = until(Duration::from_secs(7), || {
+        match client.request(Command::Risk(RiskCommand::Directory { id })) {
+            Ok(Payload::Risk(data)) => Some(data),
+            _ => None,
+        }
+    });
+    assert_eq!(
+        result["analysis"]["last_reason"],
+        "RISK_ANALYSIS_RESTART_GAP"
+    );
+    assert_eq!(result["analysis"]["pending"], 0);
+    assert!(result["incident"].is_null());
+    let filter = fortress_ipc::JournalFilter {
+        search: Some("RISK_ANALYSIS_RESTART_GAP".into()),
+        ..Default::default()
+    };
+    let Payload::Journal(journal) = client.request(Command::Journal(filter)).unwrap() else {
+        panic!("missing recovery journal")
+    };
+    assert!(
+        journal["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "RISK_ANALYSIS_RESTART_GAP")
+    );
+    restore_file(&client, snapshot, "record.bin", id, &source);
+    assert_eq!(
+        fs::read(source.join("verified/record.bin")).unwrap(),
+        [0x33; 96]
+    );
+    if std::env::var_os("FORTRESS_STAGE911_GUI_PROBE").is_some() {
+        println!("STAGE911_GUI_ENDPOINT={}", fixture.endpoint);
+        thread::sleep(Duration::from_secs(75));
+    }
+    service.stop();
+    stage9_vault_check(&fixture.root);
+}
+
 fn stage9_vault_check(root: &Path) {
     let db = rusqlite::Connection::open_with_flags(
         root.join("state/storage/metadata.db"),

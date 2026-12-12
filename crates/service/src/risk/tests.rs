@@ -24,7 +24,6 @@ fn event(tick: u64, fingerprint: u64, operation: FileOperation) -> Observation {
         truncated: false,
         nonempty: true,
         attributed: false,
-        path: None,
         known_before: false,
     }
 }
@@ -55,6 +54,51 @@ fn one_repeated_file_keeps_low_risk_and_pid_unavailable() {
     assert_eq!(assessment.windows[0].estimated_unique, 1);
     assert_eq!(assessment.evidence[4].normalized_bp, None);
     assert!(assessment.score < policy.thresholds[0]);
+}
+
+#[test]
+fn extension_burst_remains_visible_without_claiming_confirmed_content_damage() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for path in 1..=48 {
+        model.record(&event(100 + path, path, FileOperation::Create));
+    }
+    for path in 1..=48 {
+        let mut rename = event(200 + path * 10, path, FileOperation::Rename);
+        rename.extension_changed = true;
+        model.record(&rename);
+    }
+    let audit = evaluate(&mut model, &policy, 700, 140);
+    assert_eq!(audit.windows[1].extension_changes, 48);
+    assert!(audit.incident_candidate);
+    assert!(audit.incident_signals.iter().all(Option::is_none));
+    assert_eq!(audit.evidence[4].normalized_bp, None);
+    let with_content = model.assess(AssessmentInput {
+        directory: DirectoryId::new(),
+        now: 725,
+        utc: 725,
+        population: Some(140),
+        incomplete: false,
+        other_roots: 0,
+        content: Some(ContentSignal::Prefix(10_000)),
+        policy: &policy,
+        version: 1,
+        incident: false,
+    });
+    assert!(
+        with_content
+            .incident_signals
+            .contains(&Some("RISK_VERIFIED_PREFIX_REGRESSION"))
+    );
+    assert!(
+        !policy::decide(
+            &with_content,
+            false,
+            fortress_core::ProtectionProfile::Strict,
+            &policy
+        )
+        .prevention_available
+    );
 }
 
 #[test]
@@ -428,6 +472,7 @@ fn content_io_is_bounded_and_rejects_unstable_missing_or_cancelled_samples() {
         until: Instant::now() + Duration::from_secs(2),
         stop: &stop,
         previous: None,
+        expected: None,
     };
     let result = content::inspect(sample());
     assert_eq!(result.bytes, 1024, "{result:?}");
@@ -442,6 +487,63 @@ fn content_io_is_bounded_and_rejects_unstable_missing_or_cancelled_samples() {
         content::inspect(sample()).code,
         "CONTENT_BUDGET_OR_CANCELLED"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_observed_version_never_confirms_a_later_write_rename_or_replacement() {
+    use crate::backup::filesystem::{mark, native};
+
+    let fixture = DirectoryFixture::new();
+    let root = fs::canonicalize(&fixture.0).unwrap();
+    let name = Path::new("version.bin");
+    let path = root.join(name);
+    let stop = crate::Stop::new().unwrap();
+    let prior = [51; 96];
+    let capture = || {
+        let file = native::read_source(&root, name).unwrap();
+        let identity = mark(&file).unwrap();
+        (
+            native::watch_version(&identity.identity, identity.changed).unwrap(),
+            identity.length,
+        )
+    };
+    let inspect = |version| {
+        content::inspect(content::Sample {
+            root: &root,
+            relative: name,
+            limit: 1024,
+            until: Instant::now() + Duration::from_secs(3),
+            stop: &stop,
+            previous: Some(&prior),
+            expected: Some(version),
+        })
+    };
+    fs::write(&path, [0; 96]).unwrap();
+    let first = capture();
+    assert_eq!(
+        inspect(first).signal(),
+        Some(ContentSignal::VerifiedZeroFill)
+    );
+    fs::write(&path, [91; 96]).unwrap();
+    assert_eq!(inspect(first).code, "CONTENT_OBSERVED_VERSION_UNAVAILABLE");
+    let second = capture();
+    fs::rename(&path, root.join("relocated.bin")).unwrap();
+    assert_eq!(inspect(second).code, "CONTENT_UNAVAILABLE");
+    fs::write(&path, [0; 96]).unwrap();
+    assert_eq!(inspect(second).code, "CONTENT_OBSERVED_VERSION_UNAVAILABLE");
+    let replacement = capture();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(inspect(replacement).code, "CONTENT_UNAVAILABLE");
+}
+
+#[test]
+fn analysis_session_marker_distinguishes_interrupted_and_clean_shutdowns() {
+    let db = catalog();
+    assert!(!repository::begin_analysis_session(&db).unwrap());
+    assert!(repository::begin_analysis_session(&db).unwrap());
+    repository::finish_analysis_session(&db).unwrap();
+    assert!(!repository::begin_analysis_session(&db).unwrap());
 }
 
 fn catalog() -> Connection {

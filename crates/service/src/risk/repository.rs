@@ -15,6 +15,33 @@ const HOUR_MS: i64 = 3_600_000;
 const GROUP_MS: i64 = 10_000;
 const HISTORY_PER_INCIDENT: i64 = 96;
 
+pub(super) fn begin_analysis_session(conn: &Connection) -> io::Result<bool> {
+    let tx = conn.unchecked_transaction().map_err(sql)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS risk_analysis_session(
+        id INTEGER PRIMARY KEY CHECK(id=1), dirty INTEGER NOT NULL CHECK(dirty IN (0,1))) STRICT;
+        INSERT OR IGNORE INTO risk_analysis_session(id,dirty) VALUES(1,0);",
+    )
+    .map_err(sql)?;
+    let dirty = tx
+        .query_row(
+            "SELECT dirty FROM risk_analysis_session WHERE id=1",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(sql)?;
+    tx.execute("UPDATE risk_analysis_session SET dirty=1 WHERE id=1", [])
+        .map_err(sql)?;
+    tx.commit().map_err(sql)?;
+    Ok(dirty)
+}
+
+pub(super) fn finish_analysis_session(conn: &Connection) -> io::Result<()> {
+    conn.execute("UPDATE risk_analysis_session SET dirty=0 WHERE id=1", [])
+        .map_err(sql)?;
+    Ok(())
+}
+
 pub fn effective(
     conn: &Connection,
     directory: Option<DirectoryId>,

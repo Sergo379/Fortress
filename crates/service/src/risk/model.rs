@@ -73,7 +73,6 @@ pub struct Observation {
     pub truncated: bool,
     pub nonempty: bool,
     pub attributed: bool,
-    pub path: Option<String>,
     pub known_before: bool,
 }
 

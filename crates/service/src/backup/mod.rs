@@ -233,22 +233,36 @@ impl Backup {
         path: &str,
         onset: i64,
         limit: u16,
-        stop: &Stop,
+        gate: &Gate,
     ) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
         use rusqlite::{OptionalExtension, params};
-        let id:Option<String>=conn.query_row("SELECT o.id FROM snapshots s JOIN snapshot_entries e ON e.snapshot_id=s.id
+        gate.check()?;
+        // The risk worker owns this connection. Restore the normal timeout
+        // before incident registration even if the reference lookup fails.
+        conn.busy_timeout(Duration::ZERO).map_err(sql)?;
+        let selected = (|| {
+            let id:Option<String>=conn.query_row("SELECT o.id FROM snapshots s JOIN snapshot_entries e ON e.snapshot_id=s.id
             JOIN file_versions v ON v.id=e.version_id JOIN storage_objects o ON o.id=v.object_id
             WHERE s.directory_id=?1 AND s.created_utc_ms<?2 AND s.state='completed' AND s.risk_suspect=0
             AND s.integrity!='damaged' AND e.path=?3 AND o.state='ready' AND o.length<=?4 AND o.physical<=?5
             ORDER BY s.id DESC LIMIT 1",params![directory.to_string(),onset,path,limit,u32::from(limit)+256],
-            |row|row.get(0)).optional().map_err(sql)?;
-        let Some(id) = id else {
+            |row|row.get(0)).optional().map_err(|error| {
+                if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
+                    io::Error::new(io::ErrorKind::WouldBlock, error)
+                } else {
+                    sql(error)
+                }
+            })?;
+            id.map(|id| database::object(conn, &id)).transpose()
+        })();
+        conn.busy_timeout(database::BUSY_TIMEOUT).map_err(sql)?;
+        let Some(object) = selected? else {
             return Ok(None);
         };
-        let object = database::object(conn, &id)?;
         let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(usize::from(limit)));
-        self.store
-            .restore(&object, &mut *bytes, &Gate::new(stop.clone(), 0))?;
+        gate.check()?;
+        self.store.restore(&object, &mut *bytes, gate)?;
+        gate.check()?;
         Ok(Some(bytes))
     }
 

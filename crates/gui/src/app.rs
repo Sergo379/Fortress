@@ -1536,6 +1536,33 @@ impl App {
             if let Some(code) = selected["last_error"]["code"].as_str() {
                 screen.detail = format!("{}\n\n{}", screen.detail, p.error(code)).into();
             }
+            if let Ok(risk) = self
+                .session
+                .data(Command::Risk(RiskCommand::Directory { id }))
+            {
+                let analysis = &risk["analysis"];
+                let pending = analysis["retry_pending"].as_u64().unwrap_or(0);
+                let label = if pending != 0 {
+                    p.t("File analysis will retry", "Проверка файла будет повторена")
+                } else {
+                    match analysis["state"].as_str() {
+                        Some("incomplete") => {
+                            p.t("File analysis is incomplete", "Анализ файла не завершён")
+                        }
+                        Some("pending") => {
+                            p.t("File analysis is pending", "Ожидается анализ файла")
+                        }
+                        _ => "",
+                    }
+                };
+                if !label.is_empty() {
+                    let reason = analysis["last_reason"]
+                        .as_str()
+                        .map(|code| p.signal(code))
+                        .unwrap_or("");
+                    screen.detail = format!("{}\n\n{}\n{}", screen.detail, label, reason).into();
+                }
+            }
             screen.detail_actions = vec![
                 action("backup", p.t("Back up now", "Создать копию"), true),
                 action(

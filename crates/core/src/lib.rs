@@ -13,8 +13,8 @@ pub use config::{
 };
 pub use diagnostics::{Error, LogLevel, LogRecord, MessageCode};
 pub use events::{
-    DirectoryId, EventId, EventSource, FileChange, FileEvent, FileOperation, IncidentId,
-    ObjectKind, RelativePath, RiskLevel,
+    DirectoryId, EventId, EventSource, FileChange, FileEvent, FileOperation, FileVersion,
+    IncidentId, ObjectKind, RelativePath, RiskLevel,
 };
 pub use platform::{
     Capabilities, DirectoryMonitor, MonitorUpdate, MonitoringState, PlatformAdapter, ServiceState,

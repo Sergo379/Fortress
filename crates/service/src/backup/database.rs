@@ -12,6 +12,7 @@ use super::filesystem::{Mark, now};
 use super::objects::{Keys, Object, invalid};
 
 pub type Result<T> = io::Result<T>;
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn sql(error: rusqlite::Error) -> io::Error {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
@@ -46,7 +47,7 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(sql)?;
-    db.busy_timeout(Duration::from_secs(3)).map_err(sql)?;
+    db.busy_timeout(BUSY_TIMEOUT).map_err(sql)?;
     db.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-2048;
         PRAGMA synchronous=FULL; PRAGMA temp_store=FILE; PRAGMA wal_autocheckpoint=256;",

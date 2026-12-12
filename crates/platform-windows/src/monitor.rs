@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fortress_core::{
     DirectoryConfig, DirectoryId, DirectoryMonitor, Error, EventSource, FileChange, FileEvent,
-    MessageCode, MonitorUpdate, ObjectKind, RelativePath,
+    FileVersion, MessageCode, MonitorUpdate, ObjectKind, RelativePath,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -38,6 +38,9 @@ const ATTR_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION
 const SIZE_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileSize);
 const MODIFIED_OFFSET: usize =
     std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, LastModificationTime);
+const FILE_ID_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileId);
+const CREATION_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, CreationTime);
+const CHANGE_OFFSET: usize = std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, LastChangeTime);
 
 // Windows writes to stable heap storage until completion. Rust only reads it after completion.
 struct ReadMemory {
@@ -315,6 +318,7 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
             attributes,
             size,
             modified_at,
+            version,
         } = record;
         if action != FILE_ACTION_RENAMED_NEW_NAME && from.take().is_some() {
             updates.push_back(rescan.clone());
@@ -324,12 +328,18 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
             FILE_ACTION_MODIFIED => Some(FileChange::Modified(path)),
             FILE_ACTION_REMOVED => Some(FileChange::Removed(path)),
             FILE_ACTION_RENAMED_OLD_NAME => {
-                from = Some(path);
+                from = Some((path, version));
                 None
             }
             FILE_ACTION_RENAMED_NEW_NAME => match from.take() {
-                Some(from) => Some(FileChange::Renamed { from, to: path }),
-                None => {
+                Some((from, prior))
+                    if prior.zip(version).is_none_or(|(a, b)| {
+                        a.file_id == b.file_id && a.creation_token == b.creation_token
+                    }) =>
+                {
+                    Some(FileChange::Renamed { from, to: path })
+                }
+                _ => {
                     updates.push_back(rescan.clone());
                     None
                 }
@@ -349,6 +359,7 @@ fn decode_batch(mut buffer: &[u8], directory_id: DirectoryId) -> VecDeque<Monito
             };
             event.file_size = size.filter(|_| event.object == ObjectKind::File);
             event.modified_at = modified_at;
+            event.version = version.filter(|_| event.object == ObjectKind::File);
             updates.push_back(MonitorUpdate::File(event));
         }
         if next == 0 {
@@ -369,6 +380,7 @@ struct Record {
     attributes: u32,
     size: Option<u64>,
     modified_at: Option<SystemTime>,
+    version: Option<FileVersion>,
 }
 
 impl Record {
@@ -388,6 +400,10 @@ impl Record {
         if !rest.is_empty() || name.contains(&0) {
             return None;
         }
+        let wide = |offset| buffer.get(offset..offset + 8)?.try_into().ok();
+        let file_id = u64::from_le_bytes(wide(FILE_ID_OFFSET)?);
+        let creation_token = i64::from_le_bytes(wide(CREATION_OFFSET)?);
+        let change_token = i64::from_le_bytes(wide(CHANGE_OFFSET)?);
         Some(Self {
             next,
             action: number(buffer, 4)?,
@@ -403,6 +419,13 @@ impl Record {
                     .try_into()
                     .ok()?,
             )),
+            version: (file_id != 0 && creation_token > 0 && change_token > 0).then_some(
+                FileVersion {
+                    file_id,
+                    creation_token,
+                    change_token,
+                },
+            ),
         })
     }
 }
@@ -477,5 +500,37 @@ mod tests {
             ),
             update => panic!("unexpected update: {update:?}"),
         }
+    }
+
+    #[test]
+    fn a_rename_with_two_known_file_ids_requires_the_same_object() {
+        let encode = |next, action, name, file_id: u64, changed: i64| {
+            let mut bytes = record(next, action, name);
+            bytes[ATTR_OFFSET..ATTR_OFFSET + 4].copy_from_slice(&0x80_u32.to_le_bytes());
+            bytes[FILE_ID_OFFSET..FILE_ID_OFFSET + 8].copy_from_slice(&file_id.to_le_bytes());
+            bytes[CREATION_OFFSET..CREATION_OFFSET + 8].copy_from_slice(&1_i64.to_le_bytes());
+            bytes[CHANGE_OFFSET..CHANGE_OFFSET + 8].copy_from_slice(&changed.to_le_bytes());
+            bytes
+        };
+        let old = encode(
+            (HEADER_BYTES + 4) as u32,
+            FILE_ACTION_RENAMED_OLD_NAME,
+            97,
+            7,
+            2,
+        );
+        let mut same = old.clone();
+        same.extend(encode(0, FILE_ACTION_RENAMED_NEW_NAME, 98, 7, 3));
+        let mut different = old;
+        different.extend(encode(0, FILE_ACTION_RENAMED_NEW_NAME, 98, 8, 3));
+        let id = DirectoryId::new();
+        let actual = decode_batch(&same, id);
+        assert!(
+            matches!(&actual[0], MonitorUpdate::File(event) if event.version.is_some_and(|v| v.file_id == 7 && v.change_token == 3))
+        );
+        assert_eq!(
+            decode_batch(&different, id),
+            [MonitorUpdate::RescanRequired(id)]
+        );
     }
 }
