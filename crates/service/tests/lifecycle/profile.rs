@@ -215,6 +215,60 @@ fn stage93_full_restore_while_watching() {
     full_restore(true);
 }
 
+#[test]
+#[ignore = "provisions a synthetic root in the isolated Windows SCM audit fixture"]
+fn stage93_scm_audit_fixture() {
+    assert!(
+        std::env::var("COMPUTERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("FORTRESS-WIN"))
+    );
+    let root = PathBuf::from(
+        std::env::var_os("FORTRESS_TEST_SCM_AUDIT_ROOT").expect("dedicated SCM audit root"),
+    );
+    let fixture_id = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("scm-audit-"))
+        .and_then(|id| id.parse::<DirectoryId>().ok());
+    assert!(
+        root.is_absolute()
+            && root.is_dir()
+            && root.parent().and_then(Path::parent).is_none()
+            && fixture_id.is_some()
+            && volume_of(&root) != 'C'
+    );
+    let mut client = Client::new(fortress_ipc::default_endpoint());
+    let Payload::Admin(admin) = client
+        .request(Command::Admin(AdminCommand::Status))
+        .unwrap()
+    else {
+        panic!("missing admin status for the SCM audit fixture");
+    };
+    assert_eq!(admin["enrolled"], false, "expected isolated service state");
+    let password = fixture_password();
+    client
+        .request(Command::Admin(AdminCommand::Enroll(password.clone())))
+        .unwrap();
+    let Payload::Session(session) = client
+        .request(Command::Admin(AdminCommand::Login(password)))
+        .unwrap()
+    else {
+        panic!("could not authorize the SCM audit fixture");
+    };
+    client.set_session(session);
+    let id = add(&client, &root, true, Vec::new());
+    watching(&client, id);
+    let Payload::ProtectionCapabilities(capabilities) =
+        client.request(Command::ProtectionCapabilities).unwrap()
+    else {
+        panic!("missing SCM protection capabilities");
+    };
+    assert!(!capabilities.automatic_recovery);
+    client
+        .request(Command::Admin(AdminCommand::Logout))
+        .unwrap();
+    println!("STAGE93_SCM_AUDIT_ROOT={id}");
+}
+
 fn full_restore(watch_destination: bool) {
     use sha2::{Digest, Sha256};
 
