@@ -250,7 +250,14 @@ fn full_restore(watch_destination: bool) {
     for index in 0..COUNT {
         fs::write(source.join(path(index)), contents(index)).unwrap();
     }
-    let service = fixture.start(true);
+    let service = if watch_destination {
+        match std::env::var_os("FORTRESS_TEST_SERVICE_BINARY") {
+            Some(binary) => fixture.start_binary(Path::new(&binary), true, &[]),
+            None => fixture.start(true),
+        }
+    } else {
+        fixture.start(true)
+    };
     let client = fixture.administrator();
     let pid = service.0.as_ref().unwrap().id();
     let volume = volume_of(&source);

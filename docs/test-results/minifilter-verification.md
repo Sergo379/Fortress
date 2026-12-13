@@ -17,6 +17,13 @@ Set-Location C:\MyWorkP\Fortress
 
 ## Подготовка гостя
 
+Перед запуском изменённого сценария проверьте синтаксис в Windows PowerShell 5.1. Если сценарий поддерживает PowerShell 7, повторите проверку и там. Проверка читает файлы PowerShell в каталоге `scripts` и не запускает их.
+
+~~~powershell
+powershell.exe -NoProfile -NonInteractive -File .\scripts\test-powershell-syntax.ps1 -RequireWindowsPowerShell51
+pwsh.exe -NoProfile -NonInteractive -File .\scripts\test-powershell-syntax.ps1
+~~~
+
 1. В Windows PowerShell с правом управления Hyper-V выполните команды ниже на хосте. Сверьте ID, Generation 2, состояние Running, свободное место хоста и существующие контрольные точки. Введите учётные данные гостя в штатном диалоге Windows. При отказе остановите процедуру. [PowerShell Direct](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct)
 
    ~~~powershell
@@ -144,6 +151,8 @@ $signed | ConvertTo-Json -Depth 8 |
 ~~~
 
 Значение altitude `385321` предназначено для стенда. Окончательное выделение altitude для выпуска проходит отдельно.
+
+После пересборки SYS используйте `SignLab -RefreshLabBinary` с прежним планом, чтобы сохранить тестовый сертификат. Новый SYS копируется в отдельный каталог гостя, проверяется по SHA‑256 и подписывается с новым CAT. Чтобы сопоставить тест с конкретной сборкой, перед загрузкой проверьте Published INF, путь образа FortressAudit и SHA‑256 установленного SYS в госте.
 
 ## Драйвер, порт и перезапуски
 

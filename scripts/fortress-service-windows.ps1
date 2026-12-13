@@ -1,4 +1,4 @@
-#Requires -Version 7
+#Requires -Version 5.1
 param(
     [Parameter(Mandatory)]
     [ValidateSet('Install', 'Remove', 'Start', 'Stop', 'Restart', 'Status')]
@@ -88,6 +88,9 @@ switch ($Action) {
         $launch = '"{0}" --service --state-dir "{1}"' -f $installed, $state
         if ($PSBoundParameters.ContainsKey('KernelAuditDirectory')) {
             $launch += " --kernel-audit $KernelAuditDirectory"
+        }
+        if ($PSNativeCommandArgumentPassing -notin @('Standard', 'Windows')) {
+            $launch = $launch.Replace('"', '\"')
         }
         Invoke-Sc @('create', $service, 'binPath=', $launch, 'start=', 'auto',
             'obj=', 'NT AUTHORITY\LocalService', 'DisplayName=', 'Fortress')

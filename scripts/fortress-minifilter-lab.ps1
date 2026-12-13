@@ -8,6 +8,7 @@ param(
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$LabAltitude,
     [ValidatePattern('^C:\\FortressTest\\sign-[0-9a-f]{32}\z')][string]$SigningWorkspace,
     [ValidatePattern('^[a-f0-9]{64}\z')][string]$CertificateSha256,
+    [switch]$RefreshLabBinary,
     [ValidateSet('Legacy', '24H2')][string]$WindowsLayout = '24H2',
     [ValidatePattern('^oem\d+\.inf$')][string]$PublishedInf,
     [switch]$DedicatedVm,
@@ -51,6 +52,7 @@ if ($Action -eq 'PrepareInf') {
 }
 
 $signingAction = $Action -in @('PrepareSignLab', 'TrustLabCertificate', 'SignLab')
+if ($RefreshLabBinary -and $Action -ne 'SignLab') { throw 'RefreshLabBinary can only be used with SignLab.' }
 if ($Action -ne 'InspectVm') {
     if (!$DedicatedVm -or $ExpectedVmId -eq [Guid]::Empty) {
         throw 'Run InspectVm first. Mutations require DedicatedVm and the observed ExpectedVmId.'
@@ -274,9 +276,14 @@ try {
                 Copy-Item -LiteralPath $files[$name] -Destination $guestDirectory -ToSession $session
             }
         }
+        $replacement = $null
+        if ($RefreshLabBinary) {
+            $replacement = Join-Path (New-GuestWorkspace $session 'refresh-') 'FortressAudit.sys'
+            Copy-Item -LiteralPath $files['FortressAudit.sys'] -Destination $replacement -ToSession $session
+        }
         $signer = Join-Path $PSScriptRoot 'fortress-minifilter-sign-guest.ps1'
         $result = Invoke-Command -Session $session -FilePath $signer -ArgumentList (
-            $guestDirectory, $expected, $env:COMPUTERNAME, $Action, $CertificateSha256)
+            $guestDirectory, $expected, $env:COMPUTERNAME, $Action, $CertificateSha256, $replacement)
         if ($prepareCertificate) {
             $result | Select-Object @{Name='VmId'; Expression={$vmId.ToString()}}, GuestWorkspace, PublicCertificatePath,
                 CertificateThumbprint, CertificateSha256, Expires

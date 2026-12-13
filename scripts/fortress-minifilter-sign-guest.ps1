@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][hashtable]$ExpectedHashes,
     [Parameter(Mandatory)][string]$HostComputerName,
     [Parameter(Mandatory)][ValidateSet('PrepareSignLab', 'TrustLabCertificate', 'SignLab')][string]$Action,
-    [string]$CertificateSha256
+    [string]$CertificateSha256,
+    [string]$ReplacementSystemFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,13 +33,26 @@ if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::Repars
     $root.FullName -notmatch '^C:\\FortressTest\\sign-[0-9a-f]{32}\z') {
     throw 'Unexpected guest signing workspace.'
 }
+if ($ReplacementSystemFile) {
+    if ($Action -ne 'SignLab' -or $ReplacementSystemFile -notmatch '^C:\\FortressTest\\refresh-[0-9a-f]{32}\\FortressAudit\.sys\z') {
+        throw 'Unexpected rebuilt driver path.'
+    }
+    $replacementDirectory = Get-Item -LiteralPath (Split-Path -Parent $ReplacementSystemFile) -Force
+    if (!$replacementDirectory.PSIsContainer -or ($replacementDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected an ordinary rebuilt driver directory.'
+    }
+}
+$verifiedFiles = @{}
 foreach ($name in $ExpectedHashes.Keys) {
     if ([IO.Path]::GetFileName($name) -cne $name) { throw "Unexpected signing input name: $name." }
-    $file = Get-Item -LiteralPath (Join-Path $root.FullName $name) -Force
+    $inputPath = if ($name -ceq 'FortressAudit.sys' -and $ReplacementSystemFile) { $ReplacementSystemFile }
+        else { Join-Path $root.FullName $name }
+    $file = Get-Item -LiteralPath $inputPath -Force
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $ExpectedHashes[$name]) {
         throw "Copied file failed verification: $name."
     }
+    $verifiedFiles[$name] = $file.FullName
 }
 
 $cer = Join-Path $root.FullName 'FortressAudit-Lab.cer'
@@ -153,7 +167,7 @@ function Invoke-SigningTool {
 
 $package = (New-Item -Path (Join-Path $root.FullName ('package-' + [Guid]::NewGuid().ToString('N'))) -ItemType Directory).FullName
 foreach ($name in @('FortressAudit.sys', 'FortressAudit.inf')) {
-    Copy-Item -LiteralPath (Join-Path $root.FullName $name) -Destination $package
+    Copy-Item -LiteralPath $verifiedFiles[$name] -Destination $package
 }
 $sys = Join-Path $package 'FortressAudit.sys'
 $inf = Join-Path $package 'FortressAudit.inf'

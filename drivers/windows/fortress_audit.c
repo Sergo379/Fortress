@@ -525,10 +525,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
         status = RtlCreateAcl(acl, sizeof(storage), ACL_REVISION);
     }
     if (NT_SUCCESS(status)) {
-        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_CONNECT, SeExports->SeLocalSystemSid);
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_ALL_ACCESS, SeExports->SeLocalSystemSid);
     }
     if (NT_SUCCESS(status)) {
-        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_CONNECT, (PSID)&FortressServiceSid);
+        status = RtlAddAccessAllowedAce(acl, ACL_REVISION, FLT_PORT_ALL_ACCESS, (PSID)&FortressServiceSid);
     }
     if (NT_SUCCESS(status)) {
         status = RtlSetDaclSecurityDescriptor(&descriptor, TRUE, acl, FALSE);
