@@ -16,6 +16,36 @@ _Static_assert(sizeof(FORTRESS_EVENT) == 64, "event ABI");
 _Static_assert(offsetof(FORTRESS_EVENT, File) == 40, "event file token offset");
 _Static_assert(sizeof(FORTRESS_BATCH) == 1064, "batch ABI");
 
+static void PrintFileToken(ULONGLONG volumeSerial, const UCHAR *fileId)
+{
+    size_t byte;
+    wprintf(L"volume=%016llx file_id=", volumeSerial);
+    for (byte = 0; byte < sizeof(FILE_ID_128); ++byte) {
+        wprintf(L"%02x", (unsigned int)fileId[byte]);
+    }
+    wprintf(L"\n");
+}
+
+static int QueryFileToken(const wchar_t *path)
+{
+    FILE_ID_INFO identity;
+    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        fwprintf(stderr, L"Could not open fixture for attribute access, error=%lu\n", GetLastError());
+        return 1;
+    }
+    if (!GetFileInformationByHandleEx(file, FileIdInfo, &identity, sizeof(identity))) {
+        fwprintf(stderr, L"Could not query fixture identity, error=%lu\n", GetLastError());
+        CloseHandle(file);
+        return 1;
+    }
+    CloseHandle(file);
+    PrintFileToken(identity.VolumeSerialNumber, identity.FileId.Identifier);
+    return 0;
+}
+
 static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
 {
     FORTRESS_READ_MESSAGE request = {
@@ -58,15 +88,11 @@ static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
                 return E_UNEXPECTED;
             }
             if (event->Sequence <= counters->LastSequence) {
-                size_t byte;
                 ++observed;
-                wprintf(L"sequence=%llu time_100ns=%llu operation=%lu flags=%lu requestor=%llu created_100ns=%llu volume=%016llx file_id=",
+                wprintf(L"sequence=%llu time_100ns=%llu operation=%lu flags=%lu requestor=%llu created_100ns=%llu ",
                         event->Sequence, event->CompletedAt100ns, event->Operation, event->Flags,
-                        event->RequestorPid, event->RequestorCreated100ns, event->File.VolumeSerial);
-                for (byte = 0; byte < sizeof(event->File.FileId); ++byte) {
-                    wprintf(L"%02x", (unsigned int)event->File.FileId[byte]);
-                }
-                wprintf(L"\n");
+                        event->RequestorPid, event->RequestorCreated100ns);
+                PrintFileToken(event->File.VolumeSerial, event->File.FileId);
             }
         }
         request.AfterSequence = first + batch.Count - 1;
@@ -90,8 +116,12 @@ int wmain(int argc, wchar_t **argv)
     size_t length;
     unsigned index;
     FILE *diagnostics = stderr;
+    if (argc == 3 && wcscmp(argv[1], L"--file-id") == 0) {
+        return QueryFileToken(argv[2]);
+    }
     if ((argc != 2 && argc != 3) || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
-        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE]\n");
+        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE]\n"
+                         L"       FortressAuditProbe.exe --file-id PATH\n");
         return 2;
     }
     if (argc == 3) {
@@ -101,7 +131,7 @@ int wmain(int argc, wchar_t **argv)
             BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
         } token;
         DWORD required = 0;
-        if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0) {
+        if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0 || report == NULL) {
             fwprintf(stderr, L"Could not open the audit report\n");
             return 2;
         }
