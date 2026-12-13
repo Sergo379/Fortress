@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::{
-    ClientIdentity, Command, MAX_MESSAGE, PROTOCOL_VERSION, Payload, Peer, ReplyError, Request,
-    Response, SessionToken, dispatch,
+    ClientIdentity, Command, MAX_MESSAGE, PROTOCOL_VERSION, Payload, Peer, ProcessInstance,
+    ReplyError, Request, Response, SessionToken, dispatch,
 };
 
 #[cfg(target_os = "linux")]
@@ -168,7 +168,21 @@ impl Listener {
                                 control: self.control,
                                 service_account: self.control && scoped && stream.service_account(),
                                 identity: if needs_identity && self.control {
-                                    stream.client_identity().map(identity)
+                                    stream.client_identity().map(|(principal, pid, instance)| {
+                                        let instance = match instance {
+                                            pipe::ProcessInstance::StartTime(value) => {
+                                                ProcessInstance::StartTime(value)
+                                            }
+                                            pipe::ProcessInstance::Sequence(value) => {
+                                                ProcessInstance::Sequence(value)
+                                            }
+                                        };
+                                        ClientIdentity {
+                                            principal,
+                                            pid,
+                                            instance,
+                                        }
+                                    })
                                 } else {
                                     None
                                 },
@@ -209,7 +223,14 @@ impl Listener {
                                 && (request.command.requires_admin()
                                     || request.command.sends_password())
                             {
-                                stream.client_identity().ok().map(identity)
+                                stream
+                                    .client_identity()
+                                    .ok()
+                                    .map(|(principal, pid, started)| ClientIdentity {
+                                        principal,
+                                        pid,
+                                        instance: ProcessInstance::StartTime(started),
+                                    })
                             } else {
                                 None
                             },
@@ -220,14 +241,6 @@ impl Listener {
             }
         }
         Ok(())
-    }
-}
-
-fn identity((principal, pid, started): ([u32; 3], u32, u64)) -> ClientIdentity {
-    ClientIdentity {
-        principal,
-        pid,
-        started,
     }
 }
 

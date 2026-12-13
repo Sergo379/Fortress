@@ -5,6 +5,7 @@ pub mod minifilter;
 mod monitor;
 mod native;
 pub mod pipe;
+mod process_sequence;
 pub mod recovery;
 pub mod scm;
 pub mod vault;

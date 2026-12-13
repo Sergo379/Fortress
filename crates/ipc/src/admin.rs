@@ -131,7 +131,14 @@ impl AdminCommand {
 pub struct ClientIdentity {
     pub principal: [u32; 3],
     pub pid: u32,
-    pub started: u64,
+    pub instance: ProcessInstance,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ProcessInstance {
+    StartTime(u64),
+    #[cfg(windows)]
+    Sequence(u64),
 }
 
 #[derive(Clone, Copy)]

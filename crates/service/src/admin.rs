@@ -577,7 +577,7 @@ mod tests {
         let peer = ClientIdentity {
             principal: [7, 8, 9],
             pid: 2,
-            started: 10,
+            instance: fortress_ipc::ProcessInstance::StartTime(10),
         };
         let mut state = Admin {
             root: PathBuf::new(),
@@ -594,7 +594,7 @@ mod tests {
             trusted: HashMap::new(),
         };
         let other = ClientIdentity {
-            started: 11,
+            instance: fortress_ipc::ProcessInstance::StartTime(11),
             ..peer
         };
         assert_eq!(
@@ -604,6 +604,20 @@ mod tests {
                 .code,
             "ADMIN_SESSION_INVALID"
         );
+        #[cfg(windows)]
+        {
+            let other_source = ClientIdentity {
+                instance: fortress_ipc::ProcessInstance::Sequence(10),
+                ..peer
+            };
+            assert_eq!(
+                state
+                    .authorize(Some(other_source), Some(&token), now)
+                    .unwrap_err()
+                    .code,
+                "ADMIN_SESSION_INVALID"
+            );
+        }
         assert!(
             state
                 .authorize(Some(peer), Some(&token), now + Duration::from_secs(100))

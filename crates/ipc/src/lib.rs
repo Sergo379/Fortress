@@ -7,7 +7,9 @@ mod recovery;
 mod risk;
 mod transport;
 
-pub use admin::{AdminCommand, ClientIdentity, Password, Peer, SessionToken, TrustedOperation};
+pub use admin::{
+    AdminCommand, ClientIdentity, Password, Peer, ProcessInstance, SessionToken, TrustedOperation,
+};
 pub use backup::{BackupCommand, BackupMode, BackupPolicy, VerifyTarget};
 pub use management::{
     Configuration, ConfigurationCommand, ManagedSettings, RemoteCommand, SftpProfile,

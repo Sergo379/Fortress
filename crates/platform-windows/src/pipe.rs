@@ -4,8 +4,8 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -27,6 +27,11 @@ use crate::native::{Stop, event, wait_millis};
 
 const PIPE_BUFFER: u32 = 8192;
 const CLIENT_RIGHTS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
+
+pub enum ProcessInstance {
+    StartTime(u64),
+    Sequence(u64),
+}
 
 pub struct Listener {
     handle: OwnedHandle,
@@ -159,7 +164,7 @@ impl Connection<'_> {
         })
     }
 
-    pub fn client_identity(&self) -> Option<([u32; 3], u32, u64)> {
+    pub fn client_identity(&self) -> Option<([u32; 3], u32, ProcessInstance)> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
         use windows_sys::Win32::System::Threading::{
@@ -174,7 +179,11 @@ impl Connection<'_> {
         // SAFETY: requests only query access. OpenProcess owns the result on success.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
-            return None;
+            if io::Error::last_os_error().raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+                return None;
+            }
+            let sequence = crate::process_sequence::process_sequence(pid)?;
+            return Some((principal, pid, ProcessInstance::Sequence(sequence)));
         }
         // SAFETY: OpenProcess transferred ownership.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -195,7 +204,9 @@ impl Connection<'_> {
         Some((
             principal,
             pid,
-            u64::from(birth.dwHighDateTime) << 32 | u64::from(birth.dwLowDateTime),
+            ProcessInstance::StartTime(
+                u64::from(birth.dwHighDateTime) << 32 | u64::from(birth.dwLowDateTime),
+            ),
         ))
     }
 }

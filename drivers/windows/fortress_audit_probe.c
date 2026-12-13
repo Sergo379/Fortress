@@ -46,6 +46,66 @@ static int QueryFileToken(const wchar_t *path)
     return 0;
 }
 
+static BOOL PrintSystemIdentity(FILE *diagnostics)
+{
+    union {
+        TOKEN_USER user;
+        BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } token;
+    DWORD required = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, token.buffer, sizeof(token.buffer), &required)) {
+        fwprintf(diagnostics, L"Could not read audit client token, error=%lu\n", GetLastError());
+        return FALSE;
+    }
+    wprintf(L"local_system=%u\n", (unsigned int)IsWellKnownSid(token.user.User.Sid, WinLocalSystemSid));
+    return TRUE;
+}
+
+static int VerifyPort(void)
+{
+    FORTRESS_HEADER hello = {FORTRESS_WIRE_VERSION, FORTRESS_HELLO, sizeof(hello)};
+    FORTRESS_HEADER query = {FORTRESS_WIRE_VERSION, FORTRESS_COUNTERS, sizeof(query)};
+    FORTRESS_AUDIT_COUNTERS counters = {0};
+    HANDLE primary = NULL;
+    HANDLE second = NULL;
+    DWORD received = 0;
+    HRESULT admission = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
+        &hello, sizeof(hello), NULL, &primary);
+    if (FAILED(admission)) {
+        wprintf(L"primary=0x%08lx\n", (ULONG)admission);
+        return 1;
+    }
+    HRESULT concurrent = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
+        &hello, sizeof(hello), NULL, &second);
+    if (SUCCEEDED(concurrent)) {
+        CloseHandle(second);
+    }
+    query.Version = FORTRESS_WIRE_VERSION + 1;
+    HRESULT wrongVersion = FilterSendMessage(primary, &query, sizeof(query),
+        &counters, sizeof(counters), &received);
+    query.Version = FORTRESS_WIRE_VERSION;
+    HRESULT shortMessage = FilterSendMessage(primary, &query, sizeof(query) - 1,
+        &counters, sizeof(counters), &received);
+    CloseHandle(primary);
+
+    HRESULT reconnect = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
+        &hello, sizeof(hello), NULL, &second);
+    HRESULT valid = E_FAIL;
+    if (SUCCEEDED(reconnect)) {
+        received = 0;
+        valid = FilterSendMessage(second, &query, sizeof(query),
+            &counters, sizeof(counters), &received);
+        CloseHandle(second);
+    }
+    wprintf(L"primary=0x%08lx concurrent=0x%08lx version=0x%08lx short=0x%08lx reconnect=0x%08lx valid=0x%08lx\n",
+        (ULONG)admission, (ULONG)concurrent, (ULONG)wrongVersion, (ULONG)shortMessage,
+        (ULONG)reconnect, (ULONG)valid);
+    return FAILED(concurrent) && wrongVersion == HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH) &&
+        shortMessage == E_INVALIDARG && SUCCEEDED(valid) && received == sizeof(counters) &&
+        counters.Version == FORTRESS_WIRE_VERSION && counters.Bytes == sizeof(counters) &&
+        counters.AuditOnly == 1 && counters.ScopeValid == 0 ? 0 : 1;
+}
+
 static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
 {
     FORTRESS_READ_MESSAGE request = {
@@ -119,28 +179,30 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 3 && wcscmp(argv[1], L"--file-id") == 0) {
         return QueryFileToken(argv[2]);
     }
+    if (argc == 3 && wcscmp(argv[1], L"--verify-port") == 0) {
+        FILE *report = NULL;
+        if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0 || report == NULL) {
+            fwprintf(stderr, L"Could not open the port verification report\n");
+            return 2;
+        }
+        return PrintSystemIdentity(report) ? VerifyPort() : 2;
+    }
     if ((argc != 2 && argc != 3) || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
         fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE]\n"
-                         L"       FortressAuditProbe.exe --file-id PATH\n");
+                         L"       FortressAuditProbe.exe --file-id PATH\n"
+                         L"       FortressAuditProbe.exe --verify-port REPORT_FILE\n");
         return 2;
     }
     if (argc == 3) {
         FILE *report = NULL;
-        union {
-            TOKEN_USER user;
-            BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-        } token;
-        DWORD required = 0;
         if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0 || report == NULL) {
             fwprintf(stderr, L"Could not open the audit report\n");
             return 2;
         }
         diagnostics = report;
-        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, token.buffer, sizeof(token.buffer), &required)) {
-            fwprintf(diagnostics, L"Could not read audit client token, error=%lu\n", GetLastError());
+        if (!PrintSystemIdentity(diagnostics)) {
             return 2;
         }
-        wprintf(L"local_system=%u\n", (unsigned int)IsWellKnownSid(token.user.User.Sid, WinLocalSystemSid));
     }
     result = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0, &hello, sizeof(hello), NULL, &port);
     if (FAILED(result)) {
