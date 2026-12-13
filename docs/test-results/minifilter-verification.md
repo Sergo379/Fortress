@@ -257,3 +257,14 @@ $loadTest = @{
 }
 & .\scripts\fortress-minifilter-lab.ps1 @loadTest | ConvertTo-Json -Depth 5
 ~~~
+
+## Возврат гостя после тайм-аута сверки
+
+Сценарий от 13 декабря 2026 года остановился на лимите ожидания. В административном Windows PowerShell на SERJ используйте сохранённый сценарий для этой итерации. Он проверяет ID FORTRESS-WIN, при необходимости завершает только подтверждённый управляющий процесс, читает тестовый индекс, восстанавливает исходную команду SCM и выгружает FortressAudit. Отчёт сохраняется в локальном каталоге, исключённом из Git.
+
+```powershell
+Set-Location -LiteralPath 'C:\MyWorkP\Fortress'
+& .\.fortress-test\stage93-recover-scm-fixture.ps1 -ReportDirectory 'stage93-scm-audit-20261213-213805' -ExpectedWorker 16272
+```
+
+Перед продолжением проверьте новый отчёт `stage93-scm-cleanup-*/cleanup.json`. Ожидаемые значения `Service=Running`, `ImageRestored=True` и `FilterUnloaded=True`. Для проверки интерфейса войдите в рабочий стол FORTRESS-WIN через VMConnect. [Порядок нативной проверки GUI](windows-native.md#повтор-scm-и-интерфейса-в-госте)
