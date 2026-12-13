@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][ValidateSet('Preflight', 'FirmwareOff', 'EnableTestSigning', 'Verify')][string]$Action,
     [Parameter(Mandatory)][guid]$ExpectedVmId,
     [Parameter(Mandatory)][guid]$ExpectedBaselineId,
-    [switch]$RecoveryKeyConfirmed
+    [switch]$RecoveryKeyConfirmed,
+    [pscredential]$Credential
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,9 +56,13 @@ $firmware = (Get-VMFirmware -VM $vm).SecureBoot.ToString()
 $consoleAvailable = Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\vmconnect.exe') -PathType Leaf
 if (!$consoleAvailable) { throw 'VMConnect is required to handle a guest recovery prompt.' }
 
-$credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter credentials for the FORTRESS-WIN guest.'
-if (!$credential) { throw 'Guest credential prompt was cancelled.' }
-$session = New-PSSession -VMId $ExpectedVmId -Credential $credential
+if (!$Credential) {
+    $Credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter credentials for the FORTRESS-WIN guest.'
+}
+if (!$Credential -or $Credential.UserName -ine 'FORTRESS-WIN\FortressTest') {
+    throw 'The dedicated FORTRESS-WIN guest credential is required.'
+}
+$session = New-PSSession -VMId $ExpectedVmId -Credential $Credential
 try {
     $requestedChange = if ($Action -eq 'EnableTestSigning') { 'EnableTestSigning' } else { 'Inspect' }
     if ($requestedChange -eq 'EnableTestSigning') {

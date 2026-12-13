@@ -92,7 +92,7 @@ function Wait-Initial([string] $DirectoryId) {
 
 function Write-Pattern([string] $Path, [int] $MiB, [byte] $Value) {
     $block = [byte[]]::new(64KB)
-    [Array]::Fill[byte]($block, $Value)
+    for ($offset = 0; $offset -lt $block.Length; $offset++) { $block[$offset] = $Value }
     $stream = [IO.File]::Create($Path)
     try {
         for ($index = 0; $index -lt ($MiB * 16); $index++) {

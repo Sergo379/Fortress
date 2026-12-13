@@ -75,7 +75,7 @@ function Measure-Phase([string] $Name, [scriptblock] $Work) {
 
 try {
     $block = [byte[]]::new(1MB)
-    [Array]::Fill[byte]($block,91)
+    for ($offset = 0; $offset -lt $block.Length; $offset++) { $block[$offset] = 91 }
     $file = [IO.File]::Create((Join-Path $source.FullName 'large.bin'))
     try { for ($i=0; $i -lt 64; $i++) { $file.Write($block) } } finally { $file.Dispose() }
     foreach ($index in 1..400) {

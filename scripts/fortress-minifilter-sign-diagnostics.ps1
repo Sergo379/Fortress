@@ -42,13 +42,19 @@ $storeResults = foreach ($name in @('Root', 'TrustedPublisher')) {
 
     $acl = $null
     $aclError = $null
-    try { $acl = (Get-Acl -LiteralPath "HKLM:\$registryPath").Sddl }
+    $readKey = $null
+    try {
+        $readKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($registryPath)
+        if ($readKey) { $acl = $readKey.GetAccessControl().Sddl }
+    }
     catch { $aclError = Get-ErrorDetails $_ }
+    finally { if ($readKey) { $readKey.Dispose() } }
 
     [pscustomobject]@{
         Store = "Cert:\LocalMachine\$name"
         StoreOpenedReadWrite = $null -eq $storeError
         StoreError = $storeError
+        RegistryKeyExists = $null -ne $readKey
         RegistryKeyOpenedWritable = $null -ne $key
         RegistryOpenError = $keyError
         RegistryAcl = $acl
@@ -104,16 +110,23 @@ foreach ($storePath in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\Root', 'Cer
 $personal = $labByStore['Cert:\CurrentUser\My']
 $rootStore = $labByStore['Cert:\LocalMachine\Root']
 $publisher = $labByStore['Cert:\LocalMachine\TrustedPublisher']
-$labCertificates = @(foreach ($thumbprint in $certificates.Keys) {
-    [pscustomobject]@{
+$labCertificates = foreach ($thumbprint in $certificates.Keys) {
+    $entry = [ordered]@{
         Thumbprint = $thumbprint
         PublicCertificatePath = $certificates[$thumbprint]
-        InCurrentUserMy = if ($null -ne $personal) { $personal.ContainsKey($thumbprint) }
-        CurrentUserHasPrivateKey = if ($null -ne $personal) { [bool]$personal[$thumbprint].HasPrivateKey }
-        InLocalMachineRoot = if ($null -ne $rootStore) { $rootStore.ContainsKey($thumbprint) }
-        InLocalMachineTrustedPublisher = if ($null -ne $publisher) { $publisher.ContainsKey($thumbprint) }
+        InCurrentUserMy = $null
+        CurrentUserHasPrivateKey = $null
+        InLocalMachineRoot = $null
+        InLocalMachineTrustedPublisher = $null
     }
-})
+    if ($null -ne $personal) {
+        $entry.InCurrentUserMy = $personal.ContainsKey($thumbprint)
+        $entry.CurrentUserHasPrivateKey = [bool]$personal[$thumbprint].HasPrivateKey
+    }
+    if ($null -ne $rootStore) { $entry.InLocalMachineRoot = $rootStore.ContainsKey($thumbprint) }
+    if ($null -ne $publisher) { $entry.InLocalMachineTrustedPublisher = $publisher.ContainsKey($thumbprint) }
+    [pscustomobject]$entry
+}
 
 [pscustomobject]@{
     ComputerName = $env:COMPUTERNAME
@@ -125,5 +138,5 @@ $labCertificates = @(foreach ($thumbprint in $certificates.Keys) {
     Stores = @($storeResults)
     StoreReadErrors = @($storeReadErrors)
     PublicCertificateErrors = @($publicFileErrors)
-    KnownLabCertificates = $labCertificates
+    KnownLabCertificates = @($labCertificates)
 }

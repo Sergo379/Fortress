@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][string]$WorkDirectory,
     [Parameter(Mandatory)][hashtable]$ExpectedHashes,
     [Parameter(Mandatory)][string]$HostComputerName,
-    [bool]$PrepareCertificate,
+    [Parameter(Mandatory)][ValidateSet('PrepareSignLab', 'TrustLabCertificate', 'SignLab')][string]$Action,
     [string]$CertificateSha256
 )
 
@@ -42,7 +42,7 @@ foreach ($name in $ExpectedHashes.Keys) {
 }
 
 $cer = Join-Path $root.FullName 'FortressAudit-Lab.cer'
-if ($PrepareCertificate) {
+if ($Action -eq 'PrepareSignLab') {
     $certOptions = @{
         Type = 'CodeSigningCert'
         Subject = 'CN=FortressAudit Lab'
@@ -93,8 +93,48 @@ $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint" -ErrorAction Si
 if (!$cert -or !$cert.HasPrivateKey) {
     throw 'The private key is missing. Connect as the same guest account that ran PrepareSignLab.'
 }
-$missingStores = @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher') | Where-Object {
-    !(Test-Path -LiteralPath "$_\$thumbprint")
+$trustStores = @('Root', 'TrustedPublisher')
+function Test-MachineCertificate([string]$Name, [string]$Thumbprint) {
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new($Name, 'LocalMachine')
+    try {
+        $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly)
+        $store.Certificates.Find('FindByThumbprint', $Thumbprint, $false).Count -eq 1
+    } catch {
+        if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw }
+        $false
+    } finally { $store.Close() }
+}
+if ($Action -eq 'TrustLabCertificate') {
+    foreach ($name in $trustStores) {
+        $storePath = "Cert:\LocalMachine\$name"
+        $alreadyTrusted = Test-MachineCertificate $name $thumbprint
+        $createdStore = $false
+        if (!$alreadyTrusted) {
+            $certutil = Join-Path $env:SystemRoot 'System32\certutil.exe'
+            $output = & $certutil -addstore $name $cer
+            $exitCode = $LASTEXITCODE
+            if ($name -eq 'TrustedPublisher' -and $exitCode -eq -2147024894) {
+                # A clean guest can lack the physical publisher store until the first import.
+                $output = & $certutil -f -addstore $name $cer
+                $exitCode = $LASTEXITCODE
+                $createdStore = $exitCode -eq 0
+            }
+            if ($exitCode -ne 0) {
+                $status = '0x{0:X8}' -f $exitCode
+                throw "Guest certutil failed for $storePath ($status). $($output -join ' ')"
+            }
+            # Use a new process because the provider can cache a store that did not exist before import.
+            $output = & $certutil -store $name $thumbprint
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not verify the prepared certificate in $storePath. $($output -join ' ')"
+            }
+        }
+        [pscustomobject]@{ Store = $storePath; Thumbprint = $thumbprint; AlreadyTrusted = $alreadyTrusted; CreatedStore = $createdStore }
+    }
+    return
+}
+$missingStores = $trustStores | Where-Object {
+    !(Test-MachineCertificate $_ $thumbprint)
 }
 if ($missingStores) {
     throw "Approve the prepared certificate $thumbprint in an elevated FORTRESS-WIN console. Missing from $($missingStores -join ', ')."

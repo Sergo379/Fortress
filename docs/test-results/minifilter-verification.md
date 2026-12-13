@@ -61,7 +61,7 @@ Set-Location C:\MyWorkP\Fortress
 
 При исходном вызове `SignLab` гостевой `Import-Certificate` вернул `0x80070005`. Сценарий к этому моменту прошёл проверку активного членства в Administrators. Номер строки в хостовом скрипте указывает на удалённый вызов. Имя хранилища и подробности отказа в записи ошибки отсутствуют. `InspectSigning` фиксирует токен PowerShell Direct, результат открытия обоих хранилищ на чтение и запись, ACL соответствующих ключей реестра и отпечатки сертификатов стенда. Открытие хранилища проверяет доступ к нему. Успешное открытие само по себе не подтверждает возможность добавить конкретный сертификат. [Расположение хранилищ Windows](https://learn.microsoft.com/en-us/windows/win32/seccrypto/system-store-locations)
 
-В административном Windows PowerShell на хосте из корня проекта выполните команды. `InspectSigning` не пишет в реестр и хранилища. Отчёт показывает, сохранился ли публичный файл и присутствует ли связанный сертификат в каждом из трёх хранилищ. Существующие сертификаты и рабочие каталоги остаются на месте для разбора ошибки.
+В административном Windows PowerShell на хосте из корня проекта выполните команды. `InspectSigning` не пишет в реестр и хранилища. Отчёт показывает, сохранился ли публичный файл и присутствует ли связанный сертификат в каждом из трёх хранилищ. Существующие сертификаты и рабочие каталоги остаются на месте для разбора ошибки. Для автоматизации можно передать `-Credential` с объектом `PSCredential` только для `FORTRESS-WIN\FortressTest`. Пароль и объект учётных данных в результаты не включаются.
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
@@ -78,7 +78,14 @@ $plan | Format-List GuestWorkspace, PublicCertificatePath, CertificateThumbprint
 
 `PrepareSignLab` проверяет конфликт стендового altitude с загруженными фильтрами и SHA‑256 входных файлов, затем создаёт ключ на 14 дней в `Cert:\CurrentUser\My` гостевой учётной записи. Закрытый ключ неэкспортируемый. При повторной попытке подписи используйте сохранённый план. Новый `PrepareSignLab` создаст другой ключ.
 
-Откройте **Windows PowerShell от имени администратора внутри FORTRESS-WIN через VMConnect**. Введите значения `PublicCertificatePath` и `CertificateSha256` из плана. Команды проверяют гостя и файл, затем добавляют публичный сертификат в хранилища компьютера гостя `Root` и `TrustedPublisher`. При отказе сохраните вывод с именем хранилища и остановитесь перед `SignLab`. [Установка тестового сертификата](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer) · [Certutil](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/certutil)
+Для согласованного автоматического импорта вызовите `TrustLabCertificate` с тем же планом. В госте он проверяет файл и приватный ключ, применяет `certutil` для двух хранилищ и проверяет отпечаток. Параметр `-f` применяется только к `TrustedPublisher` после ошибки отсутствия хранилища `0x80070002`.
+
+~~~powershell
+& .\scripts\fortress-minifilter-lab.ps1 -Action TrustLabCertificate -LabAltitude 385321 `
+    -SigningWorkspace $plan.GuestWorkspace -CertificateSha256 $plan.CertificateSha256 @target
+~~~
+
+Для ручного импорта откройте **Windows PowerShell от имени администратора внутри FORTRESS-WIN через VMConnect**. Введите значения `PublicCertificatePath` и `CertificateSha256` из плана. Команды проверяют гостя и файл, затем добавляют публичный сертификат в хранилища компьютера гостя `Root` и `TrustedPublisher`. При отказе сохраните вывод с именем хранилища и остановитесь перед `SignLab`. [Установка тестового сертификата](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer) · [Certutil](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/certutil)
 
 ~~~powershell
 $ErrorActionPreference = 'Stop'
@@ -112,11 +119,17 @@ foreach ($store in 'Root', 'TrustedPublisher') {
     $certPath = "Cert:\LocalMachine\$store\$thumb"
     if (!(Test-Path -LiteralPath $certPath)) {
         certutil.exe -addstore $store $cer
-        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $certPath)) {
+        if ($store -eq 'TrustedPublisher' -and $LASTEXITCODE -eq -2147024894) {
+            certutil.exe -f -addstore $store $cer
+        }
+        if ($LASTEXITCODE -ne 0) {
             throw "Could not import $thumb into Cert:\LocalMachine\$store. Certutil exit code: $LASTEXITCODE."
         }
+        certutil.exe -store $store $thumb
+        if ($LASTEXITCODE -ne 0) { throw "Could not verify $thumb in Cert:\LocalMachine\$store." }
+    } else {
+        Get-Item -LiteralPath $certPath | Select-Object @{Name='Store'; Expression={$store}}, Thumbprint
     }
-    Get-Item -LiteralPath $certPath | Select-Object @{Name='Store'; Expression={$store}}, Thumbprint
 }
 ~~~
 
@@ -198,6 +211,8 @@ $fixture | ConvertTo-Json -Depth 5
 ~~~
 
 Используйте `GuestVolume.Drive` для дальнейшего `LoadCycle`. Первую загрузку выполняйте одним циклом и сохраните вывод. При ошибке сценария тома сохраните оставшийся VHDX и сведения о присоединении для разбора.
+
+Если прежний запуск успел подключить пустой лабораторный VHDX и остановился до инициализации, сверьте его в `Get-VMHardDiskDrive` и передайте его точный локальный путь как `-ResumeVhdPath`. Сценарий проверяет путь и состояние VHDX, единственный SCSI-контроллер, LUN и пустой гостевой диск. Windows может сообщать `SAS` для такого диска.
 
 | Испытание | Что сохранить |
 | --- | --- |

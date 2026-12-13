@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('PrepareInf', 'InspectVm', 'InspectSigning', 'Checkpoint', 'PrepareSignLab', 'SignLab', 'Stage', 'LoadCycle', 'Remove')]
+    [ValidateSet('PrepareInf', 'InspectVm', 'InspectSigning', 'Checkpoint', 'PrepareSignLab', 'TrustLabCertificate', 'SignLab', 'Stage', 'LoadCycle', 'Remove')]
     [string]$Action,
     [string]$Package,
     [ValidatePattern('^\d{5,6}(\.\d+)?$')][string]$AssignedAltitude,
@@ -12,6 +12,7 @@ param(
     [ValidatePattern('^oem\d+\.inf$')][string]$PublishedInf,
     [switch]$DedicatedVm,
     [guid]$ExpectedVmId = [guid]::Empty,
+    [pscredential]$Credential,
     [ValidateSet('Clean-Baseline', 'Before-Signing', 'Before-Driver', 'Before-Verifier', 'Before-Autostart')]
     [string]$Checkpoint,
     [ValidatePattern('^[D-Z]:$')][string]$TestVolume,
@@ -49,17 +50,17 @@ if ($Action -eq 'PrepareInf') {
     return
 }
 
-$signingAction = $Action -in @('PrepareSignLab', 'SignLab')
+$signingAction = $Action -in @('PrepareSignLab', 'TrustLabCertificate', 'SignLab')
 if ($Action -ne 'InspectVm') {
     if (!$DedicatedVm -or $ExpectedVmId -eq [Guid]::Empty) {
         throw 'Run InspectVm first. Mutations require DedicatedVm and the observed ExpectedVmId.'
     }
     if ($Action -eq 'Checkpoint' -and !$Checkpoint) { throw 'Checkpoint requires a stage 9.3 checkpoint name.' }
     if ($signingAction -and (!$LabAltitude -or $AssignedAltitude -or $WindowsLayout -ne '24H2')) {
-        throw 'PrepareSignLab and SignLab require a lab altitude and the 24H2 package layout.'
+        throw 'Lab signing requires a lab altitude and the 24H2 package layout.'
     }
-    if ($Action -eq 'SignLab' -and (!$SigningWorkspace -or !$CertificateSha256)) {
-        throw 'Run PrepareSignLab, approve its public certificate inside the guest, then supply SigningWorkspace and CertificateSha256.'
+    if ($Action -in @('TrustLabCertificate', 'SignLab') -and (!$SigningWorkspace -or !$CertificateSha256)) {
+        throw 'Run PrepareSignLab and supply its SigningWorkspace and CertificateSha256.'
     }
     if ($Action -eq 'PrepareSignLab' -and ($SigningWorkspace -or $CertificateSha256)) {
         throw 'PrepareSignLab always creates a fresh guest workspace and key.'
@@ -100,11 +101,15 @@ if ($signingAction -and ($secureBoot -ne 'Off' -or
     'FORTRESS-9.3-Before-Signing' -notin $checkpoints.Name)) {
         throw 'Preparing and signing a lab package requires the pre-signing checkpoint and the approved lab firmware state.'
 }
-$credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter the guest credentials for FORTRESS-WIN.'
-if (!$credential) { throw 'Guest credential prompt was cancelled.' }
+if (!$Credential) {
+    $Credential = Get-Credential -UserName 'FORTRESS-WIN\FortressTest' -Message 'Enter the guest credentials for FORTRESS-WIN.'
+}
+if (!$Credential -or $Credential.UserName -ine 'FORTRESS-WIN\FortressTest') {
+    throw 'The dedicated FORTRESS-WIN guest credential is required.'
+}
 
 # Bind to the verified VM ID. There is deliberately no local or network fallback.
-$session = New-PSSession -VMId $vmId -Credential $credential
+$session = New-PSSession -VMId $vmId -Credential $Credential
 try {
     if ($Action -eq 'InspectSigning') {
         $diagnostic = Join-Path $PSScriptRoot 'fortress-minifilter-sign-diagnostics.ps1'
@@ -270,13 +275,18 @@ try {
             }
         }
         $signer = Join-Path $PSScriptRoot 'fortress-minifilter-sign-guest.ps1'
-        $signed = Invoke-Command -Session $session -FilePath $signer -ArgumentList (
-            $guestDirectory, $expected, $env:COMPUTERNAME, $prepareCertificate, $CertificateSha256)
+        $result = Invoke-Command -Session $session -FilePath $signer -ArgumentList (
+            $guestDirectory, $expected, $env:COMPUTERNAME, $Action, $CertificateSha256)
         if ($prepareCertificate) {
-            $signed | Select-Object @{Name='VmId'; Expression={$vmId}}, GuestWorkspace, PublicCertificatePath,
+            $result | Select-Object @{Name='VmId'; Expression={$vmId.ToString()}}, GuestWorkspace, PublicCertificatePath,
                 CertificateThumbprint, CertificateSha256, Expires
             return
         }
+        if ($Action -eq 'TrustLabCertificate') {
+            $result | Select-Object @{Name='VmId'; Expression={$vmId}}, Store, Thumbprint, AlreadyTrusted, CreatedStore
+            return
+        }
+        $signed = $result
         $packagePattern = '^' + [regex]::Escape($guestDirectory) + '\\package-[0-9a-f]{32}\z'
         if ($signed.GuestPackage -notmatch $packagePattern) { throw 'Unexpected signed package path in the guest.' }
         $output = (New-Item -Path (Join-Path $local 'signed') -ItemType Directory).FullName
@@ -329,8 +339,9 @@ try {
         Invoke-Command -Session $session -ArgumentList $PublishedInf,$TestVolume,$Cycles -ScriptBlock {
             param($PublishedInf, $TestVolume, $Cycles)
             $ErrorActionPreference = 'Stop'
-            $entry = Get-WindowsDriver -Online -Driver $PublishedInf
-            if ($entry.ProviderName -ne 'Fortress' -or [IO.Path]::GetFileName($entry.OriginalFileName) -ne 'FortressAudit.inf') {
+            $entries = @(Get-WindowsDriver -Online | Where-Object Driver -ieq $PublishedInf)
+            if ($entries.Count -ne 1 -or $entries[0].ProviderName -ne 'Fortress' -or
+                [IO.Path]::GetFileName($entries[0].OriginalFileName) -ne 'FortressAudit.inf') {
                 throw 'The published name does not identify the Fortress audit driver.'
             }
             $volume = Get-Volume -DriveLetter $TestVolume[0]
@@ -375,8 +386,9 @@ try {
     } else {
         Invoke-Command -Session $session -ArgumentList $PublishedInf -ScriptBlock {
             param($PublishedInf)
-            $entry = Get-WindowsDriver -Online -Driver $PublishedInf
-            if ($entry.ProviderName -ne 'Fortress' -or [IO.Path]::GetFileName($entry.OriginalFileName) -ne 'FortressAudit.inf') {
+            $entries = @(Get-WindowsDriver -Online | Where-Object Driver -ieq $PublishedInf)
+            if ($entries.Count -ne 1 -or $entries[0].ProviderName -ne 'Fortress' -or
+                [IO.Path]::GetFileName($entries[0].OriginalFileName) -ne 'FortressAudit.inf') {
                 throw 'The published name does not identify the Fortress audit driver.'
             }
             fltmc.exe unload FortressAudit

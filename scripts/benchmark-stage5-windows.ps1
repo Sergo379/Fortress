@@ -167,7 +167,7 @@ try {
     }
     $prefix=[byte[]]@(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1)
     $changed=[byte[]]::new(320)
-    [Array]::Fill[byte]($changed,91)
+    for ($offset = 0; $offset -lt $changed.Length; $offset++) { $changed[$offset] = 91 }
     foreach ($analysis in @('fast','context','full')) {
         $safe=New-Item -ItemType Directory -Path (Join-Path $root.FullName "files-$analysis")
         for ($index=1; $index -le 38; $index++) {

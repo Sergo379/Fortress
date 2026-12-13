@@ -5,6 +5,8 @@
 #include <wchar.h>
 #include "fortress_audit.h"
 
+#pragma comment(lib, "Advapi32.lib")
+
 _Static_assert(sizeof(FORTRESS_HEADER) == 12, "header ABI");
 _Static_assert(sizeof(FORTRESS_SCOPE_MESSAGE) == 1044, "scope ABI");
 _Static_assert(offsetof(FORTRESS_SCOPE_MESSAGE, Path) == 18, "scope path offset");
@@ -87,13 +89,32 @@ int wmain(int argc, wchar_t **argv)
     HRESULT result;
     size_t length;
     unsigned index;
-    if (argc != 2 || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
-        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY\n");
+    FILE *diagnostics = stderr;
+    if ((argc != 2 && argc != 3) || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
+        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE]\n");
         return 2;
+    }
+    if (argc == 3) {
+        FILE *report = NULL;
+        union {
+            TOKEN_USER user;
+            BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        } token;
+        DWORD required = 0;
+        if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0) {
+            fwprintf(stderr, L"Could not open the audit report\n");
+            return 2;
+        }
+        diagnostics = report;
+        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, token.buffer, sizeof(token.buffer), &required)) {
+            fwprintf(diagnostics, L"Could not read audit client token, error=%lu\n", GetLastError());
+            return 2;
+        }
+        wprintf(L"local_system=%u\n", (unsigned int)IsWellKnownSid(token.user.User.Sid, WinLocalSystemSid));
     }
     result = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0, &hello, sizeof(hello), NULL, &port);
     if (FAILED(result)) {
-        fwprintf(stderr, L"FilterConnectCommunicationPort HRESULT=0x%08lx\n", (ULONG)result);
+        fwprintf(diagnostics, L"FilterConnectCommunicationPort HRESULT=0x%08lx\n", (ULONG)result);
         return 1;
     }
     scope.Header.Version = FORTRESS_WIRE_VERSION;
@@ -105,6 +126,7 @@ int wmain(int argc, wchar_t **argv)
     result = FilterSendMessage(port, &scope, sizeof(scope), NULL, 0, &received);
     if (SUCCEEDED(result)) {
         wprintf(L"Collecting audit counts for 30 seconds\n");
+        fflush(stdout);
         Sleep(30000);
         result = FilterSendMessage(port, &query, sizeof(query), &counters, sizeof(counters), &received);
     }
@@ -114,7 +136,7 @@ int wmain(int argc, wchar_t **argv)
         counters.Evicted != (counters.LastSequence > FORTRESS_RING_CAPACITY
             ? counters.LastSequence - FORTRESS_RING_CAPACITY : 0)) {
         CloseHandle(port);
-        fwprintf(stderr, L"FilterSendMessage or protocol check failed HRESULT=0x%08lx\n", (ULONG)result);
+        fwprintf(diagnostics, L"FilterSendMessage or protocol check failed HRESULT=0x%08lx\n", (ULONG)result);
         return 1;
     }
     for (index = 0; index < FORTRESS_OPERATION_COUNT; ++index) {
@@ -123,7 +145,7 @@ int wmain(int argc, wchar_t **argv)
     result = PrintSample(port, &counters);
     CloseHandle(port);
     if (FAILED(result)) {
-        fwprintf(stderr, L"Sample read failed HRESULT=0x%08lx\n", (ULONG)result);
+        fwprintf(diagnostics, L"Sample read failed HRESULT=0x%08lx\n", (ULONG)result);
         return 1;
     }
     return 0;
