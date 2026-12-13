@@ -1,7 +1,7 @@
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
 use std::ptr::null;
 use std::sync::Arc;
@@ -42,8 +42,34 @@ impl Stop {
 }
 
 pub(crate) fn event() -> io::Result<OwnedHandle> {
-    // SAFETY: unnamed manual-reset event, optional pointers are null.
-    let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+    create_event(true)
+}
+
+#[derive(Clone)]
+pub struct Reconcile(Arc<OwnedHandle>);
+
+impl Reconcile {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self(Arc::new(create_event(false)?)))
+    }
+
+    pub fn request(&self) -> io::Result<()> {
+        // SAFETY: the owned event stays alive across this call. The monitor's
+        // wait consumes the signal and repeated requests are coalesced.
+        if unsafe { SetEvent(self.handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle(&self) -> RawHandle {
+        self.0.as_raw_handle()
+    }
+}
+
+fn create_event(manual_reset: bool) -> io::Result<OwnedHandle> {
+    // SAFETY: unnamed and initially nonsignaled, with optional pointers null.
+    let handle = unsafe { CreateEventW(null(), i32::from(manual_reset), 0, null()) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }

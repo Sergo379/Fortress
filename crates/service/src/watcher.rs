@@ -231,13 +231,22 @@ impl Worker {
         health: Arc<Mutex<Health>>,
         queue: Arc<Queue>,
         journal: Journal,
+        #[cfg(windows)] reconcile: Option<fortress_platform_windows::Reconcile>,
     ) -> io::Result<Self> {
         let stop = Stop::new()?;
         let signal = stop.clone();
         let task = thread::Builder::new()
             .name("fortress-watch".into())
             .spawn(move || {
-                watch(&saved, &health, &queue, &signal, &journal);
+                watch(
+                    &saved,
+                    &health,
+                    &queue,
+                    &signal,
+                    &journal,
+                    #[cfg(windows)]
+                    reconcile,
+                );
             })?;
         Ok(Self { stop, task })
     }
@@ -257,6 +266,7 @@ fn watch(
     queue: &Queue,
     stop: &Stop,
     journal: &Journal,
+    #[cfg(windows)] reconciliation: Option<fortress_platform_windows::Reconcile>,
 ) {
     let native = saved.native();
     let mut previous: Option<Snapshot> = None;
@@ -268,9 +278,15 @@ fn watch(
         let result = verify_components(&native.root)
             .map_err(|error| ReplyError::io("MONITOR_OPEN_FAILED", &error))
             .and_then(|()| {
-                NativeAdapter
-                    .watch_interruptible(&native, stop.clone())
-                    .map_err(|error| ReplyError::monitor(&error))
+                #[cfg(windows)]
+                let result = NativeAdapter.watch_with_reconciliation(
+                    &native,
+                    stop.clone(),
+                    reconciliation.clone(),
+                );
+                #[cfg(target_os = "linux")]
+                let result = NativeAdapter.watch_interruptible(&native, stop.clone());
+                result.map_err(|error| ReplyError::monitor(&error))
             });
         let mut monitor = match result {
             Ok(monitor) => monitor,
@@ -454,6 +470,10 @@ fn receive(
                         ReplyError::code(MonitorGap::WatchTreeChanged.code()),
                     ));
                 }
+            }
+            Ok(Some(MonitorUpdate::RescanRequired(_, MonitorGap::AuditTelemetryLost))) if drain => {
+                // The inventory already covers the audit hint. The independent
+                // native notification stream below must still drain without a gap.
             }
             Ok(Some(MonitorUpdate::RescanRequired(_, cause))) => {
                 health

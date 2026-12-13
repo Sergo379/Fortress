@@ -231,6 +231,10 @@ impl Preferences {
                 "The operating system dropped filesystem notifications. A reconciliation is required.",
                 "Операционная система потеряла уведомления файловой системы. Требуется сверка.",
             ),
+            "MONITOR_AUDIT_TELEMETRY_LOST" => (
+                "Minifilter telemetry has a gap. Fortress will reconcile the monitored folder.",
+                "В телеметрии Minifilter есть пропуск. Fortress сверит наблюдаемый каталог.",
+            ),
             "MONITOR_MALFORMED_BATCH" | "MONITOR_UNPAIRED_RENAME" => (
                 "Some filesystem notifications could not be interpreted. A reconciliation is required.",
                 "Часть уведомлений файловой системы не удалось обработать. Требуется сверка.",

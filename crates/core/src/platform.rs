@@ -42,6 +42,7 @@ pub enum MonitorUpdate {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonitorGap {
     KernelOverflow,
+    AuditTelemetryLost,
     MalformedBatch,
     UnpairedRename,
     WatchTreeChanged,
@@ -51,6 +52,7 @@ impl MonitorGap {
     pub const fn code(self) -> &'static str {
         match self {
             Self::KernelOverflow => "MONITOR_KERNEL_OVERFLOW",
+            Self::AuditTelemetryLost => "MONITOR_AUDIT_TELEMETRY_LOST",
             Self::MalformedBatch => "MONITOR_MALFORMED_BATCH",
             Self::UnpairedRename => "MONITOR_UNPAIRED_RENAME",
             Self::WatchTreeChanged => "MONITOR_WATCH_TREE_CHANGED",

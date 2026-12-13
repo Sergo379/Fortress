@@ -355,12 +355,19 @@ impl Entry {
         }
     }
 
-    fn start(&mut self, queue: &Arc<Queue>, journal: &Journal) {
+    fn start(
+        &mut self,
+        queue: &Arc<Queue>,
+        journal: &Journal,
+        #[cfg(windows)] kernel: &KernelAudit,
+    ) {
         match Worker::spawn(
             self.saved.clone(),
             self.health.clone(),
             queue.clone(),
             journal.clone(),
+            #[cfg(windows)]
+            kernel.reconciliation(self.saved.id),
         ) {
             Ok(worker) => self.worker = Some(worker),
             Err(error) => {
@@ -439,7 +446,12 @@ impl Manager {
             worker: None,
         };
         if !entry.saved.paused {
-            entry.start(&self.queue, &self.journal);
+            entry.start(
+                &self.queue,
+                &self.journal,
+                #[cfg(windows)]
+                &self.kernel,
+            );
         }
         entry
     }
@@ -632,7 +644,12 @@ impl Manager {
             entry.health.lock().expect("directory health lock").state = MonitoringState::Paused;
         } else {
             entry.health.lock().expect("directory health lock").state = MonitoringState::Starting;
-            entry.start(&self.queue, &self.journal);
+            entry.start(
+                &self.queue,
+                &self.journal,
+                #[cfg(windows)]
+                &self.kernel,
+            );
         }
         self.journal.write(
             "INFO",

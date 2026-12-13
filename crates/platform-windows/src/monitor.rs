@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
 
-use crate::native::{Stop, event, is_link, path_starts_with, wait_millis};
+use crate::native::{Reconcile, Stop, event, is_link, path_starts_with, wait_millis};
 
 const BUFFER_WORDS: usize = 2048;
 const BUFFER_BYTES: usize = BUFFER_WORDS * size_of::<u64>();
@@ -194,15 +194,20 @@ pub(super) struct WindowsMonitor {
     parent: Option<Watch>,
     root: PathBuf,
     stop: Stop,
+    reconcile: Option<Reconcile>,
     updates: VecDeque<MonitorUpdate>,
 }
 
 impl WindowsMonitor {
     pub(super) fn open(config: &DirectoryConfig) -> Result<Self, Error> {
-        Self::open_interruptible(config, Stop::new().map_err(open_error)?)
+        Self::open_interruptible(config, Stop::new().map_err(open_error)?, None)
     }
 
-    pub(super) fn open_interruptible(config: &DirectoryConfig, stop: Stop) -> Result<Self, Error> {
+    pub(super) fn open_interruptible(
+        config: &DirectoryConfig,
+        stop: Stop,
+        reconcile: Option<Reconcile>,
+    ) -> Result<Self, Error> {
         let watch = Watch::open(
             &config.root,
             config.id,
@@ -226,6 +231,7 @@ impl WindowsMonitor {
             parent,
             root: config.root.clone(),
             stop,
+            reconcile,
             updates: VecDeque::new(),
         })
     }
@@ -242,25 +248,38 @@ impl DirectoryMonitor for WindowsMonitor {
                 self.stop.handle(),
                 self.watch.completion.as_raw_handle(),
                 null_mut(),
+                null_mut(),
             ];
-            let count = match &self.parent {
+            let mut count = match &self.parent {
                 Some(parent) => {
                     handles[2] = parent.completion.as_raw_handle();
                     3
                 }
                 None => 2,
             };
+            if let Some(signal) = &self.reconcile {
+                handles.copy_within(1..count, 2);
+                handles[1] = signal.handle();
+                count += 1;
+            }
+            let file_ready = WAIT_OBJECT_0 + 1 + u32::from(self.reconcile.is_some());
             let millis =
                 wait_millis(timeout.map(|duration| duration.saturating_sub(started.elapsed())));
             // SAFETY: all listed handles remain open while waiting.
-            match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, millis) } {
+            match unsafe { WaitForMultipleObjects(count as u32, handles.as_ptr(), 0, millis) } {
                 WAIT_OBJECT_0 => return Ok(None),
-                value if value == WAIT_OBJECT_0 + 1 => self.updates = self.watch.collect()?,
-                value if value == WAIT_OBJECT_0 + 2 => {
+                value if value == WAIT_OBJECT_0 + 1 && self.reconcile.is_some() => {
+                    return Ok(Some(MonitorUpdate::RescanRequired(
+                        self.watch.id,
+                        MonitorGap::AuditTelemetryLost,
+                    )));
+                }
+                value if value == file_ready => self.updates = self.watch.collect()?,
+                value if value == file_ready + 1 => {
                     let parent = self
                         .parent
                         .as_mut()
-                        .expect("third handle is the parent watch");
+                        .expect("the last handle is the parent watch");
                     let updates = parent.collect()?;
                     if updates
                         .iter()

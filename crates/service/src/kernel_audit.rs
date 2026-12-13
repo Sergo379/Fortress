@@ -1,17 +1,23 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use fortress_core::DirectoryId;
 use fortress_ipc::KernelAuditStatus;
 #[cfg(windows)]
 use fortress_ipc::MinifilterSample;
+#[cfg(windows)]
+use fortress_platform_windows::Reconcile;
 
 use crate::settings::Settings;
 use crate::{Journal, Stop};
 
 pub struct KernelAudit {
     root: Option<PathBuf>,
+    #[cfg(windows)]
+    reconcile: Option<Reconcile>,
     stop: Stop,
     live: Mutex<KernelAuditStatus>,
 }
@@ -33,6 +39,8 @@ impl KernelAudit {
             "invalid_scope"
         };
         Ok(Self {
+            #[cfg(windows)]
+            reconcile: root.as_ref().map(|_| Reconcile::new()).transpose()?,
             root,
             stop: Stop::new()?,
             live: Mutex::new(KernelAuditStatus {
@@ -64,6 +72,15 @@ impl KernelAudit {
 
     pub fn requested(&self) -> bool {
         self.root.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn reconciliation(&self, directory: DirectoryId) -> Option<Reconcile> {
+        let state = self.live.lock().expect("kernel audit state");
+        if state.directory == Some(directory) && state.state != "stopped" {
+            return self.reconcile.clone();
+        }
+        None
     }
 
     pub fn run(&self, journal: &Journal) {
@@ -118,9 +135,9 @@ impl KernelAudit {
 
     #[cfg(windows)]
     fn observe(&self, root: &Path, journal: &Journal) -> io::Result<()> {
-        use std::time::Duration;
+        let mut reconciliation = AuditReconciliation::default();
         while !self.stop.wait(Some(Duration::ZERO))? {
-            match self.sample(root) {
+            let delivery = match self.sample(root) {
                 Ok(Some((counts, sample))) => {
                     let mut state = self.live.lock().expect("kernel audit state");
                     if state.state == "stopped" {
@@ -141,9 +158,24 @@ impl KernelAudit {
                     }
                     state.minifilter_counts = Some(counts);
                     state.minifilter_sample = Some(sample);
+                    Some(state.overflow > 0)
                 }
                 Ok(None) => return Ok(()),
-                Err(error) => self.unavailable(&error, journal),
+                Err(error) => {
+                    self.unavailable(&error, journal);
+                    None
+                }
+            };
+            if reconciliation.should_request(delivery, Instant::now())
+                && let Some(event) = &self.reconcile
+                && let Err(error) = event.request()
+            {
+                journal.write(
+                    "WARN",
+                    "KERNEL_AUDIT_RECONCILE_FAILED",
+                    self.status().directory,
+                    error.raw_os_error(),
+                );
             }
             if self.stop.wait(Some(Duration::from_secs(5)))? {
                 break;
@@ -208,6 +240,51 @@ impl KernelAudit {
             }
         }
     }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct AuditReconciliation {
+    sampled: bool,
+    previous: Option<bool>,
+    pending: bool,
+    next_allowed: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl AuditReconciliation {
+    fn should_request(&mut self, overflow: Option<bool>, now: Instant) -> bool {
+        let new_gap = match (self.previous, overflow) {
+            (Some(previous), Some(current)) => current && !previous,
+            (Some(_), None) => true,
+            (None, Some(current)) => current || self.sampled,
+            (None, None) => false,
+        };
+        self.sampled |= overflow.is_some();
+        self.previous = overflow;
+        self.pending |= new_gap;
+        if self.pending && self.next_allowed.is_none_or(|earliest| now >= earliest) {
+            self.pending = false;
+            self.next_allowed = Some(now + Duration::from_secs(30));
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn audit_reconciliation_coalesces_overflow_and_reconnect() {
+    let now = Instant::now();
+    let mut reconciliation = AuditReconciliation::default();
+    assert!(!reconciliation.should_request(None, now));
+    assert!(!reconciliation.should_request(Some(false), now));
+    assert!(reconciliation.should_request(Some(true), now));
+    assert!(!reconciliation.should_request(Some(true), now + Duration::from_secs(2)));
+    assert!(!reconciliation.should_request(None, now + Duration::from_secs(4)));
+    assert!(!reconciliation.should_request(Some(false), now + Duration::from_secs(8)));
+    assert!(reconciliation.should_request(Some(false), now + Duration::from_secs(30)));
+    assert!(!reconciliation.should_request(Some(false), now + Duration::from_secs(60)));
 }
 
 #[cfg(windows)]
