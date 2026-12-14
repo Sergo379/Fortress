@@ -396,6 +396,7 @@ impl Analysis {
                 | "CONTENT_CHANGED_DURING_READ"
                 | "CONTENT_OBSERVED_VERSION_UNAVAILABLE"
                 | "CONTENT_REFERENCE_UNAVAILABLE"
+                | "CONTENT_REFERENCE_OBJECT_CHANGED"
                 | "CONTENT_FORMAT_UNDETERMINED"
         ) {
             self.counters.unavailable += 1;

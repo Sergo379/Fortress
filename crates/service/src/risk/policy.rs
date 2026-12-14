@@ -47,19 +47,22 @@ pub fn decide(
     let high = level >= Level::High;
     let sequential = policy.model == RiskModel::Sequential;
     let thresholds = &policy.decision_thresholds;
-    let confidence = if gap || score.incomplete || score.windows[1].bitmap_saturated || !high {
-        DecisionConfidence::Insufficient
-    } else if score.evidence[3]
-        .normalized_bp
-        .is_some_and(|evidence| evidence >= 8_000)
-        && score.evidence[2]
-            .normalized_bp
-            .is_some_and(|evidence| evidence >= 5_000)
-    {
-        DecisionConfidence::Corroborated
-    } else {
-        DecisionConfidence::Limited
-    };
+    let confirmed_content = score.incident_signals.iter().flatten().any(|reason| {
+        matches!(
+            *reason,
+            "RISK_VERIFIED_PREFIX_REGRESSION" | "RISK_VERIFIED_ZERO_FILL"
+        )
+    });
+    let confidence =
+        if gap || score.incomplete || score.windows[1].bitmap_saturated || score.names_only {
+            DecisionConfidence::Insufficient
+        } else if confirmed_content {
+            DecisionConfidence::Corroborated
+        } else if score.incident_candidate {
+            DecisionConfidence::Limited
+        } else {
+            DecisionConfidence::Insufficient
+        };
     let mut reasons = vec!["VERIFIED_PLATFORM_ENFORCEMENT_UNAVAILABLE"];
     if score.incomplete || gap {
         reasons.push("INCOMPLETE_OBSERVATION");
@@ -77,12 +80,13 @@ pub fn decide(
         reasons.push("RISK_BELOW_CONTAINMENT_THRESHOLD");
     }
     let register_incident = score.incident_candidate || gap;
-    let investigation = register_incident || (sequential && score.next_analysis);
+    let investigation =
+        register_incident || (sequential && (score.next_analysis || score.names_only));
     let (preserve, notify, mark_later) = if sequential {
         (
-            gap || (register_incident && score.score >= thresholds.preserve),
-            register_incident && score.score >= thresholds.notify,
-            register_incident && score.score >= thresholds.preserve,
+            gap || (score.incident_candidate && score.score >= thresholds.preserve),
+            score.incident_candidate && score.score >= thresholds.notify,
+            score.incident_candidate && !score.incomplete && score.score >= thresholds.preserve,
         )
     } else {
         (
@@ -93,7 +97,9 @@ pub fn decide(
             high,
         )
     };
-    let review = register_incident
+    let review = score.incident_candidate
+        && !gap
+        && !score.incomplete
         && level == Level::Critical
         && score.score >= policy.response.minimum_score;
     let mut audit_plan = vec!["observe"];
@@ -101,10 +107,7 @@ pub fn decide(
         (investigation, "investigate"),
         (notify, "notify"),
         (preserve, "preserve_versions"),
-        (
-            register_incident && level == Level::Critical,
-            "await_decision",
-        ),
+        (review, "await_decision"),
     ] {
         if condition {
             audit_plan.push(action);
@@ -112,13 +115,18 @@ pub fn decide(
     }
     Decision {
         mode,
-        recommendation: match (level, gap) {
-            (Level::Critical, _) => "RISK_REVIEW_RECOVERY_CANDIDATES",
-            (Level::High, _) => "RISK_REVIEW_INCIDENT",
-            (_, true) => "RISK_RECONCILE_AND_REVIEW_GAP",
-            (Level::Suspicious, _) => "RISK_INVESTIGATE_ANOMALY",
-            (_, _) if score.incident_candidate => "RISK_INVESTIGATE_SEQUENCE",
-            _ => "RISK_OBSERVE",
+        recommendation: if gap || score.incomplete {
+            "RISK_RECONCILE_AND_REVIEW_GAP"
+        } else if score.names_only {
+            "RISK_REVIEW_NAME_CHANGES"
+        } else {
+            match level {
+                Level::Critical => "RISK_REVIEW_RECOVERY_CANDIDATES",
+                Level::High => "RISK_REVIEW_INCIDENT",
+                Level::Suspicious => "RISK_INVESTIGATE_ANOMALY",
+                _ if score.incident_candidate => "RISK_INVESTIGATE_SEQUENCE",
+                _ => "RISK_OBSERVE",
+            }
         },
         investigation,
         register_incident,

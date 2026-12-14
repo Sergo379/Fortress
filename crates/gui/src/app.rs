@@ -1558,6 +1558,14 @@ impl App {
                 .session
                 .data(Command::Risk(RiskCommand::Directory { id }))
             {
+                let recommendation = text(&risk["decision"], "recommendation");
+                if matches!(
+                    recommendation,
+                    "RISK_REVIEW_NAME_CHANGES" | "RISK_RECONCILE_AND_REVIEW_GAP"
+                ) {
+                    screen.detail =
+                        format!("{}\n\n{}", screen.detail, p.signal(recommendation)).into();
+                }
                 let analysis = &risk["analysis"];
                 let pending = analysis["retry_pending"].as_u64().unwrap_or(0);
                 let label = if pending != 0 {
@@ -2226,9 +2234,14 @@ impl App {
             let info = self
                 .session
                 .data(Command::Risk(RiskCommand::Incident { id }))?;
+            if self.roots.is_empty()
+                && let Ok(directories) = self.session.data(Command::DirectoryDashboard)
+            {
+                self.roots = directories.as_array().cloned().unwrap_or_default();
+            }
             let evidence = &info["evidence"]["assessment"];
             let mut explanation = format!(
-                "{}\n{} · {}\n{} {} · {} {}%\n{} {}\n{} {}",
+                "{}\n{} · {}\n{} {} · {} {}%\n{} {}\n{} {}\n{} {}",
                 id,
                 p.date(info["first_utc"].as_i64()),
                 p.state(text(&info, "state")),
@@ -2236,6 +2249,8 @@ impl App {
                 number(&info, "peak_score"),
                 p.t("Evidence coverage", "Полнота данных"),
                 number(&info, "coverage"),
+                p.t("Assessment confidence", "Достоверность оценки"),
+                p.state(text(&info["decision"], "confidence")),
                 p.t("Policy version", "Версия политики"),
                 number(&info, "policy_version"),
                 p.t("Recovery", "Восстановление"),
@@ -3174,12 +3189,35 @@ mod windows_test {
             reply["job"]["state"] == "completed"
         });
         let recovered = fs::read(source.join("verified/accepted.txt")).unwrap();
-        let expected = Sha256::digest(fs::read(file).unwrap());
+        let expected = Sha256::digest(fs::read(&file).unwrap());
         let actual = Sha256::digest(recovered);
         assert_eq!(actual, expected);
         assert!(!source.join("verified/other.txt").exists());
         let hex: String = actual.iter().map(|byte| format!("{byte:02x}")).collect();
         println!("GUI controller recovery independently verified SHA-256 {hex}");
+        if extra_files == 0 {
+            fs::write(&file, vec![0; original.len()]).unwrap();
+            click(&mut app, "page", "", INCIDENTS);
+            wait_for(|| {
+                app.present();
+                app.rows.iter().any(|row| row["id"].is_string())
+            });
+            let id = app.rows[0]["id"].as_str().unwrap().to_owned();
+            click(&mut app, "row", &id, 0);
+            for russian in [false, true] {
+                app.prefs.russian = russian;
+                let evidence = app.present().screen;
+                assert!(
+                    evidence
+                        .detail
+                        .contains(app.prefs.signal("RISK_VERIFIED_PREFIX_REGRESSION")),
+                    "{}",
+                    evidence.detail
+                );
+                assert!(evidence.detail.contains(app.prefs.state("corroborated")));
+                assert!(evidence.detail.contains("Sample workspace"));
+            }
+        }
         app.close();
         assert!(
             fortress_ipc::Client::new(endpoint)

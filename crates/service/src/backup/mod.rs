@@ -221,6 +221,11 @@ pub struct Backup {
     _lock: File,
 }
 
+pub struct RiskReference {
+    pub bytes: zeroize::Zeroizing<Vec<u8>>,
+    pub identity: String,
+}
+
 impl Backup {
     pub fn vault_path(&self) -> &Path {
         &self.store.root
@@ -234,36 +239,41 @@ impl Backup {
         onset: i64,
         limit: u16,
         gate: &Gate,
-    ) -> io::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    ) -> io::Result<Option<RiskReference>> {
         use rusqlite::{OptionalExtension, params};
         gate.check()?;
         // The risk worker owns this connection. Restore the normal timeout
         // before incident registration even if the reference lookup fails.
         conn.busy_timeout(Duration::ZERO).map_err(sql)?;
         let selected = (|| {
-            let id:Option<String>=conn.query_row("SELECT o.id FROM snapshots s JOIN snapshot_entries e ON e.snapshot_id=s.id
+            let reference: Option<(String, String)> = conn.query_row("SELECT o.id,t.identity FROM snapshots s JOIN snapshot_entries e ON e.snapshot_id=s.id
             JOIN file_versions v ON v.id=e.version_id JOIN storage_objects o ON o.id=v.object_id
+            JOIN tracked_files t ON t.id=v.tracked_id
             WHERE s.directory_id=?1 AND s.created_utc_ms<?2 AND s.state='completed' AND s.risk_suspect=0
             AND s.integrity!='damaged' AND e.path=?3 AND o.state='ready' AND o.length<=?4 AND o.physical<=?5
             ORDER BY s.id DESC LIMIT 1",params![directory.to_string(),onset,path,limit,u32::from(limit)+256],
-            |row|row.get(0)).optional().map_err(|error| {
+            |row|Ok((row.get(0)?, row.get(1)?))).optional().map_err(|error| {
                 if matches!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)) {
                     io::Error::new(io::ErrorKind::WouldBlock, error)
                 } else {
                     sql(error)
                 }
             })?;
-            id.map(|id| database::object(conn, &id)).transpose()
+            reference
+                .map(|(id, identity)| -> io::Result<_> {
+                    Ok((database::object(conn, &id)?, identity))
+                })
+                .transpose()
         })();
         conn.busy_timeout(database::BUSY_TIMEOUT).map_err(sql)?;
-        let Some(object) = selected? else {
+        let Some((object, identity)) = selected? else {
             return Ok(None);
         };
         let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(usize::from(limit)));
         gate.check()?;
         self.store.restore(&object, &mut *bytes, gate)?;
         gate.check()?;
-        Ok(Some(bytes))
+        Ok(Some(RiskReference { bytes, identity }))
     }
 
     pub fn open(path: &Path, directories: &[SavedDirectory], stop: &Stop) -> io::Result<Self> {

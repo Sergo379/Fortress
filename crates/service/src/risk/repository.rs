@@ -179,10 +179,14 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
     let feature_data = encode(&json!({"assessment":score,"content":content}))?;
     let proposed = encode(decision)?;
     let level = encode(&score.level)?.trim_matches('"').to_owned();
-    let target = match score.level {
-        Level::Critical => "awaiting_decision",
-        Level::High => "open",
-        _ => "investigating",
+    let target = if !score.incident_candidate || gap || score.incomplete {
+        "investigating"
+    } else {
+        match score.level {
+            Level::Critical => "awaiting_decision",
+            Level::High => "open",
+            _ => "investigating",
+        }
     };
     let mut changed = false;
     if previous.is_none() {

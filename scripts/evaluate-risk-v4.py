@@ -8,6 +8,15 @@ from pathlib import Path
 import random
 import statistics
 
+# The frozen Windows set also included pure rename, removal and zero-fill
+# stress cases with the same operation sequence as a development/validation
+# workload. The workflow-disjoint report excludes those repeats as a group.
+WINDOWS_REPEATED_WORKFLOWS = {
+    "relabel-older-spreadsheets", "authorized-purge-with-no-observable-purpose",
+    "unintended-purge-with-same-observations", "reports-lost-from-tiny-inventory",
+    "widespread-empty-index-records", "near-complete-project-directory-loss",
+}
+
 
 def matrix(rows):
     counts = dict(tp=0, tn=0, fp=0, fn=0)
@@ -110,13 +119,52 @@ def summary(rows):
     }
 
 
+def native_summary(rows):
+    counts = matrix(rows)
+    return {
+        "scenarios": len(rows), "matrix": counts, "rates": rates(counts),
+        "delay_ms": describe([row["delay_ms"] for row in rows
+                              if row["positive"] and row["detected"]]),
+        "uncertain_without_detection": sum(row["investigation"] and not row["detected"] for row in rows),
+        "false_positives": [row["case"] for row in rows if row["detected"] and not row["positive"]],
+        "false_negatives": [row["case"] for row in rows if row["positive"] and not row["detected"]],
+        "native_gaps": sum(row["watcher"]["native_gaps"] for row in rows),
+        "watcher_dropped": sum(row["watcher"]["dropped"] for row in rows),
+    }
+
+
+def replay_rows(path, prefix):
+    return [json.loads(line.split(prefix, 1)[1]) for line in
+            path.read_text(encoding="utf-8-sig").splitlines() if prefix in line]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("replay", type=Path, help="stdout of one release stage91_* test")
+    parser.add_argument("--windows-baseline", type=Path,
+                        help="compare a paired 9.1.2 Windows replay with this baseline")
+    parser.add_argument("--workflow-disjoint", action="store_true",
+                        help="also exclude repeated operation sequences from a Windows final replay")
     args = parser.parse_args()
-    prefix = "RISK_V4_ROW="
-    rows = [json.loads(line.split(prefix, 1)[1]) for line in
-            args.replay.read_text(encoding="utf-8-sig").splitlines() if prefix in line]
+    if args.windows_baseline is not None:
+        prefix = "RISK_912_NATIVE="
+        baseline = replay_rows(args.windows_baseline, prefix)
+        candidate = replay_rows(args.replay, prefix)
+        labels = [{row["case"]: row["positive"] for row in run} for run in (baseline, candidate)]
+        if (len(baseline) not in (4, 16) or len(labels[0]) != len(baseline)
+                or len(labels[1]) != len(candidate) or labels[0] != labels[1]):
+            parser.error("expected complete paired Windows replays with matching unique labels")
+        if args.workflow_disjoint:
+            if len(baseline) != 16 or not WINDOWS_REPEATED_WORKFLOWS <= labels[0].keys():
+                parser.error("workflow-disjoint reporting requires the frozen Windows final replay")
+            baseline = [row for row in baseline if row["case"] not in WINDOWS_REPEATED_WORKFLOWS]
+            candidate = [row for row in candidate if row["case"] not in WINDOWS_REPEATED_WORKFLOWS]
+        print(json.dumps({"baseline": native_summary(baseline),
+                          "candidate": native_summary(candidate)}, indent=2))
+        return
+    if args.workflow_disjoint:
+        parser.error("workflow-disjoint reporting requires --windows-baseline")
+    rows = replay_rows(args.replay, "RISK_V4_ROW=")
     if len(rows) not in (260, 100, 160) or len({row["case"] for row in rows}) != len(rows):
         parser.error("expected one complete replay with unique identifiers")
     print(json.dumps(summary(rows), indent=2))

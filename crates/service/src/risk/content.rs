@@ -13,7 +13,6 @@ use crate::{
 use super::model::ContentSignal;
 
 const VERIFIED_ZERO_FILL: &str = "CONTENT_VERIFIED_ZERO_FILL";
-const MINIMUM_COMPARABLE_BYTES: usize = 64;
 const MINIMUM_NONZERO_REFERENCE_BYTES: usize = 16;
 pub(super) const BUDGET_LIMIT: &str = "CONTENT_BUDGET_OR_CANCELLED";
 
@@ -60,7 +59,7 @@ pub struct Sample<'a> {
     pub limit: usize,
     pub until: Instant,
     pub stop: &'a Stop,
-    pub previous: Option<&'a [u8]>,
+    pub previous: Option<&'a crate::backup::RiskReference>,
     pub expected: Option<(FileVersion, u64)>,
 }
 
@@ -101,12 +100,18 @@ pub(super) fn inspect_with(sample: Sample<'_>, after_read: impl FnOnce()) -> Rep
         after_read();
         crate::backup::filesystem::restate(sample.root, sample.relative, &file, &before)?;
         check(sample.stop, sample.until)?;
+        let reference = sample
+            .previous
+            .filter(|previous| previous.identity == before.identity);
         let mut determined = analyze(
             report.format,
             &prefix[..read],
             before.length <= read as u64,
-            sample.previous,
+            reference.map(|previous| previous.bytes.as_slice()),
         );
+        if sample.previous.is_some() && reference.is_none() && determined.signal().is_none() {
+            determined.code = "CONTENT_REFERENCE_OBJECT_CHANGED";
+        }
         determined.file_size = report.file_size;
         report = determined;
         Ok(())
@@ -168,7 +173,6 @@ pub fn analyze(
     let structure = structure(format, prefix, complete);
     let zero_fill = structure.is_none()
         && complete
-        && prefix.len() >= MINIMUM_COMPARABLE_BYTES
         && previous.is_some_and(|reference| {
             reference.len() == prefix.len()
                 && reference

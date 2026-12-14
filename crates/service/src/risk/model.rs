@@ -381,7 +381,13 @@ impl Sequence {
     ) -> [Option<&'static str>; 6] {
         let material_share =
             population.is_some_and(|files| self.settled_short.saturating_mul(4) >= files.max(1));
-        let short_loss = self.settled_short >= 12 && (material_share || self.settled_short >= 24);
+        // The live inventory is updated during the burst. Add the unresolved
+        // paths to estimate the prior population instead of dividing by the
+        // smaller, surviving tree. Require several distinct confirmed removals.
+        let small_root_loss = self.settled_short >= 4
+            && population.is_some_and(|remaining| remaining <= self.settled_short);
+        let short_loss = small_root_loss
+            || (self.settled_short >= 12 && (material_share || self.settled_short >= 24));
         let recurring_loss = self.settled_context >= 16
             && self.settled_short >= 4
             && self.settled_context.saturating_sub(self.settled_short) >= 4;
@@ -442,7 +448,7 @@ impl Model {
                         change: Change::Removed,
                     });
                 }
-                FileOperation::Create
+                FileOperation::Create | FileOperation::Rename
                     if previous.is_some_and(|previous| {
                         previous.change == Change::Removed
                             && event.tick.saturating_sub(previous.tick) <= REPLACEMENT_MS
@@ -590,7 +596,6 @@ impl Model {
             features[6] = None;
         }
         let (score, coverage, evidence) = weight(features, policy.weights);
-        let level = self.hysteresis(score, now, policy);
         let sequence = sequential.then(|| Sequence::collect(&self.changes, now));
         let signals = sequence.as_ref().map_or([None; 6], |sequence| {
             sequence.reasons(burst, population.filter(|_| !incomplete), content)
@@ -599,15 +604,33 @@ impl Model {
         // Keep the score visible while the path-based evidence is still pending.
         let awaiting_replacement = !incomplete
             && burst.removes != 0
-            && burst.extension_changes == 0
-            && burst.changed_sizes == 0
             && sequence.as_ref().is_some_and(|sequence| {
                 sequence.unreplaced_short > sequence.settled_short
                     && sequence.settled_short < u64::from(policy.minimum_files).div_ceil(2)
             });
+        let corroborated = signals.iter().any(Option::is_some);
+        // Names may change in bulk without any loss. Keep the score and the
+        // investigation hint, and require another observation for an incident.
+        let names_only = sequential
+            && burst.extension_changes != 0
+            && burst.changed_sizes == 0
+            && sequence
+                .as_ref()
+                .is_some_and(|sequence| sequence.settled_short == 0)
+            && !corroborated;
+        let level = if names_only {
+            self.hysteresis(
+                score.min(policy.thresholds[1].saturating_sub(1)),
+                now,
+                policy,
+            )
+            .min(Level::Suspicious)
+        } else {
+            self.hysteresis(score, now, policy)
+        };
         let incident_candidate = if sequential {
-            (score >= policy.decision_thresholds.incident && !awaiting_replacement)
-                || signals.iter().any(Option::is_some)
+            (score >= policy.decision_thresholds.incident && !awaiting_replacement && !names_only)
+                || corroborated
         } else {
             level >= Level::Suspicious
         };
@@ -633,6 +656,7 @@ impl Model {
             model: policy.model,
             incident_candidate,
             awaiting_replacement,
+            names_only,
             incident_signals: signals,
             sequence,
             evidence,
@@ -698,6 +722,7 @@ pub struct Assessment {
     pub model: RiskModel,
     pub incident_candidate: bool,
     pub awaiting_replacement: bool,
+    pub names_only: bool,
     pub incident_signals: [Option<&'static str>; 6],
     sequence: Option<Sequence>,
     pub evidence: [Evidence; 7],

@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[path = "risk_windows.rs"]
+mod risk_windows;
+
 fn counters(pid: u32, volume: char) -> Value {
     let script = format!(
         "$p=Get-Process -Id {pid}; $m=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
@@ -140,6 +143,198 @@ fn volume_of(path: &Path) -> char {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
         _ => panic!("fixture needs a local disk"),
     }
+}
+
+#[test]
+#[ignore = "measures release service resources under paired Windows conditions"]
+fn stage912_service_resources() {
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY").expect("supply release service");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fortress-test/stage912");
+    assert!(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .starts_with(workspace.canonicalize().unwrap())
+    );
+    let fixture = Fixture::new();
+    let source = fixture.root.join("workload");
+    let destination = fixture.root.join("output");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    for i in 0..256 {
+        fs::write(
+            source.join(format!("fixture-{i:03}.txt")),
+            b"fixed initial version\n",
+        )
+        .unwrap();
+    }
+    let service = fixture.start_binary(Path::new(&binary), true, &[]);
+    let client = fixture.administrator();
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: fortress_ipc::BackupPolicy {
+                mode: fortress_ipc::BackupMode::Manual,
+                ..Default::default()
+            },
+        },
+    );
+    let first = add(&client, &source, true, Vec::new());
+    let second = add(&client, &destination, true, Vec::new());
+    watching(&client, first);
+    watching(&client, second);
+    until(Duration::from_secs(15), || {
+        let points = store_result(
+            &client,
+            BackupCommand::Snapshots {
+                directory: Some(first),
+                after: None,
+                limit: 5,
+            },
+        );
+        points["items"]
+            .as_array()?
+            .iter()
+            .any(|point| point["state"] == "completed" && point["files"] == 256)
+            .then_some(())
+    });
+    let volume = volume_of(&source);
+    let pid = service.0.as_ref().unwrap().id();
+    thread::sleep(Duration::from_secs(6));
+    phase("stage912-idle-before", pid, volume, || {
+        thread::sleep(Duration::from_secs(15))
+    });
+    phase("stage912-observed-load", pid, volume, || {
+        for burst in 0..10 {
+            for i in 0..64 {
+                fs::write(
+                    source.join(format!("fixture-{i:03}.txt")),
+                    format!("synthetic edit {burst}-{i}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    destination.join(format!("copy-{i:03}.txt")),
+                    b"generated output",
+                )
+                .unwrap();
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    thread::sleep(Duration::from_secs(6));
+    phase("stage912-idle-after", pid, volume, || {
+        thread::sleep(Duration::from_secs(15))
+    });
+    let Payload::Risk(metrics) = client
+        .request(Command::Risk(RiskCommand::Diagnostics))
+        .unwrap()
+    else {
+        panic!("missing risk diagnostics");
+    };
+    for id in [first, second] {
+        let state = details(&client, id);
+        assert_eq!(state.summary.state, MonitoringState::Watching);
+        assert!(state.counters.processed > 0);
+    }
+    println!(
+        "RISK_912_RESOURCES={}",
+        json!({"writes":1280,"queue_high_water":metrics["queue_high_water"],
+        "risk_queue_lost":metrics["risk_queue_lost"],"gap_signals":metrics["gap_signals"],
+        "maximum_queue_ms":metrics["maximum_queue_ms"],"maximum_evaluation_us":metrics["maximum_evaluation_us"],
+        "content_bytes":metrics["content_bytes"],"ring_bytes":metrics["ring_bytes"]})
+    );
+    service.stop();
+}
+
+#[test]
+#[ignore = "runs the built-in Windows ZIP extraction with the production watcher"]
+fn stage912_real_archive_extraction() {
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY").expect("supply release service");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fortress-test/stage912");
+    assert!(
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .starts_with(workspace.canonicalize().unwrap())
+    );
+    let fixture = Fixture::new();
+    let packages = fixture.root.join("package-source");
+    let destination = fixture.root.join("package-output");
+    fs::create_dir(&packages).unwrap();
+    fs::create_dir(&destination).unwrap();
+    for i in 0..36 {
+        fs::write(
+            packages.join(format!("sample-{i:03}.txt")),
+            b"isolated zip document\n",
+        )
+        .unwrap();
+    }
+    let archive = fixture.root.join("sample.zip");
+    let powershell = |script| {
+        let result = Process::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("FORTRESS_TEST_ARCHIVE_IN", &packages)
+            .env("FORTRESS_TEST_ARCHIVE_OUT", &destination)
+            .env("FORTRESS_TEST_ARCHIVE_PATH", &archive)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    powershell(
+        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath $env:FORTRESS_TEST_ARCHIVE_IN -DestinationPath $env:FORTRESS_TEST_ARCHIVE_PATH",
+    );
+    let service = fixture.start_binary(Path::new(&binary), true, &[]);
+    let client = fixture.administrator();
+    let root = add(&client, &destination, true, Vec::new());
+    watching(&client, root);
+    powershell(
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory($env:FORTRESS_TEST_ARCHIVE_PATH,$env:FORTRESS_TEST_ARCHIVE_OUT)",
+    );
+    until(Duration::from_secs(10), || {
+        (details(&client, root).indexed_entries == 37).then_some(())
+    });
+    let limit = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < limit {
+        let Payload::Risk(value) = client
+            .request(Command::Risk(RiskCommand::Directory { id: root }))
+            .unwrap()
+        else {
+            panic!("missing directory assessment");
+        };
+        assert_eq!(value["assessment"]["incident_candidate"], false, "{value}");
+        if let Some(id) = value["incident"].as_str() {
+            let Payload::Risk(recorded) = client
+                .request(Command::Risk(RiskCommand::Incident {
+                    id: id.parse().unwrap(),
+                }))
+                .unwrap()
+            else {
+                panic!("missing gap investigation");
+            };
+            assert_eq!(recorded["state"], "investigating", "{recorded}");
+            assert_eq!(
+                recorded["evidence"]["assessment"]["incident_candidate"], false,
+                "{recorded}"
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let observed = details(&client, root);
+    assert_eq!(observed.summary.state, MonitoringState::Watching);
+    assert_eq!(
+        fs::read(destination.join("package-source/sample-035.txt")).unwrap(),
+        b"isolated zip document\n"
+    );
+    println!(
+        "RISK_912_ZIP={}",
+        json!({"files":36,"indexed":observed.indexed_entries,"watcher":observed.counters})
+    );
+    service.stop();
 }
 
 #[test]

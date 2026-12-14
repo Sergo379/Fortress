@@ -70,7 +70,8 @@ fn extension_burst_remains_visible_without_claiming_confirmed_content_damage() {
     }
     let audit = evaluate(&mut model, &policy, 700, 140);
     assert_eq!(audit.windows[1].extension_changes, 48);
-    assert!(audit.incident_candidate);
+    assert!(audit.names_only);
+    assert!(!audit.incident_candidate);
     assert!(audit.incident_signals.iter().all(Option::is_none));
     assert_eq!(audit.evidence[4].normalized_bp, None);
     let with_content = model.assess(AssessmentInput {
@@ -147,6 +148,25 @@ fn recreated_paths_are_not_counted_as_unreplaced_files() {
     assert_eq!(output["sequence"]["unreplaced_short"], 0);
     assert_eq!(output["sequence"]["paired_replacements"], 13);
     assert_eq!(output["incident_candidate"], false);
+}
+
+#[test]
+fn a_rename_replacement_does_not_cancel_loss_at_another_path() {
+    let policy = DetectionPolicy::default();
+    let mut model = Model::new(&policy);
+    for id in 1..=5 {
+        model.record(&event(100 + id, id, FileOperation::Remove));
+        if id == 1 {
+            let mut replacement = event(150, id, FileOperation::Rename);
+            replacement.extension_changed = true;
+            model.record(&replacement);
+        }
+    }
+    let result = evaluate(&mut model, &policy, 2000, 4);
+    assert!(result.incident_candidate);
+    let output = serde_json::to_value(result).unwrap();
+    assert_eq!(output["sequence"]["paired_replacements"], 1);
+    assert_eq!(output["sequence"]["settled_short"], 4);
 }
 
 #[test]
@@ -251,6 +271,11 @@ fn opaque_zero_fill_requires_a_complete_comparable_verified_previous_version() {
     assert_eq!(inspect(&zeros, false, Some(&original)), None);
     assert_eq!(inspect(&zeros, true, Some(&original[..80])), None);
     assert_eq!(inspect(&zeros, true, None), None);
+    assert_eq!(inspect(&zeros[..15], true, Some(&original[..15])), None);
+    assert_eq!(
+        inspect(&zeros[..16], true, Some(&original[..16])),
+        Some(ContentSignal::VerifiedZeroFill)
+    );
     assert_eq!(inspect(&[0x7b; 96], true, Some(&original)), None);
 }
 
@@ -500,6 +525,13 @@ fn an_observed_version_never_confirms_a_later_write_rename_or_replacement() {
     let path = root.join(name);
     let stop = crate::Stop::new().unwrap();
     let prior = [51; 96];
+    fs::write(&path, prior).unwrap();
+    let original = native::read_source(&root, name).unwrap();
+    let reference = crate::backup::RiskReference {
+        bytes: zeroize::Zeroizing::new(prior.to_vec()),
+        identity: mark(&original).unwrap().identity,
+    };
+    drop(original);
     let capture = || {
         let file = native::read_source(&root, name).unwrap();
         let identity = mark(&file).unwrap();
@@ -515,7 +547,7 @@ fn an_observed_version_never_confirms_a_later_write_rename_or_replacement() {
             limit: 1024,
             until: Instant::now() + Duration::from_secs(3),
             stop: &stop,
-            previous: Some(&prior),
+            previous: Some(&reference),
             expected: Some(version),
         })
     };
@@ -533,6 +565,11 @@ fn an_observed_version_never_confirms_a_later_write_rename_or_replacement() {
     fs::write(&path, [0; 96]).unwrap();
     assert_eq!(inspect(second).code, "CONTENT_OBSERVED_VERSION_UNAVAILABLE");
     let replacement = capture();
+    assert_eq!(
+        inspect(replacement).code,
+        "CONTENT_REFERENCE_OBJECT_CHANGED"
+    );
+    assert!(inspect(replacement).signal().is_none());
     fs::remove_file(&path).unwrap();
     assert_eq!(inspect(replacement).code, "CONTENT_UNAVAILABLE");
 }
@@ -778,4 +815,61 @@ fn policy_override_and_gap_are_separate_from_evidence_of_attack() {
     assert_eq!(incident["incomplete"], true);
     assert_eq!(incident["peak_score"], 0);
     repository::resolve(&conn, id, ReviewOutcome::Reviewed, 120).unwrap();
+}
+
+#[test]
+fn an_incomplete_critical_window_is_retained_for_investigation() {
+    let conn = catalog();
+    let directory = DirectoryId::new();
+    let policy = DetectionPolicy {
+        thresholds: [10, 20, 30],
+        ..DetectionPolicy::default()
+    };
+    let version = repository::update(&conn, Some(directory), &policy, 10).unwrap();
+    let mut model = Model::new(&policy);
+    for id in 1..=40 {
+        let mut changed = event(100 + id, id, FileOperation::Modify);
+        changed.size_changed = Some(true);
+        model.record(&changed);
+    }
+    let score = model.assess(AssessmentInput {
+        directory,
+        now: 300,
+        utc: 300,
+        population: None,
+        incomplete: true,
+        other_roots: 0,
+        content: Some(ContentSignal::Prefix(10_000)),
+        policy: &policy,
+        version,
+        incident: false,
+    });
+    assert_eq!(score.level, super::model::Level::Critical);
+    let decision = policy::decide(
+        &score,
+        true,
+        fortress_core::ProtectionProfile::Active,
+        &policy,
+    );
+    assert!(decision.register_incident && decision.protect_previous);
+    assert!(!decision.candidate_review && !decision.mark_later && !decision.prevention_available);
+    let entry = repository::register(
+        &conn,
+        repository::Registration {
+            score: &score,
+            policy: &policy,
+            decision: &decision,
+            gap: true,
+            reconciled: false,
+            content: &[],
+        },
+    )
+    .unwrap();
+    let info = repository::info(&conn, entry.id.parse().unwrap()).unwrap();
+    assert_eq!(info["state"], "investigating");
+    assert_eq!(info["decision"]["confidence"], "insufficient");
+    assert_eq!(
+        info["recovery_review"]["automatic_preflight"]["eligible"],
+        false
+    );
 }

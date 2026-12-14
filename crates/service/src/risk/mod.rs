@@ -308,6 +308,7 @@ struct View {
     next_write: u64,
     analysis: Analysis,
     next_analysis_warning: u64,
+    next_name_warning: u64,
     contextual: bool,
     current: Level,
     incomplete_until: u64,
@@ -328,6 +329,7 @@ impl View {
             next_write: 0,
             analysis: Analysis::default(),
             next_analysis_warning: 0,
+            next_name_warning: 0,
             contextual: false,
             current: Level::Normal,
             incomplete_until: 0,
@@ -679,6 +681,15 @@ impl Risk {
                     }
                 }
                 let analysis = root.analysis.status(tick);
+                if score.names_only
+                    && !score.incomplete
+                    && !root.saved.paused
+                    && score.score >= root.policy.decision_thresholds.incident
+                    && tick >= root.next_name_warning
+                {
+                    journal.write("WARN", "RISK_REVIEW_NAME_CHANGES", Some(*id), None);
+                    root.next_name_warning = tick.saturating_add(score.windows[1].interval_ms);
+                }
                 if analysis.unresolved() && !root.saved.paused {
                     if !decision.investigation {
                         decision.investigation = true;
@@ -864,14 +875,14 @@ fn inspect_candidate(
             return (content::Report::missing(code, relative), 0);
         }
     };
-    let bytes = previous.as_ref().map_or(0, |sample| sample.len());
+    let bytes = previous.as_ref().map_or(0, |sample| sample.bytes.len());
     let report = content::inspect(content::Sample {
         root: Path::new(&root.saved.options.path),
         relative,
         limit: root.policy.content_bytes.into(),
         until: deadline,
         stop,
-        previous: previous.as_ref().map(|sample| sample.as_slice()),
+        previous: previous.as_ref(),
         expected: candidate.version,
     });
     (report, bytes)

@@ -126,6 +126,10 @@ impl Preferences {
             "open" => ("Open", "Открыт"),
             "investigating" => ("Investigating", "Расследование"),
             "awaiting_decision" => ("Awaiting decision", "Ожидает решения"),
+            "not_requested" => (
+                "No manual decision requested",
+                "Ручное решение пока не требуется",
+            ),
             "resolved" | "closed" => ("Resolved", "Закрыт"),
             "refused" => ("Refused", "Отклонено"),
             "manual_approved" => ("Approved", "Одобрено"),
@@ -134,6 +138,9 @@ impl Preferences {
             }
             "normal" => ("Normal", "Нормальный"),
             "suspicious" => ("Suspicious", "Подозрительный"),
+            "corroborated" => ("Corroborated", "Подтверждена свидетельствами"),
+            "limited" => ("Limited", "Ограничена"),
+            "insufficient" => ("Insufficient", "Недостаточна"),
             "high" => ("High", "Высокий"),
             "critical" => ("Critical", "Критический"),
             "observe" => ("Observation", "Наблюдение"),
@@ -316,6 +323,18 @@ impl Preferences {
             "CONTENT_FORMAT_UNDETERMINED" => (
                 "The sample did not provide enough evidence to assess its contents",
                 "Образец не дал достаточно сведений для оценки содержимого",
+            ),
+            "CONTENT_REFERENCE_OBJECT_CHANGED" => (
+                "The previous copy belongs to a different file at the same path",
+                "Предыдущая копия относится к другому файлу по тому же пути",
+            ),
+            "RISK_REVIEW_NAME_CHANGES" => (
+                "Multiple extensions changed. Review the directory for possible damage.",
+                "Изменились расширения нескольких файлов. Проверьте, есть ли повреждения.",
+            ),
+            "RISK_RECONCILE_AND_REVIEW_GAP" => (
+                "Part of the activity is unknown. Review the directory after reconciliation.",
+                "Часть изменений неизвестна. Проверьте каталог после сверки.",
             ),
             "RISK_VERIFIED_PREFIX_REGRESSION" => (
                 "Previously valid file format changed",
