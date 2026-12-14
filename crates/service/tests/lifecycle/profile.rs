@@ -72,17 +72,25 @@ fn store_result(client: &Client, command: BackupCommand) -> Value {
 }
 
 fn capture_snapshot(client: &Client, directory: DirectoryId) -> fortress_core::SnapshotId {
-    let job = store_result(client, BackupCommand::Create { directory })["job"]
+    let result = backup_job(
+        client,
+        BackupCommand::Create { directory },
+        Duration::from_secs(300),
+    );
+    assert_eq!(result["state"], "completed", "{result}");
+    result["snapshot"].as_str().unwrap().parse().unwrap()
+}
+
+fn backup_job(client: &Client, command: BackupCommand, timeout: Duration) -> Value {
+    let job = store_result(client, command)["job"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let result = until(Duration::from_secs(300), || {
+    until(timeout, || {
         let status = store_result(client, BackupCommand::Job { id: job });
         (!matches!(status["state"].as_str(), Some("pending" | "running"))).then_some(status)
-    });
-    assert_eq!(result["state"], "completed", "{result}");
-    result["snapshot"].as_str().unwrap().parse().unwrap()
+    })
 }
 
 fn restore_file(
@@ -132,6 +140,245 @@ fn volume_of(path: &Path) -> char {
         Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
         _ => panic!("fixture needs a local disk"),
     }
+}
+
+#[test]
+#[ignore = "native Windows acceptance with an isolated state directory and unique IPC endpoint"]
+fn diploma_windows_driverless() {
+    use fortress_ipc::{BackupMode, BackupPolicy, VerifyTarget};
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source");
+    let destination = fixture.root.join("destination");
+    fs::create_dir_all(source.join("tree/nested")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let old = [
+        ("version.txt", &b"version before change"[..]),
+        ("tree/remove.txt", &b"content removed"[..]),
+        ("tree/nested/move.txt", &b"content moved"[..]),
+    ];
+    for (name, content) in old {
+        fs::write(source.join(name), content).unwrap();
+    }
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY");
+    let start = || match &binary {
+        Some(path) => fixture.start_binary(Path::new(path), true, &[]),
+        None => fixture.start(true),
+    };
+    let service = start();
+    let client = fixture.administrator();
+    let Payload::ProtectionCapabilities(caps) =
+        client.request(Command::ProtectionCapabilities).unwrap()
+    else {
+        panic!("missing capabilities")
+    };
+    assert!(
+        !caps.kernel_backend_connected && !caps.process_attribution && !caps.automatic_recovery
+    );
+    assert_eq!(caps.audit_backend, "read_directory_changes");
+    assert_eq!(caps.kernel_audit.state, "disabled");
+    let policy = BackupPolicy {
+        mode: BackupMode::Manual,
+        ..Default::default()
+    };
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: policy.clone(),
+        },
+    );
+    let watched = add(&client, &source, true, vec!["excluded".into()]);
+    let target = add(&client, &destination, true, Vec::new());
+    watching(&client, watched);
+    watching(&client, target);
+    let initial = until(Duration::from_secs(15), || {
+        store_result(
+            &client,
+            BackupCommand::Snapshots {
+                directory: Some(watched),
+                after: None,
+                limit: 8,
+            },
+        )["items"]
+            .as_array()?
+            .iter()
+            .find(|row| row["state"] == "completed" && row["files"] == 3)
+            .map(|row| row["id"].as_str().unwrap().parse().unwrap())
+    });
+    let before = details(&client, watched).counters;
+    let wait_for = |label, predicate: &dyn Fn(fortress_ipc::Counters) -> bool| {
+        let limit = Instant::now() + Duration::from_secs(8);
+        loop {
+            let after = details(&client, watched).counters;
+            if predicate(after) {
+                break after;
+            }
+            assert!(Instant::now() < limit, "{label}: {before:?} → {after:?}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    fs::write(source.join("version.txt"), b"a later version").unwrap();
+    wait_for("modify", &|after| after.modified > before.modified);
+    fs::remove_file(source.join("tree/remove.txt")).unwrap();
+    wait_for("remove", &|after| after.removed > before.removed);
+    fs::rename(
+        source.join("tree/nested/move.txt"),
+        source.join("tree/nested/renamed.txt"),
+    )
+    .unwrap();
+    let rename = wait_for("rename", &|after| after.renamed > before.renamed);
+    fs::rename(
+        source.join("tree/nested/renamed.txt"),
+        source.join("moved.txt"),
+    )
+    .unwrap();
+    let moved = wait_for("move", &|after| {
+        after.renamed > rename.renamed
+            || (after.removed > rename.removed && after.created > rename.created)
+    });
+    fs::write(source.join("created.txt"), b"new content").unwrap();
+    let events = wait_for("create", &|after| after.created > moved.created);
+    let next = capture_snapshot(&client, watched);
+    assert_ne!(initial, next);
+    let recover = |command| match client.request(Command::Recovery(command)).unwrap() {
+        Payload::Backup(data) => data,
+        reply => panic!("unexpected recovery reply {reply:?}"),
+    };
+    let history = recover(RecoveryCommand::Browse {
+        id: next,
+        parent: String::new(),
+        page: Page::default(),
+    });
+    let file: fortress_core::FileId = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["path"] == "version.txt")
+        .unwrap()["file_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let versions = recover(RecoveryCommand::Versions {
+        id: file,
+        page: Page::default(),
+    });
+    assert_eq!(versions["items"].as_array().unwrap().len(), 2, "{versions}");
+    let denied = Client::new(fixture.endpoint.clone())
+        .exchange(
+            Request::new(Command::Backup(BackupCommand::Create {
+                directory: watched,
+            })),
+            false,
+        )
+        .unwrap_err();
+    assert_eq!(denied.code, "ACCESS_DENIED");
+
+    let mut sha_matches = 0;
+    for (folder, point, selection, expected) in [
+        ("single", initial, vec!["version.txt"], vec![old[0]]),
+        (
+            "multiple",
+            initial,
+            vec!["version.txt", "tree/remove.txt"],
+            vec![old[0], old[1]],
+        ),
+        ("directory", initial, vec!["tree"], vec![old[1], old[2]]),
+        (
+            "latest",
+            next,
+            vec!["version.txt", "moved.txt", "created.txt"],
+            vec![
+                ("version.txt", &b"a later version"[..]),
+                ("moved.txt", old[2].1),
+                ("created.txt", &b"new content"[..]),
+            ],
+        ),
+    ] {
+        let plan = recover(RecoveryCommand::Plan(RestoreRequest {
+            source: RestoreSource::Snapshot {
+                id: point,
+                paths: selection.into_iter().map(str::to_owned).collect(),
+            },
+            destination: Some(target),
+            subdirectory: Some(folder.into()),
+            policy: ConflictPolicy::FailOnConflict,
+            bytes_per_second: None,
+        }));
+        let id = plan["job"]["id"].as_str().unwrap().parse().unwrap();
+        recover(RecoveryCommand::Start { plan: id });
+        let result = until(Duration::from_secs(15), || {
+            let value = recover(RecoveryCommand::Status {
+                job: id,
+                page: Page::default(),
+            });
+            matches!(
+                value["job"]["state"].as_str(),
+                Some("completed" | "partial" | "failed" | "interrupted")
+            )
+            .then_some(value)
+        });
+        assert_eq!(result["job"]["state"], "completed", "{result}");
+        for (name, bytes) in expected {
+            assert_eq!(
+                Sha256::digest(fs::read(destination.join(folder).join(name)).unwrap()),
+                Sha256::digest(bytes)
+            );
+            sha_matches += 1;
+        }
+        watching(&client, target);
+    }
+    assert!(!destination.join("directory/version.txt").exists());
+    assert_eq!(
+        backup_job(
+            &client,
+            BackupCommand::Verify {
+                target: VerifyTarget::Store
+            },
+            Duration::from_secs(15)
+        )["state"],
+        "completed"
+    );
+    let service_pid = service.0.as_ref().unwrap().id();
+    phase(
+        "driverless-idle-10s",
+        service_pid,
+        volume_of(&source),
+        || thread::sleep(Duration::from_secs(10)),
+    );
+    service.stop();
+    fs::write(source.join("offline.txt"), b"written while stopped").unwrap();
+    let service = start();
+    let renewed = fixture.administrator();
+    watching(&renewed, watched);
+    watching(&renewed, target);
+    assert_eq!(details(&renewed, watched).options.exclusions, ["excluded"]);
+    assert_eq!(
+        store_result(&renewed, BackupCommand::Policy { directory: None })["policy"],
+        json!(policy)
+    );
+    let expected_index: usize = ["", "tree", "tree/nested"]
+        .into_iter()
+        .map(|folder| fs::read_dir(source.join(folder)).unwrap().count())
+        .sum();
+    assert_eq!(expected_index, 6);
+    assert_eq!(details(&renewed, watched).indexed_entries, expected_index);
+    let offline = capture_snapshot(&renewed, watched);
+    restore_file(&renewed, offline, "offline.txt", target, &destination);
+    assert_eq!(
+        Sha256::digest(fs::read(destination.join("verified/offline.txt")).unwrap()),
+        Sha256::digest(b"written while stopped")
+    );
+    service.stop();
+    stage9_vault_check(&fixture.root);
+    println!(
+        "DIPLOMA_WINDOWS={}",
+        json!({"sha256_matches":sha_matches+1,"monitor_events":events,"roots":2,
+        "version_history":2,"restart_indexed":expected_index,"ipc_without_session":denied.code,"source":"read_directory_changes",
+        "driver_connected":false,"automatic_recovery":false,"sqlite_quick_check":"ok"})
+    );
 }
 
 #[test]
@@ -247,7 +494,12 @@ fn stage93_scm_audit_fixture() {
         panic!("missing admin status for the SCM audit fixture");
     };
     assert_eq!(admin["enrolled"], false, "expected isolated service state");
-    let password = fixture_password();
+    let vault_mode = std::env::var_os("FORTRESS_TEST_SCM_VAULT_WORKSPACE").is_some();
+    let password = if vault_mode {
+        scm_fixture_password()
+    } else {
+        fixture_password()
+    };
     client
         .request(Command::Admin(AdminCommand::Enroll(password.clone())))
         .unwrap();
@@ -258,11 +510,25 @@ fn stage93_scm_audit_fixture() {
         panic!("could not authorize the SCM audit fixture");
     };
     client.set_session(session);
+    if vault_mode {
+        store_result(
+            &client,
+            BackupCommand::SetPolicy {
+                directory: None,
+                policy: fortress_ipc::BackupPolicy {
+                    mode: fortress_ipc::BackupMode::Manual,
+                    keep_minimum: 1,
+                    keep_maximum: 1,
+                    ..Default::default()
+                },
+            },
+        );
+    }
     let id = add(&client, &root, true, Vec::new());
     watching(&client, id);
     let second_id = second.as_ref().map(|path| {
         assert_ne!(path, &root);
-        let id = add(&client, path, false, Vec::new());
+        let id = add(&client, path, vault_mode, Vec::new());
         watching(&client, id);
         id
     });
@@ -279,6 +545,242 @@ fn stage93_scm_audit_fixture() {
     if let Some(id) = second_id {
         println!("STAGE93_SCM_AUDIT_SECOND_ROOT={id}");
     }
+}
+
+fn scm_fixture_password() -> Password {
+    let mut input = zeroize::Zeroizing::new(String::new());
+    std::io::stdin().read_line(&mut input).unwrap();
+    let value = input.trim();
+    assert!(value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    Password::new(value.to_owned())
+}
+
+#[test]
+#[ignore = "uses the isolated Windows SCM state and its two active Minifilter scopes"]
+fn stage93_scm_vault_while_auditing() {
+    use fortress_ipc::VerifyTarget;
+    use fortress_platform_windows::vault::{identity, verify_private_directory};
+    use sha2::{Digest, Sha256};
+    use std::io::{Seek, SeekFrom};
+
+    assert!(
+        std::env::var("COMPUTERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("FORTRESS-WIN"))
+    );
+    let workspace = PathBuf::from(std::env::var_os("FORTRESS_TEST_SCM_VAULT_WORKSPACE").unwrap());
+    assert_eq!(workspace.parent(), Some(Path::new(r"C:\FortressTest")));
+    assert!(
+        workspace
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("scm-audit-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    );
+    let origin: DirectoryId = std::env::var("FORTRESS_TEST_SCM_VAULT_ORIGIN")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let destination: DirectoryId = std::env::var("FORTRESS_TEST_SCM_VAULT_DESTINATION")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut client = Client::new(fortress_ipc::default_endpoint());
+    let verify = BackupCommand::Verify {
+        target: VerifyTarget::Store,
+    };
+    assert_eq!(
+        client
+            .exchange(Request::new(Command::Backup(verify.clone())), false)
+            .unwrap_err()
+            .code,
+        "ACCESS_DENIED"
+    );
+    let Payload::Session(session) = client
+        .request(Command::Admin(AdminCommand::Login(scm_fixture_password())))
+        .unwrap()
+    else {
+        panic!("missing SCM fixture session");
+    };
+    client.set_session(session);
+    let source = PathBuf::from(details(&client, origin).options.path);
+    let target = PathBuf::from(details(&client, destination).options.path);
+    assert_ne!(source, target);
+    for root in [&source, &target] {
+        assert_eq!(
+            std::fs::canonicalize(root).unwrap().file_name(),
+            root.file_name()
+        );
+        assert!(root.parent().and_then(Path::parent).is_none() && volume_of(root) != 'C');
+        assert!(
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("scm-audit-"))
+                .and_then(|id| id.parse::<DirectoryId>().ok())
+                .is_some()
+        );
+    }
+    let read_audit = || {
+        let Payload::ProtectionCapabilities(status) =
+            client.request(Command::ProtectionCapabilities).unwrap()
+        else {
+            panic!("missing SCM capabilities");
+        };
+        assert!(!status.automatic_recovery && status.vault_available && status.recovery_available);
+        (status.kernel_audit.state == "sampled").then_some(status.kernel_audit)
+    };
+    let mut audit_peak = 0;
+    until(Duration::from_secs(12), &read_audit);
+    watching(&client, origin);
+    watching(&client, destination);
+    let name = "two-versions.txt";
+    let path = source.join(name);
+    let first = b"alpha SCM fixture content\n";
+    let second = b"bravo SCM fixture content\n";
+    assert_eq!(first.len(), second.len());
+    let mark = || identity(&File::open(&path).unwrap()).unwrap();
+    fs::write(&path, first).unwrap();
+    fs::write(source.join("deleted.txt"), b"archived only\n").unwrap();
+    let mark_one = mark();
+    let old = capture_snapshot(&client, origin);
+    assert_eq!(mark(), mark_one);
+    assert_eq!(
+        store_result(
+            &client,
+            BackupCommand::Pin {
+                id: old,
+                pinned: true
+            }
+        )["pinned"],
+        true
+    );
+    thread::sleep(Duration::from_millis(30));
+    fs::write(&path, second).unwrap();
+    fs::remove_file(source.join("deleted.txt")).unwrap();
+    let mark_two = mark();
+    assert_eq!(mark_one.0, mark_two.0);
+    assert_ne!(mark_one.1, mark_two.1);
+    let new = capture_snapshot(&client, origin);
+    assert_eq!(mark(), mark_two);
+    assert_ne!(old, new);
+
+    let db = rusqlite::Connection::open_with_flags(
+        workspace.join("state/storage/metadata.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    let stored = |point: fortress_core::SnapshotId| -> (String, i64, Vec<u8>, String) {
+        db.query_row(
+            "SELECT t.identity, v.change_stamp, o.sha256, o.id FROM snapshot_entries e \
+            JOIN file_versions v ON v.id=e.version_id JOIN tracked_files t ON t.id=v.tracked_id \
+            JOIN storage_objects o ON o.id=v.object_id WHERE e.snapshot_id=?1 AND e.path=?2",
+            [point.to_string(), name.to_owned()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    };
+    let saved_first = stored(old);
+    let saved_second = stored(new);
+    assert_eq!((&saved_first.0, saved_first.1), (&mark_one.0, mark_one.1));
+    assert_eq!((&saved_second.0, saved_second.1), (&mark_two.0, mark_two.1));
+    assert_eq!(saved_first.2, Sha256::digest(first).to_vec());
+    assert_eq!(saved_second.2, Sha256::digest(second).to_vec());
+    assert_ne!(saved_first.3, saved_second.3);
+
+    let verify_store = || backup_job(&client, verify.clone(), Duration::from_secs(12));
+    assert_eq!(verify_store()["state"], "completed");
+    let clean = store_result(&client, BackupCommand::Status)["last_check"].clone();
+    assert!(clean["objects_checked"].as_u64().unwrap() >= 3);
+    assert_eq!(clean["damaged"], 0);
+    assert_eq!(clean["missing"], 0);
+    let pruning = backup_job(
+        &client,
+        BackupCommand::Prune { dry_run: false },
+        Duration::from_secs(12),
+    );
+    assert_eq!(pruning["state"], "completed", "{pruning}");
+    restore_file(&client, old, name, destination, &target);
+    restore_file(&client, old, "deleted.txt", destination, &target);
+    let restored = target.join("verified").join(name);
+    assert_eq!(
+        Sha256::digest(fs::read(&restored).unwrap()),
+        Sha256::digest(first)
+    );
+    assert_eq!(
+        Sha256::digest(fs::read(target.join("verified/deleted.txt")).unwrap()),
+        Sha256::digest(b"archived only\n")
+    );
+    fs::remove_file(&restored).unwrap();
+    restore_file(&client, new, name, destination, &target);
+    assert_eq!(
+        Sha256::digest(fs::read(&restored).unwrap()),
+        Sha256::digest(second)
+    );
+    let post_prune = store_result(&client, BackupCommand::Snapshot { id: old });
+    assert_eq!(post_prune["pinned"], true);
+
+    let storage = workspace.join("state/storage");
+    verify_private_directory(&storage.join("objects")).unwrap();
+    assert!(
+        saved_second.3.len() == 64 && saved_second.3.bytes().all(|byte| byte.is_ascii_hexdigit())
+    );
+    let object_path = storage.join("objects").join(&saved_second.3);
+    let mut object = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(object_path)
+        .unwrap();
+    assert!(object.metadata().unwrap().len() > 100);
+    object.seek(SeekFrom::End(-1)).unwrap();
+    let mut final_byte = [0];
+    object.read_exact(&mut final_byte).unwrap();
+    let change = |file: &mut File, byte| {
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[byte]).unwrap();
+        file.sync_all().unwrap();
+    };
+    change(&mut object, final_byte[0] ^ 0x01);
+    let rejected = verify_store();
+    let damaged = store_result(&client, BackupCommand::Status)["last_check"].clone();
+    change(&mut object, final_byte[0]);
+    drop(object);
+    assert_eq!(rejected["state"], "partial");
+    assert_eq!(damaged["damaged"], 1);
+    assert_eq!(
+        store_result(&client, BackupCommand::Snapshot { id: new })["integrity"],
+        "damaged"
+    );
+    assert_eq!(
+        store_result(&client, BackupCommand::Snapshot { id: old })["integrity"],
+        "verified"
+    );
+    stage9_vault_check(&workspace);
+    assert_eq!(
+        db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    until(Duration::from_secs(8), || {
+        for index in 0..4 {
+            fs::write(
+                source.join(format!("scm-success-probe-{index}.txt")),
+                b"audit and vault active",
+            )
+            .unwrap();
+        }
+        let status = read_audit()?;
+        let sample = status.minifilter_sample?;
+        audit_peak = audit_peak.max(sample.records_with_file_id.unwrap_or_default());
+        (audit_peak > 0).then_some(())
+    });
+    watching(&client, origin);
+    watching(&client, destination);
+    println!(
+        "STAGE93_SCM_VAULT={}",
+        json!({"sha256_matches":3,"version_stamps_distinct":true,"same_file_identity":true,
+        "verified_objects":clean["objects_checked"],"damaged_detected":damaged["damaged"],"pruned_pin_retained":true,
+        "sqlite_integrity":"ok","unauthorized_verify":"ACCESS_DENIED","audit_records_with_file_id":audit_peak,
+        "watchers":"watching","automatic_recovery":false})
+    );
 }
 
 fn full_restore(watch_destination: bool) {

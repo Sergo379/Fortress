@@ -7,7 +7,8 @@ param(
     [bool]$PeerProbe,
     [bool]$StressDelivery,
     [bool]$RequireReconciliation,
-    [bool]$MultiScope
+    [bool]$MultiScope,
+    [bool]$Vault
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,8 +23,9 @@ if ($env:COMPUTERNAME -cne 'FORTRESS-WIN' -or $env:COMPUTERNAME -eq $HostCompute
 if ($Workspace -notmatch '^C:\\FortressTest\\scm-audit-[0-9a-f]{32}\z' -or $TestVolume -notmatch '^[D-Z]:\z') {
     throw 'Unexpected fixture path.'
 }
-if ($MultiScope -and ($PeerProbe -or $StressDelivery -or !$ExpectedHashes.ContainsKey('fortress-service.exe'))) {
-    throw 'The root-set fixture requires its own release candidate.'
+if (($MultiScope -and $Vault) -or (($MultiScope -or $Vault) -and
+    ($PeerProbe -or $StressDelivery -or !$ExpectedHashes.ContainsKey('fortress-service.exe')))) {
+    throw 'Select one compatible diagnostic for this release candidate.'
 }
 $volume = Get-Volume -DriveLetter $TestVolume[0]
 if ($volume.FileSystemLabel -cne 'FORTRESS-LAB' -or $volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed') {
@@ -112,25 +114,33 @@ function Wait-Audit([string]$State, [int]$TimeoutSeconds) {
     } while ($wait.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw "Minifilter audit did not report $State."
 }
-function Invoke-Registration([string]$Path) {
-    $info = [Diagnostics.ProcessStartInfo]::new($Path, 'stage93_scm_audit_fixture --ignored --nocapture --test-threads=1')
+function Invoke-Lifecycle([string]$Path, [string]$Test, [string]$Report, [int]$Timeout) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Path, "$Test --exact --ignored --nocapture --test-threads=1")
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = $Vault
     $child = [Diagnostics.Process]::Start($info)
     try {
+        if ($Vault) {
+            $child.StandardInput.WriteLine($fixturePassword)
+            $child.StandardInput.Close()
+        }
         $stdout = $child.StandardOutput.ReadToEndAsync()
         $stderr = $child.StandardError.ReadToEndAsync()
-        if (!$child.WaitForExit(30000)) {
+        if (!$child.WaitForExit($Timeout)) {
             $child.Kill()
-            throw 'The fixture registration process exceeded 30 seconds.'
+            throw "The child exceeded $Timeout ms."
         }
-        if (!($stdout.Wait(2000) -and $stderr.Wait(2000))) { throw 'Could not read fixture registration logs.' }
-        Save 'registration-process.json' @{ ExitCode=$child.ExitCode; Stdout=$stdout.Result; Stderr=$stderr.Result }
-        if ($child.ExitCode -ne 0) { throw "The fixture registration exited $($child.ExitCode). Check registration-process.json." }
+        if (!($stdout.Wait(2000) -and $stderr.Wait(2000))) { throw 'Could not read fixture logs.' }
+        Save $Report @{ ExitCode=$child.ExitCode; Stdout=$stdout.Result; Stderr=$stderr.Result }
+        if ($child.ExitCode -ne 0 -or $stdout.Result -notmatch '1 passed; 0 failed') {
+            throw "The fixture process exited $($child.ExitCode). Check $Report."
+        }
         $stdout.Result
     } finally {
+        if (!$child.HasExited) { $child.Kill() }
         $child.Dispose()
     }
 }
@@ -154,11 +164,14 @@ $path = Join-Path "$TestVolume\" ('scm-audit-' + [guid]::NewGuid().ToString())
 $null = New-Item -ItemType Directory -Path $path
 Set-FixtureAcl $path 'FRFX' $serviceSid
 $secondPath = $null
-if ($MultiScope) {
+if ($MultiScope -or $Vault) {
     $secondPath = Join-Path "$TestVolume\" ('scm-audit-' + [guid]::NewGuid().ToString())
     $null = New-Item -ItemType Directory -Path $secondPath
-    Set-FixtureAcl $secondPath 'FRFX' $serviceSid
-    $belowSecond = (New-Item -ItemType Directory -Path (Join-Path $secondPath 'below-direct-root')).FullName
+    if ($Vault) { Set-FixtureAcl $secondPath '0x1301bf' $serviceSid }
+    else {
+        Set-FixtureAcl $secondPath 'FRFX' $serviceSid
+        $belowSecond = (New-Item -ItemType Directory -Path (Join-Path $secondPath 'below-direct-root')).FullName
+    }
 }
 $fixtureBinary = if ($ExpectedHashes.ContainsKey('fortress-service.exe')) { Join-Path $Workspace 'fortress-service.exe' } else { $binary }
 $fixtureImage = '"{0}" --service --state-dir "{1}"' -f $fixtureBinary,$data
@@ -171,12 +184,16 @@ try {
     Start-Service -Name Fortress
 
     $env:FORTRESS_TEST_SCM_AUDIT_ROOT = $path
-    if ($MultiScope) { $env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT = $secondPath }
+    if ($MultiScope -or $Vault) { $env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT = $secondPath }
+    if ($Vault) {
+        $env:FORTRESS_TEST_SCM_VAULT_WORKSPACE = $Workspace
+        $fixturePassword = [Guid]::NewGuid().ToString('N')
+    }
     $registrar = Join-Path $Workspace 'lifecycle.exe'
-    try { $registration = Invoke-Registration $registrar }
+    try { $registration = Invoke-Lifecycle $registrar 'profile::stage93_scm_audit_fixture' 'registration-process.json' 30000 }
     finally {
         Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_ROOT -ErrorAction SilentlyContinue
-        if ($MultiScope) { Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT -ErrorAction SilentlyContinue }
+        if ($MultiScope -or $Vault) { Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT -ErrorAction SilentlyContinue }
     }
     $scopeMatches = [regex]::Matches(($registration -join [Environment]::NewLine),'(?m)\bSTAGE93_SCM_AUDIT_ROOT=([0-9a-fA-F-]{36})\s*$')
     if ($scopeMatches.Count -ne 1) { throw 'The IPC fixture did not return one registered root.' }
@@ -187,7 +204,7 @@ try {
 
     Stop-Service -Name Fortress
     $auditArguments = "--kernel-audit $scope"
-    if ($MultiScope) {
+    if ($MultiScope -or $Vault) {
         $matchesSecond = [regex]::Matches(($registration -join [Environment]::NewLine),'(?m)\bSTAGE93_SCM_AUDIT_SECOND_ROOT=([0-9a-fA-F-]{36})\s*$')
         if ($matchesSecond.Count -ne 1) { throw 'The fixture did not register the second root.' }
         $second = [guid]$matchesSecond[0].Groups[1].Value
@@ -201,6 +218,16 @@ try {
     Start-Service -Name Fortress
 
     $cli = Join-Path $Workspace 'fortress-cli.exe'
+    if ($Vault) {
+        $env:FORTRESS_TEST_SCM_VAULT_ORIGIN = $scope.ToString()
+        $env:FORTRESS_TEST_SCM_VAULT_DESTINATION = $second.ToString()
+        $proof = Invoke-Lifecycle $registrar 'profile::stage93_scm_vault_while_auditing' 'vault-process.json' 105000
+        $summary = [regex]::Match($proof, '(?m)^STAGE93_SCM_VAULT=(\{[^\r\n]+\})\r?$')
+        if (!$summary.Success) { throw 'Missing vault evidence.' }
+        Save 'vault.json' ($summary.Groups[1].Value | ConvertFrom-Json)
+        Save 'success.json' @{ Guest=$env:COMPUTERNAME; LocalService=$true; Vault=$true; Scopes=@($scope.ToString(),$second.ToString()) }
+        return
+    }
     if ($MultiScope) {
         $sampleTimer = [Diagnostics.Stopwatch]::StartNew()
         $sequence = 0
@@ -382,6 +409,12 @@ try {
     Save 'guest-error.json' @{ Error=$_.Exception.Message; Line=$_.InvocationInfo.ScriptLineNumber }
     throw
 } finally {
+    if ($Vault) {
+        $fixturePassword = $null
+        foreach ($variable in 'FORTRESS_TEST_SCM_VAULT_WORKSPACE','FORTRESS_TEST_SCM_VAULT_ORIGIN','FORTRESS_TEST_SCM_VAULT_DESTINATION') {
+            Remove-Item "Env:$variable" -ErrorAction SilentlyContinue
+        }
+    }
     Trace 'returning the original service and unloading the filter'
     if ($serviceTouched) {
         if ((Get-Service Fortress).Status -ne 'Stopped') { Stop-Service -Name Fortress }

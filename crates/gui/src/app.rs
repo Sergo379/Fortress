@@ -2501,10 +2501,15 @@ impl App {
             ),
         ];
         screen.detail_title = p.t("Service capabilities", "Возможности службы").into();
-        let backend = match text(&self.caps, "kernel_backend") {
-            "windows_minifilter" => "Windows Minifilter",
-            "fanotify" => "fanotify",
+        let notification_source = match text(&self.caps, "audit_backend") {
+            "read_directory_changes" => "Win32 (ReadDirectoryChangesExW)",
+            "inotify" => "inotify",
             _ => "—",
+        };
+        let attribution = if self.caps["process_attribution"] == true {
+            p.t("Available", "Доступна")
+        } else {
+            p.t("Unknown for file changes", "Инициатор изменения неизвестен")
         };
         screen.detail = format!(
             "Fortress {} · IPC {}\n\n{}\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}",
@@ -2513,8 +2518,8 @@ impl App {
             screen.service,
             p.t("Protection mode", "Режим защиты"),
             p.state(text(&self.caps, "response_mode")),
-            backend,
-            p.state(text(&self.caps["kernel_audit"], "state")),
+            p.t("File notifications", "Уведомления о файлах"),
+            notification_source,
             p.t("Preventive blocking", "Превентивная блокировка"),
             if self.caps["preventive_operations"]
                 .as_array()
@@ -2529,7 +2534,7 @@ impl App {
             p.t("Vault", "Хранилище"),
             enabled(&self.caps, "vault_available", p),
             p.t("Attribution", "Атрибуция"),
-            enabled(&self.caps, "process_attribution", p),
+            attribution,
         )
         .into();
         screen.detail_actions = vec![
