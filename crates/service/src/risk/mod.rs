@@ -653,7 +653,7 @@ impl Risk {
                 let peak_content = root.analysis.signal();
                 let reports = root.analysis.reports();
                 let start = Instant::now();
-                let score = root.model.assess(AssessmentInput {
+                let mut score = root.model.assess(AssessmentInput {
                     directory: *id,
                     now: tick,
                     utc,
@@ -667,12 +667,6 @@ impl Risk {
                 });
                 let evaluation = start.elapsed().as_micros() as u64;
                 root.contextual = score.contextual;
-                let mut decision = policy::decide(
-                    &score,
-                    gap || recent,
-                    root.saved.options.profile,
-                    &root.policy,
-                );
                 if root.analysis.request(score.next_analysis, tick) && !root.saved.paused {
                     let due = (root.analysis.next_pass, *id, score.onset_utc);
                     if content_due.is_none_or(|current: (u64, DirectoryId, i64)| due.0 < current.0)
@@ -681,6 +675,13 @@ impl Risk {
                     }
                 }
                 let analysis = root.analysis.status(tick);
+                let decision = policy::decide(
+                    &mut score,
+                    gap || recent,
+                    Some(&analysis),
+                    root.saved.options.profile,
+                    &root.policy,
+                );
                 if score.names_only
                     && !score.incomplete
                     && !root.saved.paused
@@ -689,15 +690,6 @@ impl Risk {
                 {
                     journal.write("WARN", "RISK_REVIEW_NAME_CHANGES", Some(*id), None);
                     root.next_name_warning = tick.saturating_add(score.windows[1].interval_ms);
-                }
-                if analysis.unresolved() && !root.saved.paused {
-                    if !decision.investigation {
-                        decision.investigation = true;
-                        decision.audit_plan.push("investigate");
-                    }
-                    if !decision.register_incident && score.level == Level::Normal {
-                        decision.recommendation = "RISK_ANALYSIS_UNCERTAIN";
-                    }
                 }
                 if analysis.incomplete && tick >= root.next_analysis_warning && !root.saved.paused {
                     if let Some(reason) = analysis.last_reason
@@ -715,7 +707,11 @@ impl Risk {
                     && (recent
                         || root.reviewed_event.is_none()
                         || root.latest > root.reviewed_event)
-                    && (decision.register_incident || (root.recorded.is_some() && reconciled))
+                    && (decision.register_incident
+                        || (root.recorded.is_some()
+                            && (reconciled
+                                || score.incomplete
+                                || decision.content_analysis_pending)))
                     && (upgrade || recent || reconciled || tick >= root.next_write)
                     && let Some(conn) = conn
                 {

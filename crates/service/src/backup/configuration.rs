@@ -213,6 +213,7 @@ impl Backup {
             tx.execute("DELETE FROM risk_policies WHERE scope=?1", [&scope])
                 .map_err(sql)
                 .map_err(failed)?;
+            repository::revoke_reviews_for_policy(&tx, &scope, utc).map_err(failed)?;
         }
         let [a, b, c] = identity.principal;
         tx.execute("INSERT INTO configuration_revisions(scope,utc_ms,principal,operation,previous,current) VALUES(?1,?2,?3,?4,?5,?6)",

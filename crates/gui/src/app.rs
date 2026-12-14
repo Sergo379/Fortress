@@ -1561,20 +1561,21 @@ impl App {
                 let recommendation = text(&risk["decision"], "recommendation");
                 if matches!(
                     recommendation,
-                    "RISK_REVIEW_NAME_CHANGES" | "RISK_RECONCILE_AND_REVIEW_GAP"
+                    "RISK_REVIEW_NAME_CHANGES"
+                        | "RISK_RECONCILE_AND_REVIEW_GAP"
+                        | "RISK_ANALYSIS_UNCERTAIN"
                 ) {
                     screen.detail =
                         format!("{}\n\n{}", screen.detail, p.signal(recommendation)).into();
                 }
                 let analysis = &risk["analysis"];
                 let pending = analysis["retry_pending"].as_u64().unwrap_or(0);
-                let label = if pending != 0 {
+                let label = if analysis["incomplete"] == true {
+                    p.t("File analysis is incomplete", "Анализ файлов неполон")
+                } else if pending != 0 {
                     p.t("File analysis will retry", "Проверка файла будет повторена")
                 } else {
                     match analysis["state"].as_str() {
-                        Some("incomplete") => {
-                            p.t("File analysis is incomplete", "Анализ файла не завершён")
-                        }
                         Some("pending") => {
                             p.t("File analysis is pending", "Ожидается анализ файла")
                         }
@@ -2247,7 +2248,7 @@ impl App {
                 p.state(text(&info, "state")),
                 p.t("Risk score", "Оценка риска"),
                 number(&info, "peak_score"),
-                p.t("Evidence coverage", "Полнота данных"),
+                p.t("Scoring signal coverage", "Покрытие признаков оценки"),
                 number(&info, "coverage"),
                 p.t("Assessment confidence", "Достоверность оценки"),
                 p.state(text(&info["decision"], "confidence")),
@@ -2256,6 +2257,22 @@ impl App {
                 p.t("Recovery", "Восстановление"),
                 p.state(text(&info["recovery_review"], "state"))
             );
+            let decision = &info["decision"];
+            if decision["verified_content_sample"] == true {
+                explanation.push_str(p.t(
+                    "\nContent damage was confirmed in a file sample.",
+                    "\nПовреждение содержимого подтверждено в образце файла.",
+                ));
+            }
+            if info["incomplete"] == true || decision["content_analysis_pending"] == true {
+                explanation.push_str(p.t(
+                    "\nThe incident evidence is incomplete. Automatic recovery is blocked.",
+                    "\nДанные об инциденте неполны. Автоматическое восстановление заблокировано.",
+                ));
+            }
+            if let Some(reason) = decision["content_analysis_reason"].as_str() {
+                explanation.push_str(&format!("\n{}", p.signal(reason)));
+            }
             if let Some(roots) = info["directories"].as_array() {
                 for root in roots {
                     explanation.push_str(&format!(

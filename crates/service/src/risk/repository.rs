@@ -32,6 +32,15 @@ pub(super) fn begin_analysis_session(conn: &Connection) -> io::Result<bool> {
         .map_err(sql)?;
     tx.execute("UPDATE risk_analysis_session SET dirty=1 WHERE id=1", [])
         .map_err(sql)?;
+    let legacy = review_ids(
+        &tx,
+        "SELECT id FROM incidents WHERE state='awaiting_decision'
+        AND coalesce(json_extract(recommendation,'$.candidate_review'),0)!=1",
+        [],
+    )?;
+    for id in legacy {
+        revoke_review(&tx, &id, super::now(), "REVIEW_POLICY_NOT_SATISFIED")?;
+    }
     tx.commit().map_err(sql)?;
     Ok(dirty)
 }
@@ -91,7 +100,7 @@ pub(crate) fn update_in(
     policy: &DetectionPolicy,
     now: i64,
 ) -> io::Result<i64> {
-    if !policy.valid() {
+    if !policy.valid() || policy.response.allow_automatic_recovery {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let scope = directory.map_or_else(|| "global".into(), |id| id.to_string());
@@ -105,7 +114,68 @@ pub(crate) fn update_in(
     tx.execute("INSERT INTO risk_policies VALUES(?1,?2,?3,?4)
         ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,body=excluded.body,updated_utc=excluded.updated_utc",
         params![scope,revision,encode(policy)?,now]).map_err(sql)?;
+    revoke_reviews_for_policy(tx, &scope, now)?;
     Ok(revision)
+}
+
+pub(crate) fn revoke_reviews_for_policy(
+    tx: &Transaction<'_>,
+    scope: &str,
+    now: i64,
+) -> io::Result<()> {
+    let ids = review_ids(
+        tx,
+        "SELECT DISTINCT i.id FROM incidents i JOIN incident_roots r ON r.incident=i.id
+        WHERE i.state='awaiting_decision' AND (r.directory=?1 OR (?1='global' AND NOT EXISTS
+        (SELECT 1 FROM risk_policies p WHERE p.scope=r.directory)))",
+        [scope],
+    )?;
+    for id in ids {
+        revoke_review(tx, &id, now, "REVIEW_POLICY_CHANGED")?;
+    }
+    Ok(())
+}
+
+fn review_ids(
+    conn: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+) -> io::Result<Vec<String>> {
+    conn.prepare(query)
+        .map_err(sql)?
+        .query_map(params, |row| row.get(0))
+        .map_err(sql)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(sql)
+}
+
+fn revoke_review(conn: &Connection, id: &str, now: i64, reason: &str) -> io::Result<()> {
+    let data: String = conn
+        .query_row(
+            "SELECT recommendation FROM incidents WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    let mut decision = value(&data).map_err(sql)?;
+    withdraw_review(&mut decision);
+    conn.execute("UPDATE incidents SET state='open',updated_utc=max(updated_utc,?2),recommendation=?3 WHERE id=?1",
+        params![id, now, encode(&decision)?]).map_err(sql)?;
+    history(
+        conn,
+        id,
+        now,
+        "INCIDENT_STATE_CHANGED",
+        json!({"from":"awaiting_decision", "to":"open", "reason":reason}),
+    )
+}
+
+fn withdraw_review(decision: &mut Value) {
+    decision["candidate_review"] = json!(false);
+    decision["recommendation"] = json!("RISK_REVIEW_INCIDENT");
+    if let Some(actions) = decision["audit_plan"].as_array_mut() {
+        actions.retain(|action| action != "await_decision");
+    }
 }
 
 fn encode(value: &impl serde::Serialize) -> io::Result<String> {
@@ -177,14 +247,28 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
         .clone()
         .unwrap_or_else(|| IncidentId::new().to_string());
     let feature_data = encode(&json!({"assessment":score,"content":content}))?;
-    let proposed = encode(decision)?;
+    let revision_matches = !decision.candidate_review
+        || effective(&tx, Some(score.directory)).is_ok_and(|(revision, current)| {
+            revision == score.policy_version && current == *policy
+        });
+    let mut proposed = json!(decision);
+    if !revision_matches {
+        withdraw_review(&mut proposed);
+    }
+    let proposed = encode(&proposed)?;
+    let can_review = decision.candidate_review && revision_matches;
     let level = encode(&score.level)?.trim_matches('"').to_owned();
-    let target = if !score.incident_candidate || gap || score.incomplete {
+    let target = if !score.incident_candidate
+        || gap
+        || score.incomplete
+        || decision.content_analysis_pending
+    {
         "investigating"
+    } else if can_review {
+        "awaiting_decision"
     } else {
         match score.level {
-            Level::Critical => "awaiting_decision",
-            Level::High => "open",
+            Level::Critical | Level::High => "open",
             _ => "investigating",
         }
     };
@@ -203,11 +287,11 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
         )?;
         changed = true;
     }
-    let (state, peak): (String, u8) = tx
+    let (state, peak, was_incomplete): (String, u8, bool) = tx
         .query_row(
-            "SELECT state,peak FROM incidents WHERE id=?1",
+            "SELECT state,peak,incomplete FROM incidents WHERE id=?1",
             [&id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(sql)?;
     let transition = promote(&state, target);
@@ -217,16 +301,29 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
             &id,
             score.utc,
             "INCIDENT_STATE_CHANGED",
-            json!({"from":state,"to":transition}),
+            json!({"from":state,"to":transition,"wait_seconds":
+                (transition=="awaiting_decision").then_some(policy.response.wait_seconds)}),
         )?;
         changed = true;
+    }
+    if score.incomplete && (previous.is_none() || !was_incomplete) {
+        history(
+            &tx,
+            &id,
+            score.utc,
+            "INCIDENT_OBSERVATION_INCOMPLETE",
+            json!({
+                "telemetry":decision.telemetry_incomplete,"content_analysis":decision.content_analysis_incomplete,
+                "reason":decision.content_analysis_reason
+            }),
+        )?;
     }
     tx.execute(
         "UPDATE incidents SET updated_utc=max(updated_utc,?2),state=?3,
         level=CASE WHEN ?5>=peak THEN ?4 ELSE level END,peak=max(peak,?5),coverage=?6,
         incomplete=incomplete OR ?7,affected=max(affected,?8),
         evidence=CASE WHEN ?5>=peak OR ?7 THEN ?9 ELSE evidence END,
-        recommendation=CASE WHEN ?5>=peak OR ?7 THEN ?10 ELSE recommendation END
+        recommendation=?10
         WHERE id=?1 AND state!='resolved'",
         params![
             id,
@@ -374,7 +471,7 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
             json!({"level":level}),
         )?;
     }
-    if decision.candidate_review && changed {
+    if can_review && changed {
         history(
             &tx,
             &id,
@@ -396,6 +493,7 @@ pub fn register(conn: &Connection, registration: Registration<'_>) -> io::Result
 fn promote<'a>(from: &'a str, to: &'a str) -> &'a str {
     match (from, to) {
         ("investigating", "open" | "awaiting_decision") | ("open", "awaiting_decision") => to,
+        ("awaiting_decision", "investigating" | "open") => "open",
         _ => from,
     }
 }
@@ -410,7 +508,8 @@ fn history(conn: &Connection, id: &str, utc: i64, code: &str, detail: Value) -> 
         AND seq NOT IN (SELECT seq FROM incident_history WHERE incident=?1 ORDER BY seq DESC LIMIT ?2)
         AND seq!=(SELECT min(seq) FROM incident_history WHERE incident=?1)
         AND code NOT IN ('INCIDENT_RECOVERY_REFUSED','INCIDENT_RECOVERY_APPROVED')
-        AND NOT (code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision')",
+        AND seq!=coalesce((SELECT max(seq) FROM incident_history WHERE incident=?1
+            AND code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision'),-1)",
         params![id,HISTORY_PER_INCIDENT-1]).map_err(sql)?;
     Ok(())
 }
@@ -645,20 +744,40 @@ pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
     item["directories"] = json!(roots);
     item["evidence"] = evidence;
     item["decision"] = decision;
+    if item["incomplete"] == true {
+        item["decision"]["confidence"] = json!("insufficient");
+    }
     let (decision_started, refused, approved): (Option<i64>, bool, Option<String>) = conn.query_row(
-        "SELECT min(CASE WHEN code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision' THEN utc END),
+        "SELECT max(CASE WHEN code='INCIDENT_STATE_CHANGED' AND json_extract(detail,'$.to')='awaiting_decision' THEN utc END),
                 coalesce(max(code='INCIDENT_RECOVERY_REFUSED'),0),
                 max(CASE WHEN code='INCIDENT_RECOVERY_APPROVED' THEN json_extract(detail,'$.plan') END)
          FROM incident_history WHERE incident=?1", [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).map_err(sql)?;
-    let wait = policy["response"]["wait_seconds"].as_i64().unwrap_or(60);
-    let deadline =
-        decision_started.map(|started| started.saturating_add(wait.saturating_mul(1000)));
+    let review_wait: Option<i64> = conn
+        .query_row(
+            "SELECT json_extract(detail,'$.wait_seconds')
+        FROM incident_history WHERE incident=?1 AND code='INCIDENT_STATE_CHANGED'
+        AND json_extract(detail,'$.to')='awaiting_decision' ORDER BY seq DESC LIMIT 1",
+            [&id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .flatten();
+    let wait = review_wait
+        .or_else(|| policy["response"]["wait_seconds"].as_i64())
+        .unwrap_or(60);
+    let awaiting =
+        item["state"] == "awaiting_decision" && item["decision"]["candidate_review"] == true;
+    let deadline = decision_started
+        .filter(|_| awaiting)
+        .map(|started| started.saturating_add(wait.saturating_mul(1000)));
     let mut auto_blockers = vec![
         "NO_VERIFIED_CONTAINMENT",
         "NO_FRESH_OBJECT_INTEGRITY_PROOF",
         "NO_VERIFIED_AUTOMATIC_PLAN",
         "NO_FRESH_CONFLICT_OR_SCOPE_CHECK",
+        "NO_VERIFIED_COMPLETE_FILE_COVERAGE",
     ];
     let mut permitted = false;
     if let [root] = roots.as_slice()
@@ -687,7 +806,15 @@ pub fn info(conn: &Connection, id: IncidentId) -> io::Result<Value> {
     if item["decision"]["confidence"] != "corroborated" || item["incomplete"] == true {
         auto_blockers.push("INSUFFICIENT_DECISION_CONFIDENCE");
     }
-    if approved.is_some() || refused || item["state"] != "awaiting_decision" {
+    if item["incomplete"] == true {
+        auto_blockers.push("INCOMPLETE_INCIDENT_OBSERVATION");
+    }
+    if item["decision"]["content_analysis_incomplete"] == true
+        || item["decision"]["content_analysis_pending"] == true
+    {
+        auto_blockers.push("INCOMPLETE_CONTENT_ANALYSIS");
+    }
+    if approved.is_some() || refused || !awaiting {
         auto_blockers.push("INCIDENT_NOT_AWAITING_AUTOMATIC_DECISION");
     }
     let now = super::now();

@@ -74,7 +74,7 @@ fn extension_burst_remains_visible_without_claiming_confirmed_content_damage() {
     assert!(!audit.incident_candidate);
     assert!(audit.incident_signals.iter().all(Option::is_none));
     assert_eq!(audit.evidence[4].normalized_bp, None);
-    let with_content = model.assess(AssessmentInput {
+    let mut with_content = model.assess(AssessmentInput {
         directory: DirectoryId::new(),
         now: 725,
         utc: 725,
@@ -93,8 +93,9 @@ fn extension_burst_remains_visible_without_claiming_confirmed_content_damage() {
     );
     assert!(
         !policy::decide(
-            &with_content,
+            &mut with_content,
             false,
+            None,
             fortress_core::ProtectionProfile::Strict,
             &policy
         )
@@ -108,7 +109,7 @@ fn sequential_content_can_register_an_incident_below_the_action_thresholds() {
     let mut model = Model::new(&policy);
     model.record(&event(100, 9, FileOperation::Modify));
     assert!(evaluate(&mut model, &policy, 110, 40).next_analysis);
-    let score = model.assess(AssessmentInput {
+    let mut score = model.assess(AssessmentInput {
         directory: DirectoryId::new(),
         now: 300,
         utc: 300,
@@ -121,8 +122,9 @@ fn sequential_content_can_register_an_incident_below_the_action_thresholds() {
         incident: false,
     });
     let decision = policy::decide(
-        &score,
+        &mut score,
         false,
+        None,
         fortress_core::ProtectionProfile::Active,
         &policy,
     );
@@ -584,7 +586,10 @@ fn analysis_session_marker_distinguishes_interrupted_and_clean_shutdowns() {
 }
 
 fn catalog() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    initialize_catalog(Connection::open_in_memory().unwrap())
+}
+
+fn initialize_catalog(conn: Connection) -> Connection {
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     conn.execute_batch(include_str!("../backup/schema.sql"))
         .unwrap();
@@ -643,10 +648,11 @@ fn incident_registration_and_lease_roll_back_together_then_audit_resolution() {
     let before = point(&conn, directory, 500);
     let later = point(&conn, directory, 2_000);
     let policy = DetectionPolicy::default();
-    let score = elevated(directory, &policy);
+    let mut score = elevated(directory, &policy);
     let decision = policy::decide(
-        &score,
+        &mut score,
         false,
+        None,
         fortress_core::ProtectionProfile::Active,
         &policy,
     );
@@ -697,7 +703,7 @@ fn incident_registration_and_lease_roll_back_together_then_audit_resolution() {
     assert_eq!(info["decision"]["enforcement"]["eligible"], false);
     let mut later_policy = policy.clone();
     later_policy.response.allow_automatic_recovery = true;
-    repository::update(&conn, Some(directory), &later_policy, 10_700).unwrap();
+    assert!(repository::update(&conn, Some(directory), &later_policy, 10_700).is_err());
     let first_policy = repository::info(&conn, id).unwrap();
     assert_eq!(
         first_policy["recovery_review"]["automatic_preflight"]["allowed_by_policy"],
@@ -765,7 +771,7 @@ fn policy_override_and_gap_are_separate_from_evidence_of_attack() {
         policy
     );
     let mut model = Model::new(&policy);
-    let score = model.assess(AssessmentInput {
+    let mut score = model.assess(AssessmentInput {
         directory,
         now: 90,
         utc: 90,
@@ -778,8 +784,9 @@ fn policy_override_and_gap_are_separate_from_evidence_of_attack() {
         incident: false,
     });
     let decision = policy::decide(
-        &score,
+        &mut score,
         true,
+        None,
         fortress_core::ProtectionProfile::Observe,
         &policy,
     );
@@ -832,7 +839,7 @@ fn an_incomplete_critical_window_is_retained_for_investigation() {
         changed.size_changed = Some(true);
         model.record(&changed);
     }
-    let score = model.assess(AssessmentInput {
+    let mut score = model.assess(AssessmentInput {
         directory,
         now: 300,
         utc: 300,
@@ -846,8 +853,9 @@ fn an_incomplete_critical_window_is_retained_for_investigation() {
     });
     assert_eq!(score.level, super::model::Level::Critical);
     let decision = policy::decide(
-        &score,
+        &mut score,
         true,
+        None,
         fortress_core::ProtectionProfile::Active,
         &policy,
     );
@@ -872,4 +880,180 @@ fn an_incomplete_critical_window_is_retained_for_investigation() {
         info["recovery_review"]["automatic_preflight"]["eligible"],
         false
     );
+}
+
+#[test]
+fn a_verified_sample_does_not_hide_content_queue_loss() {
+    let policy = DetectionPolicy::default();
+    let directory = DirectoryId::new();
+    let mut analysis = super::Analysis::default();
+    for fingerprint in 0..10 {
+        analysis.invalidate(
+            fingerprint,
+            Some(super::Candidate::new(
+                "sample.bin",
+                fingerprint,
+                None,
+                10_500,
+                10_500,
+                true,
+            )),
+            10_500,
+        );
+    }
+    let status = analysis.status(10_500);
+    assert!(status.incomplete && status.counters.overflow > 0);
+    let mut score = elevated(directory, &policy);
+    let numeric_score = score.score;
+    let decision = policy::decide(
+        &mut score,
+        false,
+        Some(&status),
+        fortress_core::ProtectionProfile::Active,
+        &policy,
+    );
+    assert_eq!(score.score, numeric_score);
+    assert!(score.incident_candidate && score.incomplete && decision.verified_content_sample);
+    assert!(!decision.telemetry_incomplete && !decision.candidate_review);
+    let conn = catalog();
+    point(&conn, directory, 500);
+    let id = repository::register(
+        &conn,
+        repository::Registration {
+            score: &score,
+            policy: &policy,
+            decision: &decision,
+            gap: false,
+            reconciled: false,
+            content: &[],
+        },
+    )
+    .unwrap()
+    .id
+    .parse()
+    .unwrap();
+    let info = repository::info(&conn, id).unwrap();
+    assert_eq!(info["state"], "investigating");
+    assert_eq!(info["decision"]["confidence"], "insufficient");
+    assert_eq!(
+        info["decision"]["content_analysis_reason"],
+        "CONTENT_QUEUE_SATURATED"
+    );
+    assert_eq!(info["decision"]["verified_content_sample"], true);
+    let preflight = &info["recovery_review"]["automatic_preflight"];
+    assert_eq!(preflight["eligible"], false);
+    assert!(
+        preflight["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "INCOMPLETE_CONTENT_ANALYSIS")
+    );
+
+    let mut later = elevated(directory, &policy);
+    later.utc += 1_000;
+    let decision = policy::decide(
+        &mut later,
+        false,
+        None,
+        fortress_core::ProtectionProfile::Active,
+        &policy,
+    );
+    repository::register(
+        &conn,
+        repository::Registration {
+            score: &later,
+            policy: &policy,
+            decision: &decision,
+            gap: false,
+            reconciled: false,
+            content: &[],
+        },
+    )
+    .unwrap();
+    let info = repository::info(&conn, id).unwrap();
+    assert_eq!(info["incomplete"], true);
+    assert_eq!(info["decision"]["confidence"], "insufficient");
+    assert!(
+        info["recovery_review"]["automatic_preflight"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "INCOMPLETE_INCIDENT_OBSERVATION")
+    );
+}
+
+#[test]
+fn incident_review_follows_the_threshold_and_survives_reopening_the_catalog() {
+    let root = DirectoryFixture::new();
+    let file = root.0.join("catalog.sqlite");
+    let conn = initialize_catalog(Connection::open(&file).unwrap());
+    let mut policy = DetectionPolicy::default();
+    policy.response.minimum_score = 90;
+    for (score_value, expected) in [
+        (89, "open"),
+        (90, "awaiting_decision"),
+        (91, "awaiting_decision"),
+    ] {
+        let directory = DirectoryId::new();
+        point(&conn, directory, 500);
+        let version = repository::update(&conn, Some(directory), &policy, 1_000).unwrap();
+        let mut score = elevated(directory, &policy);
+        score.score = score_value;
+        score.policy_version = version;
+        let decision = policy::decide(
+            &mut score,
+            false,
+            None,
+            fortress_core::ProtectionProfile::Active,
+            &policy,
+        );
+        let id = repository::register(
+            &conn,
+            repository::Registration {
+                score: &score,
+                policy: &policy,
+                decision: &decision,
+                gap: false,
+                reconciled: false,
+                content: &[],
+            },
+        )
+        .unwrap()
+        .id
+        .parse()
+        .unwrap();
+        for db in [&conn, &Connection::open(&file).unwrap()] {
+            let info = repository::info(db, id).unwrap();
+            assert_eq!(info["state"], expected);
+            assert_eq!(info["decision"]["candidate_review"], score_value >= 90);
+            assert_eq!(
+                info["recovery_review"]["deadline_utc"].is_number(),
+                score_value >= 90
+            );
+        }
+        if score_value == 90 {
+            let mut stricter = policy.clone();
+            stricter.response.minimum_score = 91;
+            repository::update(&conn, Some(directory), &stricter, 12_000).unwrap();
+            // A risk tick holding the previous revision must not reinstate the review.
+            repository::register(
+                &conn,
+                repository::Registration {
+                    score: &score,
+                    policy: &policy,
+                    decision: &decision,
+                    gap: false,
+                    reconciled: false,
+                    content: &[],
+                },
+            )
+            .unwrap();
+            let reopened = Connection::open(&file).unwrap();
+            let info = repository::info(&reopened, id).unwrap();
+            assert_eq!(info["state"], "open");
+            assert_eq!(info["decision"]["candidate_review"], false);
+            assert!(info["recovery_review"]["deadline_utc"].is_null());
+        }
+    }
 }

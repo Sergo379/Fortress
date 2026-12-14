@@ -336,6 +336,10 @@ impl Preferences {
                 "Part of the activity is unknown. Review the directory after reconciliation.",
                 "Часть изменений неизвестна. Проверьте каталог после сверки.",
             ),
+            "RISK_ANALYSIS_UNCERTAIN" => (
+                "File analysis has incomplete or pending results. Review the available evidence.",
+                "Анализ файлов неполон или ещё выполняется. Проверьте доступные свидетельства.",
+            ),
             "RISK_VERIFIED_PREFIX_REGRESSION" => (
                 "Previously valid file format changed",
                 "Ранее корректный формат изменился",

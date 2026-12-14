@@ -1,6 +1,9 @@
 //! Frozen workflows for paired release runs on a local Windows volume.
 use super::*;
-use fortress_ipc::{BackupMode, BackupPolicy};
+use fortress_ipc::{BackupMode, BackupPolicy, DetectionPolicy};
+
+#[path = "risk_holdout.rs"]
+mod risk_holdout;
 
 const PDF: &[u8] = b"%PDF-1.7\nSynthetic document, with data set aside for this test\n";
 const CONTENT: &[u8] = b"Synthetic content used only inside the Risk Engine fixture.\n";
@@ -344,8 +347,20 @@ fn repeated_loss(root: &Path) {
 }
 
 fn run_partition(partition: &[Workload]) {
+    run_workflows(partition, "stage912", "RISK_912_NATIVE", |_, _| {}, |_| {});
+}
+
+fn run_workflows(
+    partition: &[Workload],
+    scratch_folder: &str,
+    record_code: &str,
+    prepare: impl Fn(&Workload, &Path),
+    verify: impl Fn(&Value),
+) {
     let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY").expect("provide release service");
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.fortress-test/stage912");
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.fortress-test")
+        .join(scratch_folder);
     let scratch = std::env::temp_dir().canonicalize().unwrap();
     assert!(scratch.starts_with(repository.canonicalize().unwrap()));
     for case in partition {
@@ -359,6 +374,7 @@ fn run_partition(partition: &[Workload]) {
             )
             .unwrap();
         }
+        prepare(case, &source);
         let service = fixture.start_binary(Path::new(&binary), true, &[]);
         let client = fixture.administrator();
         store_result(
@@ -438,16 +454,18 @@ fn run_partition(partition: &[Workload]) {
             (delay, score, uncertain, last, began.elapsed().as_secs_f64())
         });
         let counters = details(&client, root).counters;
-        assert!(
-            counters.processed > 0
-                && details(&client, root).summary.state == MonitoringState::Watching
+        assert_eq!(
+            details(&client, root).summary.state,
+            MonitoringState::Watching
         );
-        println!(
-            "RISK_912_NATIVE={}",
-            json!({"case":case.name,"positive":case.positive,"detected":delay.is_some(),"delay_ms":delay,
+        if record_code != "RISK_912_HOLDOUT" {
+            assert!(counters.processed > 0);
+        }
+        let row = json!({"case":case.name,"positive":case.positive,"detected":delay.is_some(),"delay_ms":delay,
             "peak":score,"investigation":uncertain,"last_assessment":last["assessment"],"last_decision":last["decision"],"analysis":last["analysis"],
-            "telemetry":last["telemetry"],"watcher":counters,"seconds":seconds})
-        );
+            "telemetry":last["telemetry"],"watcher":counters,"seconds":seconds});
+        println!("{record_code}={row}");
+        verify(&row);
         service.stop();
     }
 }
@@ -468,4 +486,112 @@ fn stage912_windows_validation() {
 #[ignore = "run on the frozen Windows holdout after implementation is locked"]
 fn stage912_windows_final() {
     run_partition(FINAL);
+}
+
+#[test]
+#[ignore = "native Win32 content queue regression using a synthetic isolated corpus"]
+fn stage912_content_completeness_native() {
+    let case = FINAL
+        .iter()
+        .find(|case| case.name == "widespread-empty-index-records")
+        .unwrap();
+    run_workflows(
+        std::slice::from_ref(case),
+        "stage912",
+        "RISK_912_CONTENT_REGRESSION",
+        |_, _| {},
+        |row| {
+            assert!(row["analysis"]["counters"]["overflow"].as_u64().unwrap() > 0);
+            assert_eq!(row["analysis"]["incomplete"], true);
+            assert_eq!(row["last_assessment"]["incomplete"], true);
+            assert_eq!(row["last_decision"]["content_analysis_incomplete"], true);
+            assert_eq!(row["last_decision"]["confidence"], "insufficient");
+            assert_eq!(row["last_decision"]["candidate_review"], false);
+        },
+    );
+}
+
+#[test]
+#[ignore = "restarts an isolated Windows fixture service to verify the persisted policy boundary"]
+fn stage912_policy_review_survives_service_restart() {
+    let fixture = Fixture::new();
+    let source = fixture.root.join("source");
+    fs::create_dir(&source).unwrap();
+    for index in 0..50 {
+        fs::write(generated(&source, index, "bin"), CONTENT).unwrap();
+    }
+    let service =
+        fixture.start_binary(Path::new(env!("CARGO_BIN_EXE_fortress-service")), true, &[]);
+    let client = fixture.administrator();
+    let mut policy = DetectionPolicy {
+        thresholds: [10, 20, 30],
+        ..Default::default()
+    };
+    policy.response.minimum_score = 100;
+    let update = |policy| {
+        Command::Risk(RiskCommand::Update {
+            directory: None,
+            policy,
+        })
+    };
+    let mut forbidden_policy = policy.clone();
+    forbidden_policy.response.allow_automatic_recovery = true;
+    assert!(client.request(update(forbidden_policy)).is_err());
+    client.request(update(policy)).unwrap();
+    let root = add(&client, &source, true, Vec::new());
+    watching(&client, root);
+    until(Duration::from_secs(15), || {
+        store_result(
+            &client,
+            BackupCommand::Snapshots {
+                directory: Some(root),
+                after: None,
+                limit: 8,
+            },
+        )["items"]
+            .as_array()?
+            .iter()
+            .any(|item| item["state"] == "completed" && item["files"] == 50)
+            .then_some(())
+    });
+    remove_generated(&source, 0, 32, "bin");
+    let id = until(Duration::from_secs(15), || {
+        let Payload::Risk(status) = client
+            .request(Command::Risk(RiskCommand::Directory { id: root }))
+            .ok()?
+        else {
+            return None;
+        };
+        (status["assessment"]["level"] == "critical")
+            .then(|| status["incident"].as_str()?.parse().ok())
+            .flatten()
+    });
+    let check = |client: &Client| {
+        let Payload::Risk(item) = client
+            .request(Command::Risk(RiskCommand::Incident { id }))
+            .unwrap()
+        else {
+            panic!("missing incident")
+        };
+        assert_eq!(item["state"], "open", "{item}");
+        assert_eq!(item["decision"]["candidate_review"], false);
+        assert!(item["recovery_review"]["deadline_utc"].is_null());
+        assert_eq!(
+            item["recovery_review"]["automatic_preflight"]["eligible"],
+            false
+        );
+        println!(
+            "RISK_912_RESTART={}",
+            json!({"state":item["state"], "peak":item["peak_score"],
+            "candidate_review":item["decision"]["candidate_review"], "review":item["recovery_review"]})
+        );
+    };
+    check(&client);
+    service.stop();
+    let service =
+        fixture.start_binary(Path::new(env!("CARGO_BIN_EXE_fortress-service")), true, &[]);
+    let client = fixture.administrator();
+    watching(&client, root);
+    check(&client);
+    service.stop();
 }
