@@ -643,6 +643,8 @@ impl Manager {
             }
             entry.health.lock().expect("directory health lock").state = MonitoringState::Paused;
         } else {
+            #[cfg(windows)]
+            self.kernel.resume_scope(id);
             entry.health.lock().expect("directory health lock").state = MonitoringState::Starting;
             entry.start(
                 &self.queue,

@@ -6,9 +6,12 @@ static PFLT_FILTER Filter;
 static PFLT_PORT Server;
 static PFLT_PORT Client;
 static EX_PUSH_LOCK RuleLock;
+static EX_PUSH_LOCK ConfigurationLock;
 static KSPIN_LOCK TelemetryLock;
-static WCHAR Scope[FORTRESS_SCOPE_CHARS];
-static USHORT ScopeBytes;
+static FORTRESS_SCOPE_ROOT Roots[FORTRESS_SCOPE_CAPACITY];
+static FORTRESS_SCOPE_SET_MESSAGE StagedScopes;
+static ULONG RootCount;
+static BOOLEAN RootSetActive;
 static ULONGLONG ScopeUntil;
 static BOOLEAN ScopeAvailable;
 static ULONGLONG LastGeneration;
@@ -27,6 +30,12 @@ typedef struct _FORTRESS_PENDING {
     FORTRESS_FILE_TOKEN File;
     BOOLEAN InUse;
 } FORTRESS_PENDING;
+
+typedef struct _FORTRESS_MATCH {
+    ULONGLONG Generation;
+    ULONG Index;
+    BOOLEAN Set;
+} FORTRESS_MATCH;
 
 /* Driver-owned storage. Each slot belongs to one pre/post pair until Post
  * returns it, including FLTFL_POST_OPERATION_DRAINING. No pool allocation or
@@ -47,12 +56,13 @@ static const struct {
 static VOID ResetTelemetry(VOID)
 {
     /* Caller holds RuleLock exclusively and TelemetryLock. */
-    ScopeBytes = 0;
+    RootCount = 0;
+    RootSetActive = FALSE;
     ScopeUntil = 0;
     ActiveGeneration = 0;
     Sequence = 0;
     Dropped = 0;
-    RtlZeroMemory(Scope, sizeof(Scope));
+    RtlZeroMemory(Roots, sizeof(Roots));
     RtlZeroMemory(Completed, sizeof(Completed));
     RtlZeroMemory(Ring, sizeof(Ring));
 }
@@ -68,33 +78,56 @@ static VOID ClearScope(BOOLEAN AllowNewScope)
     FltReleasePushLock(&RuleLock);
 }
 
-static ULONGLONG ScopeMatches(PCUNICODE_STRING Name)
+static FORTRESS_MATCH ScopeMatches(PCUNICODE_STRING Name)
 {
-    ULONGLONG generation = 0;
+    FORTRESS_MATCH match = {0};
+    USHORT longest = 0;
+    ULONG index;
     FltAcquirePushLockShared(&RuleLock);
-    if (ScopeBytes != 0 && KeQueryInterruptTime() < ScopeUntil &&
-        Name->Length > ScopeBytes && Name->Buffer[ScopeBytes / sizeof(WCHAR)] == L'\\') {
-        UNICODE_STRING root = {ScopeBytes, ScopeBytes, Scope};
-        /* A case-insensitive fallback could include a distinct sibling on NTFS. */
-        if (RtlPrefixUnicodeString(&root, Name, FALSE)) {
-            generation = ActiveGeneration;
+    if (RootCount != 0 && KeQueryInterruptTime() < ScopeUntil) {
+        match.Generation = ActiveGeneration;
+        match.Set = RootSetActive;
+        for (index = 0; index < RootCount; ++index) {
+            FORTRESS_SCOPE_ROOT *rule = &Roots[index];
+            const USHORT bytes = (USHORT)(rule->PathChars * sizeof(WCHAR));
+            const UNICODE_STRING root = {bytes, bytes, rule->Path};
+            USHORT child;
+            /* Case folding could include a distinct sibling on NTFS. */
+            if (bytes <= longest || Name->Length <= bytes || Name->Buffer[rule->PathChars] != L'\\' ||
+                !RtlPrefixUnicodeString(&root, Name, FALSE)) {
+                continue;
+            }
+            longest = bytes;
+            match.Index = 0;
+            if (!FlagOn(rule->Flags, FORTRESS_SCOPE_RECURSIVE)) {
+                for (child = rule->PathChars + 1; child < Name->Length / sizeof(WCHAR); ++child) {
+                    if (Name->Buffer[child] == L'\\') {
+                        break;
+                    }
+                }
+                if (child < Name->Length / sizeof(WCHAR)) {
+                    continue;
+                }
+            }
+            match.Index = index + 1;
         }
     }
     FltReleasePushLock(&RuleLock);
-    return generation;
+    return match;
 }
 
 static BOOLEAN RuleActive(VOID)
 {
     BOOLEAN active;
     FltAcquirePushLockShared(&RuleLock);
-    active = ScopeBytes != 0 && KeQueryInterruptTime() < ScopeUntil;
+    active = RootCount != 0 && KeQueryInterruptTime() < ScopeUntil;
     FltReleasePushLock(&RuleLock);
     return active;
 }
 
 static ULONG RenameOperation(
-    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects, ULONGLONG Generation, PULONG Flags)
+    PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects, FORTRESS_MATCH Source,
+    PULONG Flags, PULONG Destination)
 {
     PFLT_FILE_NAME_INFORMATION destination = NULL;
     const ULONG offset = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
@@ -109,16 +142,25 @@ static ULONG RenameOperation(
                        rename->RootDirectory, rename->FileName, rename->FileNameLength,
                        FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &destination)) &&
             NT_SUCCESS(FltParseFileNameInformation(destination))) {
-            *Flags &= ~FORTRESS_DESTINATION_UNKNOWN;
-            if (destination->Stream.Length == 0 && ScopeMatches(&destination->Name) != Generation) {
-                operation = FortressMoveOut;
-            } else if (destination->Stream.Length != 0) {
-                *Flags |= FORTRESS_DESTINATION_UNKNOWN;
+            if (destination->Stream.Length == 0) {
+                const FORTRESS_MATCH target = ScopeMatches(&destination->Name);
+                *Flags &= ~FORTRESS_DESTINATION_UNKNOWN;
+                if (target.Generation == Source.Generation) {
+                    *Destination = target.Index;
+                }
+                if (*Destination == 0) {
+                    operation = FortressMoveOut;
+                } else if (Source.Index == 0) {
+                    *Flags |= FORTRESS_MOVE_IN;
+                } else if (*Destination != Source.Index) {
+                    *Flags |= FORTRESS_MOVE_BETWEEN_ROOTS;
+                }
             }
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) {
         *Flags |= FORTRESS_DESTINATION_UNKNOWN;
+        *Destination = 0;
         operation = FortressRenameSource;
     }
     if (destination != NULL) {
@@ -182,11 +224,12 @@ static FLT_PREOP_CALLBACK_STATUS Pre(
     PFLT_FILE_NAME_INFORMATION source = NULL;
     FORTRESS_PENDING *record;
     PEPROCESS requestor;
-    ULONGLONG generation;
+    FORTRESS_MATCH match;
     ULONGLONG pid = 0;
     ULONGLONG created = 0;
     ULONG operation;
     ULONG flags = 0;
+    ULONG destination = 0;
     *Context = NULL;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || Data->RequestorMode != UserMode ||
         !FLT_IS_IRP_OPERATION(Data) || !RuleActive()) {
@@ -226,13 +269,20 @@ static FLT_PREOP_CALLBACK_STATUS Pre(
         FltReleaseFileNameInformation(source);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    generation = ScopeMatches(&source->Name);
+    match = ScopeMatches(&source->Name);
     FltReleaseFileNameInformation(source);
-    if (generation == 0) {
+    if (match.Generation == 0 ||
+        (match.Index == 0 && (!match.Set || operation != FortressRenameSource))) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     if (operation == FortressRenameSource) {
-        operation = RenameOperation(Data, Objects, generation, &flags);
+        operation = RenameOperation(Data, Objects, match, &flags, &destination);
+    }
+    if (match.Index == 0 && destination == 0) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (match.Set) {
+        flags |= (match.Index << FORTRESS_SOURCE_SHIFT) | (destination << FORTRESS_DESTINATION_SHIFT);
     }
     /* The Filter Manager's requestor process belongs to the callback data.
      * Borrow it only in Pre and copy the numeric instance token. */
@@ -246,7 +296,7 @@ static FLT_PREOP_CALLBACK_STATUS Pre(
             pid = 0;
         }
     }
-    record = Reserve(generation, operation, flags, pid, created);
+    record = Reserve(match.Generation, operation, flags, pid, created);
     if (record == NULL) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -328,6 +378,128 @@ static VOID Disconnect(PVOID Cookie)
     FltCloseClientPort(Filter, &Client);
 }
 
+static BOOLEAN ValidScopePath(WCHAR *Buffer, USHORT Count)
+{
+    const UNICODE_STRING prefix = RTL_CONSTANT_STRING(L"\\Device\\");
+    UNICODE_STRING path;
+    USHORT index;
+    USHORT component = 8;
+    BOOLEAN belowVolume = FALSE;
+    if (Count <= 8 || Count >= FORTRESS_SCOPE_CHARS || Buffer[Count - 1] == L'\\') {
+        return FALSE;
+    }
+    for (index = 0; index <= Count; ++index) {
+        if (index >= 8 && (index == Count || Buffer[index] == L'\\')) {
+            const USHORT length = (USHORT)(index - component);
+            if (length == 0 ||
+                (Buffer[component] == L'.' &&
+                 (length == 1 || (length == 2 && Buffer[component + 1] == L'.')))) {
+                return FALSE;
+            }
+            if (index != Count) {
+                belowVolume = TRUE;
+            }
+            component = index + 1;
+        }
+        if (index == Count) {
+            break;
+        }
+        if (Buffer[index] == L'\0' || Buffer[index] == L':' || Buffer[index] == L'/') {
+            return FALSE;
+        }
+    }
+    path.Length = (USHORT)(Count * sizeof(WCHAR));
+    path.MaximumLength = path.Length;
+    path.Buffer = Buffer;
+    return belowVolume && RtlPrefixUnicodeString(&prefix, &path, TRUE);
+}
+
+static NTSTATUS PublishScopes(const FORTRESS_SCOPE_ROOT *Rules, ULONG Count, ULONG Lifetime, BOOLEAN Set)
+{
+    KIRQL irql;
+    FltAcquirePushLockExclusive(&RuleLock);
+    if (!ScopeAvailable || LastGeneration == MAXULONGLONG) {
+        FltReleasePushLock(&RuleLock);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    KeAcquireSpinLock(&TelemetryLock, &irql);
+    ResetTelemetry();
+    RtlCopyMemory(Roots, Rules, Count * sizeof(Rules[0]));
+    RootCount = Count;
+    RootSetActive = Set;
+    ScopeUntil = KeQueryInterruptTime() + (ULONGLONG)Lifetime * 10000000ULL;
+    ActiveGeneration = ++LastGeneration;
+    ScopeAvailable = FALSE;
+    KeReleaseSpinLock(&TelemetryLock, irql);
+    FltReleasePushLock(&RuleLock);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ConfigureSingleRoot(PVOID Input)
+{
+    FORTRESS_SCOPE_MESSAGE message;
+    FORTRESS_SCOPE_ROOT root = {0};
+    RtlCopyMemory(&message, Input, sizeof(message));
+    if (message.Reserved != 0 || message.LifetimeSeconds == 0 || message.LifetimeSeconds > 300 ||
+        !ValidScopePath(message.Path, message.PathChars)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    root.PathChars = message.PathChars;
+    root.Flags = FORTRESS_SCOPE_RECURSIVE;
+    RtlCopyMemory(root.Path, message.Path, root.PathChars * sizeof(WCHAR));
+    return PublishScopes(&root, 1, message.LifetimeSeconds, FALSE);
+}
+
+static NTSTATUS ValidateScopeSet(FORTRESS_SCOPE_SET_MESSAGE *Message)
+{
+    ULONG index;
+    if (Message->Header.Version != FORTRESS_WIRE_VERSION ||
+        Message->Header.Command != FORTRESS_SCOPE_SET || Message->Header.Bytes != sizeof(*Message) ||
+        Message->Count == 0 || Message->Count > FORTRESS_SCOPE_CAPACITY ||
+        Message->LifetimeSeconds == 0 || Message->LifetimeSeconds > 300) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (index = 0; index < Message->Count; ++index) {
+        FORTRESS_SCOPE_ROOT *root = &Message->Roots[index];
+        ULONG previous;
+        if ((root->Flags & ~FORTRESS_SCOPE_RECURSIVE) != 0 ||
+            !ValidScopePath(root->Path, root->PathChars)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        for (previous = 0; previous < index; ++previous) {
+            const FORTRESS_SCOPE_ROOT *prior = &Message->Roots[previous];
+            const SIZE_T bytes = root->PathChars * sizeof(WCHAR);
+            if (prior->PathChars == root->PathChars && RtlCompareMemory(prior->Path, root->Path, bytes) == bytes) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        }
+        RtlZeroMemory(root->Path + root->PathChars,
+                      (FORTRESS_SCOPE_CHARS - root->PathChars) * sizeof(WCHAR));
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ConfigureRootSet(PVOID Input)
+{
+    NTSTATUS status;
+    /* A single driver-owned buffer bounds concurrent configuration memory.
+     * The lock order is ConfigurationLock, RuleLock, then TelemetryLock. */
+    FltAcquirePushLockExclusive(&ConfigurationLock);
+    __try {
+        RtlCopyMemory(&StagedScopes, Input, sizeof(StagedScopes));
+        status = ValidateScopeSet(&StagedScopes);
+        if (NT_SUCCESS(status)) {
+            status = PublishScopes(StagedScopes.Roots, StagedScopes.Count, StagedScopes.LifetimeSeconds, TRUE);
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+    }
+    RtlZeroMemory(&StagedScopes, sizeof(StagedScopes));
+    FltReleasePushLock(&ConfigurationLock);
+    return status;
+}
+
 static NTSTATUS Message(PVOID Cookie, PVOID Input, ULONG InBytes, PVOID Output,
                         ULONG OutBytes, PULONG Returned)
 {
@@ -343,62 +515,10 @@ static NTSTATUS Message(PVOID Cookie, PVOID Input, ULONG InBytes, PVOID Output,
             return STATUS_REVISION_MISMATCH;
         }
         if (header.Command == FORTRESS_SCOPE && InBytes == sizeof(FORTRESS_SCOPE_MESSAGE) && OutBytes == 0) {
-            FORTRESS_SCOPE_MESSAGE message;
-            UNICODE_STRING devicePrefix = RTL_CONSTANT_STRING(L"\\Device\\");
-            UNICODE_STRING path;
-            USHORT index;
-            USHORT component = 8;
-            BOOLEAN belowVolume = FALSE;
-            KIRQL irql;
-            RtlCopyMemory(&message, Input, sizeof(message));
-            if (message.PathChars <= 8 || message.PathChars >= FORTRESS_SCOPE_CHARS ||
-                message.Reserved != 0 ||
-                message.LifetimeSeconds == 0 || message.LifetimeSeconds > 300 ||
-                message.Path[message.PathChars - 1] == L'\\') {
-                return STATUS_INVALID_PARAMETER;
-            }
-            for (index = 0; index <= message.PathChars; ++index) {
-                if (index >= 8 && (index == message.PathChars || message.Path[index] == L'\\')) {
-                    const USHORT length = (USHORT)(index - component);
-                    if (length == 0 ||
-                        (message.Path[component] == L'.' &&
-                         (length == 1 || (length == 2 && message.Path[component + 1] == L'.')))) {
-                        return STATUS_INVALID_PARAMETER;
-                    }
-                    if (index != message.PathChars) {
-                        belowVolume = TRUE;
-                    }
-                    component = index + 1;
-                }
-                if (index == message.PathChars) {
-                    break;
-                }
-                if (message.Path[index] == L'\0' || message.Path[index] == L':' ||
-                    message.Path[index] == L'/') {
-                    return STATUS_INVALID_PARAMETER;
-                }
-            }
-            path.Length = (USHORT)(message.PathChars * sizeof(WCHAR));
-            path.MaximumLength = path.Length;
-            path.Buffer = message.Path;
-            if (!belowVolume || !RtlPrefixUnicodeString(&devicePrefix, &path, TRUE)) {
-                return STATUS_INVALID_PARAMETER;
-            }
-            FltAcquirePushLockExclusive(&RuleLock);
-            if (!ScopeAvailable || LastGeneration == MAXULONGLONG) {
-                FltReleasePushLock(&RuleLock);
-                return STATUS_INVALID_DEVICE_STATE;
-            }
-            KeAcquireSpinLock(&TelemetryLock, &irql);
-            ResetTelemetry();
-            RtlCopyMemory(Scope, path.Buffer, path.Length);
-            ScopeBytes = path.Length;
-            ScopeUntil = KeQueryInterruptTime() + (ULONGLONG)message.LifetimeSeconds * 10000000ULL;
-            ActiveGeneration = ++LastGeneration;
-            ScopeAvailable = FALSE;
-            KeReleaseSpinLock(&TelemetryLock, irql);
-            FltReleasePushLock(&RuleLock);
-            return STATUS_SUCCESS;
+            return ConfigureSingleRoot(Input);
+        }
+        if (header.Command == FORTRESS_SCOPE_SET && InBytes == sizeof(FORTRESS_SCOPE_SET_MESSAGE) && OutBytes == 0) {
+            return ConfigureRootSet(Input);
         }
         if (header.Command == FORTRESS_CLEAR && InBytes == sizeof(header) && OutBytes == 0) {
             ClearScope(FALSE);
@@ -485,6 +605,7 @@ static NTSTATUS Unload(FLT_FILTER_UNLOAD_FLAGS Flags)
     ClearScope(FALSE);
     FltCloseClientPort(Filter, &Client);
     FltUnregisterFilter(Filter);
+    FltDeletePushLock(&ConfigurationLock);
     FltDeletePushLock(&RuleLock);
     return STATUS_SUCCESS;
 }
@@ -513,10 +634,12 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     UNICODE_STRING name = RTL_CONSTANT_STRING(FORTRESS_PORT_NAME);
     OBJECT_ATTRIBUTES attributes;
     UNREFERENCED_PARAMETER(RegistryPath);
+    FltInitializePushLock(&ConfigurationLock);
     FltInitializePushLock(&RuleLock);
     KeInitializeSpinLock(&TelemetryLock);
     status = FltRegisterFilter(Driver, &Registration, &Filter);
     if (!NT_SUCCESS(status)) {
+        FltDeletePushLock(&ConfigurationLock);
         FltDeletePushLock(&RuleLock);
         return status;
     }
@@ -549,6 +672,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
     if (!NT_SUCCESS(status)) {
         FltUnregisterFilter(Filter);
+        FltDeletePushLock(&ConfigurationLock);
         FltDeletePushLock(&RuleLock);
     }
     return status;

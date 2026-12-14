@@ -2,14 +2,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
 use fortress_core::DirectoryId;
 use fortress_ipc::KernelAuditStatus;
 #[cfg(windows)]
-use fortress_ipc::MinifilterSample;
+use fortress_ipc::{MinifilterRootSample, MinifilterSample, MinifilterScopeSet};
 #[cfg(windows)]
-use fortress_platform_windows::Reconcile;
+use fortress_platform_windows::{Reconcile, minifilter};
 
 use crate::settings::Settings;
 use crate::{Journal, Stop};
@@ -17,13 +19,26 @@ use crate::{Journal, Stop};
 pub struct KernelAudit {
     root: Option<PathBuf>,
     #[cfg(windows)]
-    reconcile: Option<Reconcile>,
+    scopes: Vec<WindowsScope>,
+    #[cfg(windows)]
+    scope_revision: AtomicU64,
     stop: Stop,
     live: Mutex<KernelAuditStatus>,
 }
 
+#[cfg(windows)]
+struct WindowsScope {
+    directory: DirectoryId,
+    root: PathBuf,
+    recursive: bool,
+    active: AtomicBool,
+    reconcile: Reconcile,
+}
+
 impl KernelAudit {
-    pub fn new(directory: Option<DirectoryId>, settings: &Settings) -> io::Result<Self> {
+    pub fn new(directories: Vec<DirectoryId>, settings: &Settings) -> io::Result<Self> {
+        let directory = (directories.len() == 1).then(|| directories[0]);
+        #[cfg(target_os = "linux")]
         let root = directory.and_then(|id| {
             settings
                 .directories
@@ -31,21 +46,68 @@ impl KernelAudit {
                 .find(|saved| saved.id == id && !saved.paused)
                 .map(|saved| PathBuf::from(&saved.options.path))
         });
-        let state = if directory.is_none() {
+        #[cfg(windows)]
+        let scopes = directories
+            .iter()
+            .filter_map(|id| settings.directories.iter().find(|saved| saved.id == *id))
+            .filter(|saved| saved.options.exclusions.is_empty())
+            .map(|saved| {
+                Ok(WindowsScope {
+                    directory: saved.id,
+                    root: PathBuf::from(&saved.options.path),
+                    recursive: saved.options.recursive,
+                    active: AtomicBool::new(!saved.paused),
+                    reconcile: Reconcile::new()?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        #[cfg(windows)]
+        let root = scopes.first().map(|scope| scope.root.clone());
+        #[cfg(windows)]
+        let skipped: Vec<_> = directories
+            .iter()
+            .copied()
+            .filter(|id| !scopes.iter().any(|scope| scope.directory == *id))
+            .collect();
+        #[cfg(windows)]
+        let minifilter_scope_set = (directories.len() > 1
+            || !skipped.is_empty()
+            || scopes.iter().any(|scope| !scope.recursive))
+        .then(|| {
+            Box::new(MinifilterScopeSet {
+                roots: Vec::new(),
+                skipped,
+            })
+        });
+        let state = if directories.is_empty() {
             "disabled"
         } else if root.is_some() {
             "pending"
         } else {
             "invalid_scope"
         };
+        #[cfg(windows)]
+        let state = if state == "pending"
+            && !scopes
+                .iter()
+                .any(|scope| scope.active.load(Ordering::SeqCst))
+        {
+            "stopped"
+        } else {
+            state
+        };
         Ok(Self {
             #[cfg(windows)]
-            reconcile: root.as_ref().map(|_| Reconcile::new()).transpose()?,
+            scopes,
+            #[cfg(windows)]
+            scope_revision: AtomicU64::new(0),
             root,
             stop: Stop::new()?,
             live: Mutex::new(KernelAuditStatus {
                 directory,
                 state: state.to_owned(),
+                #[cfg(windows)]
+                minifilter_scope_set,
                 ..KernelAuditStatus::default()
             }),
         })
@@ -55,6 +117,7 @@ impl KernelAudit {
         self.live.lock().expect("kernel audit state").clone()
     }
 
+    #[cfg(target_os = "linux")]
     pub fn cancel_scope(&self, directory: DirectoryId) {
         let mut state = self.live.lock().expect("kernel audit state");
         if state.directory == Some(directory) {
@@ -63,6 +126,47 @@ impl KernelAudit {
             state.minifilter_sample = None;
             drop(state);
             self.stop.signal();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn cancel_scope(&self, directory: DirectoryId) {
+        self.set_scope_active(directory, false);
+    }
+
+    #[cfg(windows)]
+    pub fn resume_scope(&self, directory: DirectoryId) {
+        self.set_scope_active(directory, true);
+    }
+
+    #[cfg(windows)]
+    fn set_scope_active(&self, directory: DirectoryId, active: bool) {
+        let mut state = self.live.lock().expect("kernel audit state");
+        if let Some(scope) = self
+            .scopes
+            .iter()
+            .find(|scope| scope.directory == directory)
+            && scope.active.swap(active, Ordering::SeqCst) != active
+        {
+            self.scope_revision.fetch_add(1, Ordering::SeqCst);
+            state.state = if self
+                .scopes
+                .iter()
+                .any(|scope| scope.active.load(Ordering::SeqCst))
+            {
+                "pending"
+            } else {
+                "stopped"
+            }
+            .to_owned();
+            state.opened = 0;
+            state.overflow = 0;
+            state.native_error = None;
+            state.minifilter_counts = None;
+            state.minifilter_sample = None;
+            if let Some(set) = &mut state.minifilter_scope_set {
+                set.roots.clear();
+            }
         }
     }
 
@@ -76,11 +180,10 @@ impl KernelAudit {
 
     #[cfg(windows)]
     pub fn reconciliation(&self, directory: DirectoryId) -> Option<Reconcile> {
-        let state = self.live.lock().expect("kernel audit state");
-        if state.directory == Some(directory) && state.state != "stopped" {
-            return self.reconcile.clone();
-        }
-        None
+        self.scopes
+            .iter()
+            .find(|scope| scope.directory == directory && scope.active.load(Ordering::SeqCst))
+            .map(|scope| scope.reconcile.clone())
     }
 
     pub fn run(&self, journal: &Journal) {
@@ -108,6 +211,9 @@ impl KernelAudit {
             state.overflow = 0;
             state.minifilter_counts = None;
             state.minifilter_sample = None;
+            if let Some(set) = &mut state.minifilter_scope_set {
+                set.roots.clear();
+            }
         }
     }
 
@@ -134,48 +240,77 @@ impl KernelAudit {
     }
 
     #[cfg(windows)]
-    fn observe(&self, root: &Path, journal: &Journal) -> io::Result<()> {
+    fn observe(&self, _root: &Path, journal: &Journal) -> io::Result<()> {
         let mut reconciliation = AuditReconciliation::default();
         while !self.stop.wait(Some(Duration::ZERO))? {
-            let delivery = match self.sample(root) {
-                Ok(Some((counts, sample))) => {
+            let revision = self.scope_revision.load(Ordering::SeqCst);
+            let scopes = self
+                .scopes
+                .iter()
+                .filter(|scope| scope.active.load(Ordering::SeqCst))
+                .collect::<Vec<_>>();
+            if scopes.is_empty() {
+                self.stop.wait(Some(Duration::from_secs(5)))?;
+                continue;
+            }
+            let delivery = match self.sample(&scopes, revision) {
+                Ok(Some(sample)) => {
                     let mut state = self.live.lock().expect("kernel audit state");
-                    if state.state == "stopped" {
-                        return Ok(());
+                    if self.scope_revision.load(Ordering::SeqCst) != revision {
+                        continue;
                     }
                     if state.state != "sampled" {
                         journal.write("INFO", "KERNEL_AUDIT_SAMPLED", state.directory, None);
                     }
                     state.state = "sampled".to_owned();
                     state.native_error = None;
-                    state.opened = counts[0];
+                    state.opened = sample.counts[0];
                     state.overflow = sample
+                        .details
                         .dropped
-                        .saturating_add(sample.evicted)
-                        .saturating_add(sample.reader_missed);
+                        .saturating_add(sample.details.evicted)
+                        .saturating_add(sample.details.reader_missed);
                     if state.overflow > 0 {
                         journal.write("WARN", "KERNEL_AUDIT_SAMPLE_GAP", state.directory, None);
                     }
-                    state.minifilter_counts = Some(counts);
-                    state.minifilter_sample = Some(sample);
+                    state.minifilter_counts = Some(sample.counts);
+                    state.minifilter_sample = Some(sample.details);
+                    if let Some(set) = &mut state.minifilter_scope_set {
+                        set.roots = scopes
+                            .iter()
+                            .zip(sample.roots)
+                            .map(|(scope, root)| MinifilterRootSample {
+                                directory: scope.directory,
+                                observed_operations: root.observed_operations,
+                                records_with_requestor: root.records_with_requestor,
+                                records_with_file_id: root.records_with_file_id,
+                            })
+                            .collect();
+                    }
                     Some(state.overflow > 0)
                 }
-                Ok(None) => return Ok(()),
+                Ok(None) => continue,
                 Err(error) => {
+                    if self.scope_revision.load(Ordering::SeqCst) != revision {
+                        continue;
+                    }
                     self.unavailable(&error, journal);
                     None
                 }
             };
-            if reconciliation.should_request(delivery, Instant::now())
-                && let Some(event) = &self.reconcile
-                && let Err(error) = event.request()
-            {
-                journal.write(
-                    "WARN",
-                    "KERNEL_AUDIT_RECONCILE_FAILED",
-                    self.status().directory,
-                    error.raw_os_error(),
-                );
+            if reconciliation.should_request(delivery, Instant::now()) {
+                for scope in &scopes {
+                    if scope.active.load(Ordering::SeqCst)
+                        && let Err(error) = scope.reconcile.request()
+                    {
+                        journal.write(
+                            "WARN",
+                            "KERNEL_AUDIT_RECONCILE_FAILED",
+                            Some(scope.directory),
+                            error.raw_os_error(),
+                        );
+                    }
+                }
             }
             if self.stop.wait(Some(Duration::from_secs(5)))? {
                 break;
@@ -185,15 +320,36 @@ impl KernelAudit {
     }
 
     #[cfg(windows)]
-    fn sample(&self, root: &Path) -> io::Result<Option<([u64; 6], MinifilterSample)>> {
+    fn sample(&self, scopes: &[&WindowsScope], revision: u64) -> io::Result<Option<ProbeSample>> {
         use std::io::Read;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg("--minifilter-audit-child")
-            .arg(root)
+        let mut command = Command::new(std::env::current_exe()?);
+        let legacy = scopes.len() == 1
+            && scopes[0].recursive
+            && self
+                .live
+                .lock()
+                .expect("kernel audit state")
+                .minifilter_scope_set
+                .is_none();
+        if legacy {
+            command.arg("--minifilter-audit-child").arg(&scopes[0].root);
+        } else {
+            command.arg("--minifilter-audit-scopes-child");
+            for scope in scopes {
+                command
+                    .arg(if scope.recursive {
+                        "recursive"
+                    } else {
+                        "direct"
+                    })
+                    .arg(&scope.root);
+            }
+        }
+        let mut child = command
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -204,7 +360,9 @@ impl KernelAudit {
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }
-            if self.stop.wait(Some(Duration::from_millis(50)))? {
+            if self.stop.wait(Some(Duration::from_millis(50)))?
+                || self.scope_revision.load(Ordering::SeqCst) != revision
+            {
                 return Ok(None);
             }
             if Instant::now() >= deadline {
@@ -226,14 +384,19 @@ impl KernelAudit {
             .stdout
             .take()
             .ok_or(io::ErrorKind::BrokenPipe)?
-            .take(1025)
+            .take(4097)
             .read_to_end(&mut reply)?;
-        if reply.len() > 1024 {
+        if reply.len() > 4096 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let result: ProbeResponse = serde_json::from_slice(&reply)?;
         match result {
-            ProbeResponse::Sample { counts, details } => Ok(Some((counts, details))),
+            ProbeResponse::Sample(sample)
+                if sample.roots.len() == if legacy { 0 } else { scopes.len() } =>
+            {
+                Ok(Some(sample))
+            }
+            ProbeResponse::Sample(_) => Err(io::ErrorKind::InvalidData.into()),
             ProbeResponse::Unavailable(Some(code)) => Err(io::Error::from_raw_os_error(code)),
             ProbeResponse::Unavailable(None) => {
                 Err(io::Error::other("minifilter protocol unavailable"))
@@ -290,17 +453,61 @@ fn audit_reconciliation_coalesces_overflow_and_reconnect() {
 #[cfg(windows)]
 #[derive(serde::Serialize, serde::Deserialize)]
 enum ProbeResponse {
-    Sample {
-        counts: [u64; 6],
-        details: MinifilterSample,
-    },
+    Sample(ProbeSample),
     Unavailable(Option<i32>),
 }
 
 #[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProbeSample {
+    counts: [u64; 6],
+    details: MinifilterSample,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    roots: Vec<RootProbeSample>,
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RootProbeSample {
+    observed_operations: [u64; 6],
+    records_with_requestor: u64,
+    records_with_file_id: u64,
+}
+
+#[cfg(windows)]
 pub fn child_sample(root: &Path) -> io::Result<()> {
-    let response = match fortress_platform_windows::minifilter::sample(root) {
-        Ok(sample) => ProbeResponse::Sample {
+    write_probe_result(minifilter::sample(root).map(|sample| (sample, Vec::new())))
+}
+
+#[cfg(windows)]
+pub fn child_sample_scopes(args: &[std::ffi::OsString]) -> io::Result<()> {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if pairs.is_empty() || pairs.len() > minifilter::MAX_SCOPES || !remainder.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let scopes = pairs
+        .iter()
+        .map(|[policy, path]| {
+            let recursive = match policy.to_str() {
+                Some("recursive") => true,
+                Some("direct") => false,
+                _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            };
+            Ok(minifilter::AuditScope {
+                path: Path::new(path),
+                recursive,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    write_probe_result(minifilter::sample_scopes(&scopes))
+}
+
+#[cfg(windows)]
+fn write_probe_result(
+    result: io::Result<(minifilter::AuditSample, Vec<minifilter::ScopeSample>)>,
+) -> io::Result<()> {
+    let response = match result {
+        Ok((sample, scopes)) => ProbeResponse::Sample(ProbeSample {
             counts: sample.completed,
             details: MinifilterSample {
                 observed_records: sample.observed_records,
@@ -310,7 +517,15 @@ pub fn child_sample(root: &Path) -> io::Result<()> {
                 evicted: sample.evicted,
                 reader_missed: sample.reader_missed,
             },
-        },
+            roots: scopes
+                .into_iter()
+                .map(|scope| RootProbeSample {
+                    observed_operations: scope.observed_operations,
+                    records_with_requestor: scope.records_with_requestor,
+                    records_with_file_id: scope.records_with_file_id,
+                })
+                .collect(),
+        }),
         Err(error) => ProbeResponse::Unavailable(error.raw_os_error()),
     };
     serde_json::to_writer(io::stdout().lock(), &response)?;

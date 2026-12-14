@@ -224,18 +224,21 @@ fn stage93_scm_audit_fixture() {
     let root = PathBuf::from(
         std::env::var_os("FORTRESS_TEST_SCM_AUDIT_ROOT").expect("dedicated SCM audit root"),
     );
-    let fixture_id = root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("scm-audit-"))
-        .and_then(|id| id.parse::<DirectoryId>().ok());
-    assert!(
-        root.is_absolute()
-            && root.is_dir()
-            && root.parent().and_then(Path::parent).is_none()
-            && fixture_id.is_some()
-            && volume_of(&root) != 'C'
-    );
+    let second = std::env::var_os("FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT").map(PathBuf::from);
+    for path in std::iter::once(&root).chain(second.iter()) {
+        let fixture_id = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("scm-audit-"))
+            .and_then(|id| id.parse::<DirectoryId>().ok());
+        assert!(
+            path.is_absolute()
+                && path.is_dir()
+                && path.parent().and_then(Path::parent).is_none()
+                && fixture_id.is_some()
+                && volume_of(path) != 'C'
+        );
+    }
     let mut client = Client::new(fortress_ipc::default_endpoint());
     let Payload::Admin(admin) = client
         .request(Command::Admin(AdminCommand::Status))
@@ -257,6 +260,12 @@ fn stage93_scm_audit_fixture() {
     client.set_session(session);
     let id = add(&client, &root, true, Vec::new());
     watching(&client, id);
+    let second_id = second.as_ref().map(|path| {
+        assert_ne!(path, &root);
+        let id = add(&client, path, false, Vec::new());
+        watching(&client, id);
+        id
+    });
     let Payload::ProtectionCapabilities(capabilities) =
         client.request(Command::ProtectionCapabilities).unwrap()
     else {
@@ -267,6 +276,9 @@ fn stage93_scm_audit_fixture() {
         .request(Command::Admin(AdminCommand::Logout))
         .unwrap();
     println!("STAGE93_SCM_AUDIT_ROOT={id}");
+    if let Some(id) = second_id {
+        println!("STAGE93_SCM_AUDIT_SECOND_ROOT={id}");
+    }
 }
 
 fn full_restore(watch_destination: bool) {

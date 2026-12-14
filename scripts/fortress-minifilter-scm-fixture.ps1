@@ -6,7 +6,8 @@ param(
     [string]$DriverSha256,
     [bool]$PeerProbe,
     [bool]$StressDelivery,
-    [bool]$RequireReconciliation
+    [bool]$RequireReconciliation,
+    [bool]$MultiScope
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,9 @@ if ($env:COMPUTERNAME -cne 'FORTRESS-WIN' -or $env:COMPUTERNAME -eq $HostCompute
 }
 if ($Workspace -notmatch '^C:\\FortressTest\\scm-audit-[0-9a-f]{32}\z' -or $TestVolume -notmatch '^[D-Z]:\z') {
     throw 'Unexpected fixture path.'
+}
+if ($MultiScope -and ($PeerProbe -or $StressDelivery -or !$ExpectedHashes.ContainsKey('fortress-service.exe'))) {
+    throw 'The root-set fixture requires its own release candidate.'
 }
 $volume = Get-Volume -DriveLetter $TestVolume[0]
 if ($volume.FileSystemLabel -cne 'FORTRESS-LAB' -or $volume.FileSystem -ne 'NTFS' -or $volume.DriveType -ne 'Fixed') {
@@ -149,6 +153,13 @@ Set-FixtureAcl $data '0x1301bf' $serviceSid
 $path = Join-Path "$TestVolume\" ('scm-audit-' + [guid]::NewGuid().ToString())
 $null = New-Item -ItemType Directory -Path $path
 Set-FixtureAcl $path 'FRFX' $serviceSid
+$secondPath = $null
+if ($MultiScope) {
+    $secondPath = Join-Path "$TestVolume\" ('scm-audit-' + [guid]::NewGuid().ToString())
+    $null = New-Item -ItemType Directory -Path $secondPath
+    Set-FixtureAcl $secondPath 'FRFX' $serviceSid
+    $belowSecond = (New-Item -ItemType Directory -Path (Join-Path $secondPath 'below-direct-root')).FullName
+}
 $fixtureBinary = if ($ExpectedHashes.ContainsKey('fortress-service.exe')) { Join-Path $Workspace 'fortress-service.exe' } else { $binary }
 $fixtureImage = '"{0}" --service --state-dir "{1}"' -f $fixtureBinary,$data
 $serviceTouched = $false
@@ -160,9 +171,13 @@ try {
     Start-Service -Name Fortress
 
     $env:FORTRESS_TEST_SCM_AUDIT_ROOT = $path
+    if ($MultiScope) { $env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT = $secondPath }
     $registrar = Join-Path $Workspace 'lifecycle.exe'
     try { $registration = Invoke-Registration $registrar }
-    finally { Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_ROOT -ErrorAction SilentlyContinue }
+    finally {
+        Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_ROOT -ErrorAction SilentlyContinue
+        if ($MultiScope) { Remove-Item Env:FORTRESS_TEST_SCM_AUDIT_SECOND_ROOT -ErrorAction SilentlyContinue }
+    }
     $scopeMatches = [regex]::Matches(($registration -join [Environment]::NewLine),'(?m)\bSTAGE93_SCM_AUDIT_ROOT=([0-9a-fA-F-]{36})\s*$')
     if ($scopeMatches.Count -ne 1) { throw 'The IPC fixture did not return one registered root.' }
     $scope = [guid]$scopeMatches[0].Groups[1].Value
@@ -171,13 +186,64 @@ try {
     if ($PeerProbe) { return }
 
     Stop-Service -Name Fortress
-    Set-ServiceImage "$fixtureImage --kernel-audit $scope"
+    $auditArguments = "--kernel-audit $scope"
+    if ($MultiScope) {
+        $matchesSecond = [regex]::Matches(($registration -join [Environment]::NewLine),'(?m)\bSTAGE93_SCM_AUDIT_SECOND_ROOT=([0-9a-fA-F-]{36})\s*$')
+        if ($matchesSecond.Count -ne 1) { throw 'The fixture did not register the second root.' }
+        $second = [guid]$matchesSecond[0].Groups[1].Value
+        if ($second -eq [guid]::Empty -or $second -eq $scope) { throw 'Invalid second root.' }
+        $auditArguments += " --kernel-audit $second"
+    }
+    Set-ServiceImage "$fixtureImage $auditArguments"
     $null = Invoke-Native 'fltmc.exe' @('load','FortressAudit')
     $loaded = $true
     $null = Invoke-Native 'fltmc.exe' @('attach','FortressAudit',$TestVolume)
     Start-Service -Name Fortress
 
     $cli = Join-Path $Workspace 'fortress-cli.exe'
+    if ($MultiScope) {
+        $sampleTimer = [Diagnostics.Stopwatch]::StartNew()
+        $sequence = 0
+        $positive = $null
+        do {
+            [IO.File]::WriteAllText((Join-Path $path ('first-{0:D3}.txt' -f $sequence)), 'first root fixture')
+            [IO.File]::WriteAllText((Join-Path $secondPath ('second-{0:D3}.txt' -f $sequence)), 'second root fixture')
+            $sequence++
+            if ($sequence % 5 -eq 0) {
+                $reading = Read-Cli @('--json','capabilities')
+                $samples = @($reading.data.kernel_audit.minifilter_scope_set.roots)
+                if ($reading.data.automatic_recovery -eq $false -and $reading.data.kernel_audit.state -eq 'sampled' -and
+                    @($samples | Where-Object { $_.records_with_file_id -gt 0 -and $_.records_with_requestor -gt 0 }).Count -eq 2 -and
+                    $scope.ToString() -in $samples.directory -and $second.ToString() -in $samples.directory) {
+                    $positive = $reading
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 105
+        } while ($sampleTimer.Elapsed.TotalSeconds -lt 25)
+        Save 'root-set-service.json' $positive
+        if (!$positive) { throw 'The running service did not observe both selected roots.' }
+        $firstWatcher = Read-Cli @('--json','directories','show',$scope.ToString())
+        $secondWatcher = Read-Cli @('--json','directories','show',$second.ToString())
+        Assert-Watching $firstWatcher
+        Assert-Watching $secondWatcher
+        $excludedTimer = [Diagnostics.Stopwatch]::StartNew()
+        $sequence = 0
+        do {
+            [IO.File]::WriteAllText((Join-Path $belowSecond ('excluded-{0:D3}.txt' -f $sequence)), 'below direct root')
+            $sequence++
+            Start-Sleep -Milliseconds 125
+        } while ($excludedTimer.Elapsed.TotalSeconds -lt 8)
+        $negative = Read-Cli @('--json','capabilities')
+        Save 'root-set-service-excluded.json' $negative
+        if ($negative.data.kernel_audit.state -ne 'sampled' -or
+            @($negative.data.kernel_audit.minifilter_scope_set.roots).Count -ne 2 -or
+            $negative.data.kernel_audit.minifilter_sample.observed_records -ne 0) {
+            throw 'A nonrecursive root admitted descendants in the isolated window.'
+        }
+        Save 'success.json' @{ Guest=$env:COMPUTERNAME; LocalService=$true; Scopes=@($scope.ToString(),$second.ToString()); WatchersActive=$true; ExcludedWrites=$sequence }
+        return
+    }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $count = 0
     $result = $null

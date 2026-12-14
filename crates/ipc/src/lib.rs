@@ -217,6 +217,24 @@ pub struct KernelAuditStatus {
     /// Details from the last bounded Windows sample. Absent in older replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minifilter_sample: Option<MinifilterSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minifilter_scope_set: Option<Box<MinifilterScopeSet>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MinifilterScopeSet {
+    /// Retained observations by root. Loss counters belong to the whole sample.
+    pub roots: Vec<MinifilterRootSample>,
+    /// Selected roots whose configuration does not allow native audit.
+    pub skipped: Vec<DirectoryId>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MinifilterRootSample {
+    pub directory: DirectoryId,
+    pub observed_operations: [u64; 6],
+    pub records_with_requestor: u64,
+    pub records_with_file_id: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

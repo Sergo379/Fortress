@@ -14,6 +14,7 @@ use crate::recovery::Directory;
 const PORT: &str = r"\FortressAuditV3";
 const VERSION: u32 = 3;
 const SCOPE_CHARS: usize = 512;
+pub const MAX_SCOPES: usize = 16;
 const COUNT: usize = 6;
 const RING_CAPACITY: u64 = 128;
 const BATCH_CAPACITY: usize = 16;
@@ -42,6 +43,21 @@ struct Scope {
     path_chars: u16,
     path: [u16; SCOPE_CHARS],
     reserved: u16,
+}
+
+#[repr(C)]
+struct ScopeRoot {
+    path_chars: u16,
+    flags: u16,
+    path: [u16; SCOPE_CHARS],
+}
+
+#[repr(C)]
+struct ScopeSet {
+    header: Header,
+    lifetime: u32,
+    count: u32,
+    roots: [ScopeRoot; MAX_SCOPES],
 }
 
 #[repr(C)]
@@ -93,7 +109,12 @@ struct Batch {
 }
 
 impl Batch {
-    fn validate(&self, request: &ReadRequest, minimum_sequence: u64) -> io::Result<&[Event]> {
+    fn validate(
+        &self,
+        request: &ReadRequest,
+        minimum_sequence: u64,
+        scopes: usize,
+    ) -> io::Result<&[Event]> {
         if self.version != VERSION
             || self.bytes as usize != size_of::<Self>()
             || self.reserved != 0
@@ -111,13 +132,7 @@ impl Batch {
         }
         let events = &self.events[..self.count as usize];
         for (index, event) in events.iter().enumerate() {
-            let valid_flags = match event.operation {
-                0 => matches!(event.flags, 0 | 2 | 4),
-                3 => matches!(event.flags, 0 | 1),
-                1 | 2 | 4 | 5 => event.flags == 0,
-                _ => false,
-            };
-            if !valid_flags
+            if !event.valid_scope_flags(scopes)
                 || event.sequence != first + index as u64
                 || (event.requestor_pid == 0) != (event.requestor_created_100ns == 0)
                 || (event.volume_serial == 0) != (event.file_id == [0; 16])
@@ -130,6 +145,39 @@ impl Batch {
     }
 }
 
+impl Event {
+    fn source(self) -> usize {
+        ((self.flags >> 8) & 0xff) as usize
+    }
+
+    fn destination(self) -> usize {
+        ((self.flags >> 16) & 0xff) as usize
+    }
+
+    fn valid_scope_flags(self, scopes: usize) -> bool {
+        if scopes == 0 {
+            return match self.operation {
+                0 => matches!(self.flags, 0 | 2 | 4),
+                3 => matches!(self.flags, 0 | 1),
+                1 | 2 | 4 | 5 => self.flags == 0,
+                _ => false,
+            };
+        }
+        let (source, destination) = (self.source(), self.destination());
+        if self.flags >> 24 != 0 || source > scopes || destination > scopes {
+            return false;
+        }
+        match (self.operation, self.flags & 0xff) {
+            (0, 0 | 2 | 4) | (1 | 2 | 4 | 5, 0) => source > 0 && destination == 0,
+            (3, 0) => source > 0 && source == destination,
+            (3, 1) => source > 0 && destination == 0,
+            (3, 8) => source == 0 && destination > 0,
+            (3, 16) => source > 0 && destination > 0 && source != destination,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct AuditSample {
     pub completed: [u64; COUNT],
@@ -139,6 +187,18 @@ pub struct AuditSample {
     pub dropped: u64,
     pub evicted: u64,
     pub reader_missed: u64,
+}
+
+pub struct AuditScope<'a> {
+    pub path: &'a Path,
+    pub recursive: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeSample {
+    pub observed_operations: [u64; COUNT],
+    pub records_with_requestor: u64,
+    pub records_with_file_id: u64,
 }
 
 fn result(status: i32) -> io::Result<()> {
@@ -208,7 +268,11 @@ fn read_batch(port: &OwnedHandle, request: &ReadRequest) -> io::Result<Batch> {
     Ok(response)
 }
 
-fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
+fn collect(
+    port: &OwnedHandle,
+    snapshot: Counters,
+    scopes: &mut [ScopeSample],
+) -> io::Result<AuditSample> {
     let mut sample = AuditSample {
         completed: snapshot.completed,
         observed_records: 0,
@@ -230,13 +294,24 @@ fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
             break;
         }
         let batch = read_batch(port, &request)?;
-        for event in batch.validate(&request, minimum_sequence)? {
+        for event in batch.validate(&request, minimum_sequence, scopes.len())? {
             if event.sequence > snapshot.last_sequence {
                 break;
             }
             sample.observed_records += 1;
             sample.records_with_requestor += u64::from(event.requestor_pid != 0);
             sample.records_with_file_id += u64::from(event.volume_serial != 0);
+            if !scopes.is_empty() {
+                let owner = if event.source() == 0 {
+                    event.destination()
+                } else {
+                    event.source()
+                };
+                let scope = &mut scopes[owner - 1];
+                scope.observed_operations[event.operation as usize] += 1;
+                scope.records_with_requestor += u64::from(event.requestor_pid != 0);
+                scope.records_with_file_id += u64::from(event.volume_serial != 0);
+            }
         }
         minimum_sequence = batch.last_sequence;
         request.after_sequence = (request.after_sequence + u64::from(batch.count))
@@ -246,14 +321,7 @@ fn collect(port: &OwnedHandle, snapshot: Counters) -> io::Result<AuditSample> {
     Ok(sample)
 }
 
-/// Fortress calls this synchronous operation in a deadline-bounded child process.
-pub fn sample(root: &Path) -> io::Result<AuditSample> {
-    crate::vault::ensure_local(root)?;
-    let directory = Directory::open(root)?;
-    let name = directory.nt_name()?;
-    if name.len() >= SCOPE_CHARS {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+fn connect() -> io::Result<OwnedHandle> {
     let port_name: Vec<_> = PORT.encode_utf16().chain([0]).collect();
     let hello = Header::new::<Header>(1);
     let mut port = null_mut();
@@ -272,22 +340,19 @@ pub fn sample(root: &Path) -> io::Result<AuditSample> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     // SAFETY: a successful connection transferred ownership of this port handle.
-    let port = unsafe { OwnedHandle::from_raw_handle(port) };
-    let mut scope = Scope {
-        header: Header::new::<Scope>(2),
-        lifetime: 3,
-        path_chars: name.len() as u16,
-        path: [0; SCOPE_CHARS],
-        reserved: 0,
-    };
-    scope.path[..name.len()].copy_from_slice(&name);
+    Ok(unsafe { OwnedHandle::from_raw_handle(port) })
+}
+
+fn sample_message<T>(request: &T, scopes: &mut [ScopeSample]) -> io::Result<AuditSample> {
+    let port = connect()?;
     let mut returned = 0;
-    // SAFETY: the entire C request, including explicit padding, is initialized and lives through the call.
+    // SAFETY: the callers supply initialized C wire structures without padding.
+    // Both the request and port remain live until the synchronous call returns.
     result(unsafe {
         FilterSendMessage(
             port.as_raw_handle(),
-            (&raw const scope).cast(),
-            scope.header.bytes,
+            (request as *const T).cast(),
+            size_of::<T>() as u32,
             null_mut(),
             0,
             &mut returned,
@@ -301,7 +366,54 @@ pub fn sample(root: &Path) -> io::Result<AuditSample> {
     if after.scope_valid != 1 {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    collect(&port, after)
+    collect(&port, after, scopes)
+}
+
+/// Fortress calls this synchronous operation in a deadline-bounded child process.
+pub fn sample(root: &Path) -> io::Result<AuditSample> {
+    crate::vault::ensure_local(root)?;
+    let directory = Directory::open(root)?;
+    let name = directory.nt_name()?;
+    let mut scope = Scope {
+        header: Header::new::<Scope>(2),
+        lifetime: 3,
+        path_chars: name.len() as u16,
+        path: [0; SCOPE_CHARS],
+        reserved: 0,
+    };
+    scope.path[..name.len()].copy_from_slice(&name);
+    sample_message(&scope, &mut [])
+}
+
+/// Pins the roots and their ancestors through the sample so a configured path
+/// cannot be replaced with a different directory during the window.
+pub fn sample_scopes(scopes: &[AuditScope<'_>]) -> io::Result<(AuditSample, Vec<ScopeSample>)> {
+    if scopes.is_empty() || scopes.len() > MAX_SCOPES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut request = ScopeSet {
+        header: Header::new::<ScopeSet>(6),
+        lifetime: 3,
+        count: scopes.len() as u32,
+        roots: std::array::from_fn(|_| ScopeRoot {
+            path_chars: 0,
+            flags: 0,
+            path: [0; SCOPE_CHARS],
+        }),
+    };
+    let mut pinned = Vec::with_capacity(scopes.len());
+    for (scope, root) in scopes.iter().zip(&mut request.roots) {
+        crate::vault::ensure_local(scope.path)?;
+        let directory = Directory::open(scope.path)?;
+        let name = directory.nt_name()?;
+        root.path_chars = name.len() as u16;
+        root.flags = u16::from(scope.recursive);
+        root.path[..name.len()].copy_from_slice(&name);
+        pinned.push(directory);
+    }
+    let mut samples = vec![ScopeSample::default(); scopes.len()];
+    let total = sample_message(&request, &mut samples)?;
+    Ok((total, samples))
 }
 
 #[cfg(test)]
@@ -312,6 +424,8 @@ mod tests {
     fn protocol_layout_matches_the_driver_header() {
         assert_eq!(size_of::<Header>(), 12);
         assert_eq!(size_of::<Scope>(), 1044);
+        assert_eq!(size_of::<ScopeRoot>(), 1028);
+        assert_eq!(size_of::<ScopeSet>(), 16468);
         assert_eq!(std::mem::offset_of!(Scope, path), 18);
         assert_eq!(size_of::<Counters>(), 96);
         assert_eq!(size_of::<ReadRequest>(), 32);
@@ -344,19 +458,39 @@ mod tests {
         for (index, event) in batch.events.iter_mut().enumerate() {
             event.sequence = 3 + index as u64;
         }
-        assert_eq!(batch.validate(&request, 129).unwrap().len(), BATCH_CAPACITY);
+        assert_eq!(
+            batch.validate(&request, 129, 0).unwrap().len(),
+            BATCH_CAPACITY
+        );
         batch.events[0].requestor_pid = 123;
-        assert!(batch.validate(&request, 129).is_err());
+        assert!(batch.validate(&request, 129, 0).is_err());
         batch.events[0].requestor_created_100ns = 1;
         batch.events[1].flags = 1;
-        assert!(batch.validate(&request, 129).is_err());
+        assert!(batch.validate(&request, 129, 0).is_err());
         batch.events[1].operation = 3;
-        assert!(batch.validate(&request, 131).is_err());
+        assert!(batch.validate(&request, 131, 0).is_err());
         batch.events[1].volume_serial = 7;
-        assert!(batch.validate(&request, 130).is_err());
+        assert!(batch.validate(&request, 130, 0).is_err());
         batch.events[1].file_id[0] = 1;
-        assert!(batch.validate(&request, 130).is_ok());
+        assert!(batch.validate(&request, 130, 0).is_ok());
         batch.events[1].sequence += 1;
-        assert!(batch.validate(&request, 130).is_err());
+        assert!(batch.validate(&request, 130, 0).is_err());
+    }
+
+    #[test]
+    fn root_set_tags_distinguish_rename_move_in_and_move_between() {
+        let flags =
+            |kind: u32, source: u32, destination: u32| kind | (source << 8) | (destination << 16);
+        let rename = |flags| Event {
+            operation: 3,
+            flags,
+            ..Event::default()
+        };
+        assert!(rename(flags(0, 1, 1)).valid_scope_flags(2));
+        assert!(rename(flags(8, 0, 2)).valid_scope_flags(2));
+        assert!(rename(flags(16, 1, 2)).valid_scope_flags(2));
+        assert!(!rename(flags(16, 2, 2)).valid_scope_flags(2));
+        assert!(!rename(flags(8, 0, 3)).valid_scope_flags(2));
+        assert!(!rename(flags(16, 1, 2)).valid_scope_flags(0));
     }
 }

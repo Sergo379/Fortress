@@ -9,6 +9,8 @@
 
 _Static_assert(sizeof(FORTRESS_HEADER) == 12, "header ABI");
 _Static_assert(sizeof(FORTRESS_SCOPE_MESSAGE) == 1044, "scope ABI");
+_Static_assert(sizeof(FORTRESS_SCOPE_ROOT) == 1028, "scope root ABI");
+_Static_assert(sizeof(FORTRESS_SCOPE_SET_MESSAGE) == 16468, "scope set ABI");
 _Static_assert(offsetof(FORTRESS_SCOPE_MESSAGE, Path) == 18, "scope path offset");
 _Static_assert(sizeof(FORTRESS_AUDIT_COUNTERS) == 96, "counters ABI");
 _Static_assert(sizeof(FORTRESS_READ_MESSAGE) == 32, "read ABI");
@@ -61,22 +63,25 @@ static BOOL PrintSystemIdentity(FILE *diagnostics)
     return TRUE;
 }
 
-static int VerifyPort(void)
+static HRESULT ConnectAuditPort(HANDLE *port)
 {
     FORTRESS_HEADER hello = {FORTRESS_WIRE_VERSION, FORTRESS_HELLO, sizeof(hello)};
+    return FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0, &hello, sizeof(hello), NULL, port);
+}
+
+static int VerifyPort(void)
+{
     FORTRESS_HEADER query = {FORTRESS_WIRE_VERSION, FORTRESS_COUNTERS, sizeof(query)};
     FORTRESS_AUDIT_COUNTERS counters = {0};
     HANDLE primary = NULL;
     HANDLE second = NULL;
     DWORD received = 0;
-    HRESULT admission = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
-        &hello, sizeof(hello), NULL, &primary);
+    HRESULT admission = ConnectAuditPort(&primary);
     if (FAILED(admission)) {
         wprintf(L"primary=0x%08lx\n", (ULONG)admission);
         return 1;
     }
-    HRESULT concurrent = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
-        &hello, sizeof(hello), NULL, &second);
+    HRESULT concurrent = ConnectAuditPort(&second);
     if (SUCCEEDED(concurrent)) {
         CloseHandle(second);
     }
@@ -88,8 +93,7 @@ static int VerifyPort(void)
         &counters, sizeof(counters), &received);
     CloseHandle(primary);
 
-    HRESULT reconnect = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0,
-        &hello, sizeof(hello), NULL, &second);
+    HRESULT reconnect = ConnectAuditPort(&second);
     HRESULT valid = E_FAIL;
     if (SUCCEEDED(reconnect)) {
         received = 0;
@@ -164,10 +168,66 @@ static HRESULT PrintSample(HANDLE port, const FORTRESS_AUDIT_COUNTERS *counters)
     return S_OK;
 }
 
+static int VerifyRootSet(wchar_t **paths, const wchar_t *reportPath)
+{
+    FILE *report = NULL;
+    HANDLE port = NULL;
+    static FORTRESS_SCOPE_SET_MESSAGE message;
+    FORTRESS_HEADER query = {FORTRESS_WIRE_VERSION, FORTRESS_COUNTERS, sizeof(query)};
+    FORTRESS_AUDIT_COUNTERS counters = {0};
+    DWORD received = 0;
+    ULONG index;
+    HRESULT status;
+    HRESULT duplicate;
+    if (_wfreopen_s(&report, reportPath, L"w", stdout) != 0 || report == NULL) {
+        return 2;
+    }
+    if (!PrintSystemIdentity(report)) {
+        return 2;
+    }
+    message.Header = (FORTRESS_HEADER){FORTRESS_WIRE_VERSION, FORTRESS_SCOPE_SET, sizeof(message)};
+    message.Count = 3;
+    message.LifetimeSeconds = 20;
+    for (index = 0; index < message.Count; ++index) {
+        const size_t length = wcslen(paths[index]);
+        if (length == 0 || length >= FORTRESS_SCOPE_CHARS) {
+            return 2;
+        }
+        message.Roots[index].PathChars = (USHORT)length;
+        message.Roots[index].Flags = index < 2 ? FORTRESS_SCOPE_RECURSIVE : 0;
+        memcpy(message.Roots[index].Path, paths[index], length * sizeof(WCHAR));
+    }
+    status = ConnectAuditPort(&port);
+    if (FAILED(status)) {
+        wprintf(L"root_set_connect=0x%08lx\n", (ULONG)status);
+        return 1;
+    }
+    status = FilterSendMessage(port, &message, sizeof(message), NULL, 0, &received);
+    wprintf(L"root_set=0x%08lx\n", (ULONG)status);
+    if (FAILED(status) || received != 0) {
+        CloseHandle(port);
+        return 1;
+    }
+    duplicate = FilterSendMessage(port, &message, sizeof(message), NULL, 0, &received);
+    wprintf(L"root_set_replay=0x%08lx\n", (ULONG)duplicate);
+    wprintf(L"Collecting three roots for 8 seconds\n");
+    fflush(stdout);
+    Sleep(8000);
+    status = FilterSendMessage(port, &query, sizeof(query), &counters, sizeof(counters), &received);
+    if (FAILED(status) || SUCCEEDED(duplicate) || received != sizeof(counters) ||
+        counters.Version != FORTRESS_WIRE_VERSION || counters.Bytes != sizeof(counters) ||
+        counters.AuditOnly != 1 || counters.ScopeValid != 1) {
+        CloseHandle(port);
+        return 1;
+    }
+    status = PrintSample(port, &counters);
+    CloseHandle(port);
+    return FAILED(status) ? 1 : 0;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     HANDLE port = NULL;
-    FORTRESS_HEADER hello = {FORTRESS_WIRE_VERSION, FORTRESS_HELLO, sizeof(hello)};
     FORTRESS_HEADER query = {FORTRESS_WIRE_VERSION, FORTRESS_COUNTERS, sizeof(query)};
     FORTRESS_AUDIT_COUNTERS counters = {0};
     FORTRESS_SCOPE_MESSAGE scope = {0};
@@ -188,6 +248,9 @@ int wmain(int argc, wchar_t **argv)
         }
         return PrintSystemIdentity(report) ? VerifyPort() : 2;
     }
+    if (argc == 6 && wcscmp(argv[1], L"--verify-root-set") == 0) {
+        return VerifyRootSet(&argv[2], argv[5]);
+    }
     if (argc == 4) {
         wchar_t *end;
         unsigned long window = wcstoul(argv[3], &end, 10);
@@ -200,7 +263,8 @@ int wmain(int argc, wchar_t **argv)
     if (argc < 2 || argc > 4 || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
         fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE [CAPTURE_SECONDS]]\n"
                          L"       FortressAuditProbe.exe --file-id PATH\n"
-                         L"       FortressAuditProbe.exe --verify-port REPORT_FILE\n");
+                         L"       FortressAuditProbe.exe --verify-port REPORT_FILE\n"
+                         L"       FortressAuditProbe.exe --verify-root-set ROOT_A ROOT_B NESTED_ROOT REPORT_FILE\n");
         return 2;
     }
     if (argc >= 3) {
@@ -214,7 +278,7 @@ int wmain(int argc, wchar_t **argv)
             return 2;
         }
     }
-    result = FilterConnectCommunicationPort(FORTRESS_PORT_NAME, 0, &hello, sizeof(hello), NULL, &port);
+    result = ConnectAuditPort(&port);
     if (FAILED(result)) {
         fwprintf(diagnostics, L"FilterConnectCommunicationPort HRESULT=0x%08lx\n", (ULONG)result);
         return 1;
