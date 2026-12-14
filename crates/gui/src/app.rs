@@ -3231,7 +3231,24 @@ mod windows_test {
                     "{}",
                     evidence.detail
                 );
-                assert!(evidence.detail.contains(app.prefs.state("corroborated")));
+                assert!(evidence.detail.contains(app.prefs.t(
+                    "Content damage was confirmed in a file sample.",
+                    "Повреждение содержимого подтверждено в образце файла.",
+                )));
+                let incomplete = evidence.detail.contains(app.prefs.t(
+                    "The incident evidence is incomplete. Automatic recovery is blocked.",
+                    "Данные об инциденте неполны. Автоматическое восстановление заблокировано.",
+                ));
+                let confidence = if incomplete {
+                    "insufficient"
+                } else {
+                    "corroborated"
+                };
+                assert!(
+                    evidence.detail.contains(app.prefs.state(confidence)),
+                    "{}",
+                    evidence.detail
+                );
                 assert!(evidence.detail.contains("Sample workspace"));
             }
         }

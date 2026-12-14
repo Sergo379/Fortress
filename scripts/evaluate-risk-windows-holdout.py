@@ -72,17 +72,21 @@ def build(root, checkout, target, role, test=False):
         event = json.loads(line)
         if (event.get("reason") == "compiler-artifact" and event["target"]["name"] == target_name
                 and event.get("executable") and event["profile"]["test"] == test):
-            matches.append(Path(event["executable"]))
+            matches.append(event)
     if len(matches) != 1:
         raise RuntimeError(f"{role}: expected one Cargo executable, found {matches}")
+    selected = matches[0]
+    if selected["fresh"] or not Path(selected["target"]["src_path"]).is_relative_to(checkout):
+        raise RuntimeError(f"{role}: Cargo did not compile the executable from the requested checkout")
+    executable = Path(selected["executable"])
     binary = root / f"{role}.exe"
-    shutil.copyfile(matches[0], binary)
-    return dict(artifact(binary), cargo_path=str(matches[0]), cargo_command=cmd, cargo_log=artifact(messages))
+    shutil.copyfile(executable, binary)
+    return dict(artifact(binary), cargo_path=str(executable), cargo_command=cmd, cargo_log=artifact(messages))
 
 
 def load_rows(log, expected):
-    rows = [json.loads(line[len(PREFIX):]) for line in log.read_text(encoding="utf-8").splitlines()
-            if line.startswith(PREFIX)]
+    rows = [json.loads(line.partition(PREFIX)[2]) for line in log.read_text(encoding="utf-8").splitlines()
+            if PREFIX in line]
     if [(row["case"], row["positive"]) for row in rows] != list(expected.items()):
         raise ValueError(f"Incomplete or different case order or labels in {log}")
     return rows
@@ -129,7 +133,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="1ec70b8")
     parser.add_argument("--candidate", required=True, help="Commit containing the frozen corpus")
-    parser.add_argument("--target-dir", default="target/release-validation")
+    parser.add_argument("--target-dir", default="target/stage912-holdout", help="Parent for fresh per-build Cargo targets")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Run on Windows with a local NTFS workspace.")
@@ -138,7 +142,7 @@ def main():
         parser.error("Commit tracked changes before running the holdout.")
     root = ROOT / ".fortress-test" / "stage912-holdout" / uuid.uuid4().hex
     root.mkdir(parents=True)
-    target = (ROOT / args.target_dir).resolve()
+    target = (ROOT / args.target_dir / root.name).resolve()
     print(root, flush=True)
     baseline, left = source(root, "baseline", args.baseline)
     candidate, right = source(root, "candidate", args.candidate)
@@ -147,12 +151,12 @@ def main():
         r'name: "([^"\n]+)",\s*positive: (true|false),', (candidate / CORPUS).read_text(encoding="utf-8"))}
     if set(expected.values()) != {True, False}:
         raise ValueError("The frozen holdout requires both classes.")
-    left["service"] = build(root, baseline, target, "baseline-service")
-    right["service"] = build(root, candidate, target, "candidate-service")
-    test = build(root, candidate, target, "lifecycle-test", test=True)
+    left["service"] = build(root, baseline, target / "baseline", "baseline-service")
+    right["service"] = build(root, candidate, target / "candidate", "candidate-service")
+    test = build(root, candidate, target / "candidate", "lifecycle-test", test=True)
     manifest = dict(baseline=left, candidate=right, test=test, expected=expected,
                     corpus=artifact(candidate / CORPUS), harness=artifact(candidate / HARNESS),
-                    runner=artifact(candidate / Path(__file__).relative_to(ROOT)), compact=artifact(compact),
+                    runner=artifact(Path(__file__).resolve()), compact=artifact(compact),
                     cargo=output("cargo", "--version", "--verbose"), rustc=output("rustc", "-Vv"),
                     workspace_head=output("git", "rev-parse", "HEAD"), tracked_status=worktree,
                     untracked_count=len(output("git", "ls-files", "--others", "--exclude-standard").splitlines()),
