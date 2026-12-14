@@ -175,6 +175,7 @@ int wmain(int argc, wchar_t **argv)
     HRESULT result;
     size_t length;
     unsigned index;
+    DWORD seconds = 30;
     FILE *diagnostics = stderr;
     if (argc == 3 && wcscmp(argv[1], L"--file-id") == 0) {
         return QueryFileToken(argv[2]);
@@ -187,13 +188,22 @@ int wmain(int argc, wchar_t **argv)
         }
         return PrintSystemIdentity(report) ? VerifyPort() : 2;
     }
-    if ((argc != 2 && argc != 3) || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
-        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE]\n"
+    if (argc == 4) {
+        wchar_t *end;
+        unsigned long window = wcstoul(argv[3], &end, 10);
+        if (argv[3][0] < L'0' || argv[3][0] > L'9' || *end != L'\0' || window < 1 || window > 30) {
+            fwprintf(stderr, L"Capture seconds must be in 1..30\n");
+            return 2;
+        }
+        seconds = (DWORD)window;
+    }
+    if (argc < 2 || argc > 4 || (length = wcslen(argv[1])) >= FORTRESS_SCOPE_CHARS) {
+        fwprintf(stderr, L"Usage: FortressAuditProbe.exe NORMALIZED_NT_DIRECTORY [REPORT_FILE [CAPTURE_SECONDS]]\n"
                          L"       FortressAuditProbe.exe --file-id PATH\n"
                          L"       FortressAuditProbe.exe --verify-port REPORT_FILE\n");
         return 2;
     }
-    if (argc == 3) {
+    if (argc >= 3) {
         FILE *report = NULL;
         if (_wfreopen_s(&report, argv[2], L"w", stdout) != 0 || report == NULL) {
             fwprintf(stderr, L"Could not open the audit report\n");
@@ -212,14 +222,14 @@ int wmain(int argc, wchar_t **argv)
     scope.Header.Version = FORTRESS_WIRE_VERSION;
     scope.Header.Command = FORTRESS_SCOPE;
     scope.Header.Bytes = sizeof(scope);
-    scope.LifetimeSeconds = 45;
+    scope.LifetimeSeconds = seconds + 15;
     scope.PathChars = (USHORT)length;
     memcpy(scope.Path, argv[1], length * sizeof(WCHAR));
     result = FilterSendMessage(port, &scope, sizeof(scope), NULL, 0, &received);
     if (SUCCEEDED(result)) {
-        wprintf(L"Collecting audit counts for 30 seconds\n");
+        wprintf(L"Collecting audit counts for %lu seconds\n", seconds);
         fflush(stdout);
-        Sleep(30000);
+        Sleep(seconds * 1000);
         result = FilterSendMessage(port, &query, sizeof(query), &counters, sizeof(counters), &received);
     }
     if (FAILED(result) || received != sizeof(counters) || counters.Bytes != sizeof(counters) ||
