@@ -8,12 +8,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $Compiler = (Get-Item -LiteralPath $Compiler).FullName
-$VcRuntime = Get-Item -LiteralPath $VcRuntime
-if ($VcRuntime.Name -ne 'vcruntime140.dll' -or
-    $VcRuntime.FullName -notmatch '\\VC\\Redist\\MSVC\\[^\\]+\\x64\\Microsoft\.VC\d+\.CRT\\vcruntime140\.dll$') {
+$runtimeFile = Get-Item -LiteralPath $VcRuntime
+if ($runtimeFile.Name -ne 'vcruntime140.dll' -or
+    $runtimeFile.FullName -notmatch '\\VC\\Redist\\MSVC\\[^\\]+\\x64\\Microsoft\.VC\d+\.CRT\\vcruntime140\.dll$') {
     throw 'Select vcruntime140.dll from the licensed Visual Studio x64 VC Redistributable directory.'
 }
-foreach ($signedPath in @($Compiler, $VcRuntime.FullName)) {
+foreach ($signedPath in @($Compiler, $runtimeFile.FullName)) {
     $signature = Get-AuthenticodeSignature -LiteralPath $signedPath
     $publisher = if ($signature.SignerCertificate) {
         $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
@@ -51,7 +51,7 @@ try {
         if ($bin.Count -ne 1) { throw "Cannot identify the exact Cargo executable for $entry." }
         Copy-Item -LiteralPath $bin[0].executable -Destination (Join-Path $payload "$entry.exe")
     }
-    Copy-Item -LiteralPath $VcRuntime.FullName -Destination $payload
+    Copy-Item -LiteralPath $runtimeFile.FullName -Destination $payload
     $notice = Join-Path $payload 'NOTICE.txt'
     @(
         "Fortress $version Windows x64"
@@ -80,7 +80,7 @@ try {
         package = $package
         compiler = (Get-FileHash -LiteralPath $Compiler)
         cargoLock = (Get-FileHash -LiteralPath 'Cargo.lock')
-        runtimeVersion = $VcRuntime.VersionInfo.FileVersion
+        runtimeVersion = $runtimeFile.VersionInfo.FileVersion
         payload = $files
     }
     $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $scratch 'manifest.json') -Encoding UTF8
