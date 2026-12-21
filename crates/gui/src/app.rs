@@ -2760,10 +2760,12 @@ impl App {
     }
 
     fn notify_journal(&mut self, rows: &[Value]) {
-        let Some(row) = rows
-            .iter()
-            .find(|row| row["level"] == "WARN" || row["level"] == "ERROR")
-        else {
+        let Some(row) = rows.iter().find(|row| {
+            row["level"] == "WARN"
+                || row["level"] == "ERROR"
+                || row["code"] == "AUTO_RECOVERY_COPY_READY"
+        }) else {
+            self.recent_journal.get_or_insert_with(String::new);
             return;
         };
         let code = text(row, "code");
@@ -3186,6 +3188,18 @@ mod windows_test {
                 assert!(detail.contains(app.prefs.signal("zero_fill")), "{detail}");
             }
             println!("STAGE951_GUI_DAMAGE_POLICY_RU_EN=passed");
+            app.prefs.notifications = true;
+            app.recent_journal = None;
+            app.notify_journal(&[]);
+            app.notify_journal(&[
+                serde_json::json!({"utc_ms":1,"level":"INFO","code":"AUTO_RECOVERY_COPY_READY"}),
+            ]);
+            assert!(
+                app.notice
+                    .contains(app.prefs.signal("AUTO_RECOVERY_COPY_READY"))
+            );
+            assert!(!app.error);
+            println!("STAGE951_GUI_COPY_NOTIFICATION=passed");
             click(&mut app, "manage-recovery-rule", "", 0);
             app.submit("accepted.txt", &point, 2).unwrap();
             for russian in [false, true] {
