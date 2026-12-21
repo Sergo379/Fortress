@@ -4,31 +4,29 @@
 
 ## Windows EXE
 
-В пользовательском сеансе запускается `fortress-gui.exe`. Для отдельной консольной службы укажите её адрес в `FORTRESS_ENDPOINT`. Настройки интерфейса хранятся в каталоге `Fortress UI` профиля пользователя. [Руководство](user-guide.md)
+Пакет устанавливает Release GUI, CLI и службу. DLL Visual C++ Runtime x64 загружается из каталога приложения. Windows предоставляет Universal CRT и WinCNG. Пакет работает офлайн и не включает Minifilter, WDK или инструменты разработки. Минимальная версия, заданная для установщика, — Windows 10.0.17763 x64. Фактически испытанные конфигурации приведены в матрице. [Развёртывание Visual C++](https://learn.microsoft.com/en-us/cpp/windows/choosing-a-deployment-method) · [Матрица](test-results/windows-final-acceptance.md)
 
-У всех трёх release-бинарников `dumpbin /dependents` обнаружил `VCRUNTIME140.dll` и системные DLL Windows, включая контракты Universal CRT. Служба дополнительно импортирует системную `Crypt32.dll` для DPAPI. У GUI используются системные компоненты окна и рендеринга, включая User32, GDI32, DirectWrite, DWM и COM. В прямых импортах отсутствуют отдельные DLL для SQLite, Zstandard, криптографических библиотек, Slint, Rust и Python. Полный перечень для поставки включает динамические загрузки и проверяется на чистой VM.
+### Воспроизводимая сборка
 
-1. Установочный EXE должен содержать проверенные release-бинарники службы, GUI и CLI для целевой архитектуры, уведомления о лицензиях и будущую конфигурацию службы. Установить приложение в Program Files, данные службы разместить в ProgramData с отдельными ACL.
-2. На этапе упаковки выбрать EXE-инструмент, поддерживающий обновление, транзакционный откат и удаление. Регистрировать службу через SCM только при установке, предусмотреть выделенную учётную запись, корректную остановку перед обновлением и сохранение резервных данных при удалении приложения.
-3. Включить поддерживаемый Visual C++ v14 Redistributable соответствующей архитектуры в установщик либо подтвердить допустимый способ поставки runtime. Проверить динамическую загрузку, установку, обновление, удаление и запуск без сети и инструментов разработки на чистой VM. Подписать бинарники и установщик с отметкой времени. [Microsoft Learn](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-
-Для системной службы интеграция включает `StartServiceCtrlDispatcherW`, регистрацию обработчика контроля и переходы `START_PENDING`, `RUNNING`, `STOP_PENDING`, `STOPPED`. GUI выполняется в пользовательском сеансе, служба ожидает остановку и отменяет I/O. Пробная регистрация Fortress в SCM перенесена на стенд с разрешёнными системными изменениями. [Входная точка службы](https://learn.microsoft.com/en-us/windows/desktop/Services/service-entry-point)
-
-В v0.2.0 скрипт копирует проверенный EXE в Program Files, задаёт учётную запись LocalService, ограничивает ACL данных, регистрирует запуск Auto и настраивает два перезапуска при сбое. Для проверки в повышенном PowerShell на выделенной Windows VM:
+Подготовьте Rust из `rust-toolchain.toml`, инструменты MSVC и кеш Cargo по `Cargo.lock`. Используйте подписанный `ISCC.exe` из Inno Setup 7.1.1. Официальный дистрибутив поддерживает распаковку компилятора с параметрами `/PORTABLE=1 /CURRENTUSER`. Для DLL укажите каталог Visual Studio Redist x64, доступный по условиям лицензии. [Inno Setup](https://jrsoftware.org/inno-setup/downloads/verify) · [Переносимый режим](https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm) · [Правила поставки DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)
 
 ~~~powershell
-cargo build --release --locked -p fortress-service -p fortress-cli
-pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Install -BinaryPath target/release/fortress-service.exe
-pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Start
-target/release/fortress-cli.exe status
-pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Restart
-pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Stop
-pwsh -NoProfile -File scripts/fortress-service-windows.ps1 -Action Remove
+Set-Location C:\MyWorkP\Fortress
+$compiler = 'C:\Tools\Inno\ISCC.exe'
+$runtime = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\14.53.36930\x64\Microsoft.VC145.CRT\vcruntime140.dll'
+.\scripts\build-windows-installer.ps1 -Compiler $compiler -VcRuntime $runtime -Commit HEAD
 ~~~
 
-Проверьте запуск при перезагрузке, остановку и восстановление после аварийного завершения, независимость от сеанса и разграничение IPC для обычного и повышенного токена. Перед добавлением тестового каталога выдайте SID службы право чтения этого каталога. Remove удаляет регистрацию службы, сохраняя данные. [Параметры восстановления SCM](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actions_flag)
+Сценарий проверяет подписи компилятора и CRT, выбирает бинарники по JSON Cargo и создаёт `Fortress-0.9.0-windows-x64-setup.exe`, `manifest.json` и `installer.sha256.json` в новом каталоге `.fortress-test/stage96/package-*`. Итоговый SHA-256 относится к конкретной сборке. У выпуска нет доверенной Authenticode-подписи. Сверьте SHA-256 перед запуском и соблюдайте действующие правила Windows и организации.
 
-Развёртывание с динамическим CRT может использовать официальный v14 Redistributable в составе будущего установщика. Отдельная сборка MSVC с `-C target-feature=+crt-static` может исключить импорт VCRUNTIME140.dll. Для этого варианта предстоит проверить единообразие CRT у нативных зависимостей, лицензионные условия, размер бинарников и запуск на чистой VM. Пакеты v0.2.0 собираются с текущей динамической схемой. [Варианты линковки Rust](https://doc.rust-lang.org/reference/linkage.html#static-and-dynamic-c-runtimes)
+### Установка и обслуживание
+
+Служба `Fortress` регистрируется в SCM с автоматическим запуском, учётной записью LocalService и собственным SID. Каталог `%ProgramFiles%\Fortress\versions` содержит отдельный комплект для каждой контрольной суммы пакета. Служба получает право прохода через `%ProgramData%\Fortress` и право изменения внутри `state`. Права на пользовательские корни выдаются отдельно и точечно. При конфликте пути, владельца или ACL установщик остановится. [Учётная запись LocalService](https://learn.microsoft.com/en-us/windows/win32/services/localservice-account)
+
+Переустановка использует существующее состояние и ключи. Для совместимого обновления установщик добавляет новый комплект, останавливает службу перед сменой пути SCM, запускает её и запрашивает статус через IPC. При ошибке запуска он пытается восстановить предыдущую регистрацию и работу службы. Старые комплекты учитываются журналом Inno. Регистрацию со сторонним ImagePath установщик оставляет оператору. При удалении сначала снимается регистрация службы. Состояние, хранилище, ключи и настройки интерфейса в профиле остаются на диске.
+
+Ярлык «Fortress» появляется в меню «Пуск». Опция «Открывать Fortress при входе» добавляет общий ярлык автозагрузки. По умолчанию опция выключена. Закрытие GUI завершает сеанс клиента, служба продолжает работу. Для обслуживания используйте `Get-Service Fortress`, `Start-Service Fortress` и `Stop-Service Fortress` в повышенном Windows PowerShell. Для защищённых настроек откройте GUI от имени администратора Windows и войдите по паролю Fortress. [Руководство](user-guide.md) · [Проверка SCM](../scripts/check-windows-installation.ps1)
+
 
 ## Windows Minifilter
 

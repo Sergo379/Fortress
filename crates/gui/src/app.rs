@@ -57,6 +57,7 @@ enum Dialog {
     Severity,
     Preferences,
     Setup,
+    About,
     Management(management::Prompt),
 }
 
@@ -426,6 +427,7 @@ impl App {
     ) -> Result<(), ReplyError> {
         match code {
             "page" => self.go(index),
+            "about" => self.open(Dialog::About),
             "management" => {
                 if self.session.active() {
                     self.go(ADMINISTRATION);
@@ -920,6 +922,7 @@ impl App {
                 self.save()?;
             }
             Dialog::Setup => return self.setup_next(index),
+            Dialog::About => self.close_dialog(),
         }
         self.close_dialog();
         if self.management.enter_after_login && self.session.active() {
@@ -2543,6 +2546,16 @@ impl App {
         } else {
             p.t("Unknown for file changes", "Инициатор изменения неизвестен")
         };
+        let automatic_recovery = if self.caps["automatic_recovery"] == true {
+            p.t("Policy active", "Политика действует")
+        } else if text(&self.caps, "platform") == "windows"
+            && self.caps["vault_available"] == true
+            && self.caps["administrative_auth_available"] == true
+        {
+            p.t("No active policy", "Действующих политик нет")
+        } else {
+            p.t("Unavailable", "Недоступно")
+        };
         screen.detail = format!(
             "Fortress {} · IPC {}\n\n{}\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}\n{} {}",
             fortress_ipc::PRODUCT_VERSION,
@@ -2562,7 +2575,7 @@ impl App {
                 p.t("Unavailable", "Недоступна")
             },
             p.t("Automatic recovery", "Автоматическое восстановление"),
-            enabled(&self.caps, "automatic_recovery", p),
+            automatic_recovery,
             p.t("Vault", "Хранилище"),
             enabled(&self.caps, "vault_available", p),
             p.t("Attribution", "Атрибуция"),
@@ -2581,6 +2594,7 @@ impl App {
                 false,
             ),
             action("setup", p.t("Setup guide", "Мастер настройки"), false),
+            action("about", p.t("About Fortress", "О программе"), false),
         ];
         Ok(())
     }
@@ -2811,6 +2825,13 @@ impl App {
         };
         match dialog {
             Dialog::Management(prompt) => return self.management_modal(prompt),
+            Dialog::About => {
+                view.kind = "about".into();
+                view.title = tr("About Fortress", "О программе Fortress");
+                view.body = format!("Fortress {}", fortress_ipc::PRODUCT_VERSION).into();
+                view.cancel = tr("Close", "Закрыть");
+                view.submit = "".into();
+            }
             Dialog::Login | Dialog::Enroll => {
                 let enroll = dialog == Dialog::Enroll;
                 view.kind = if enroll { "enroll" } else { "password" }.into();

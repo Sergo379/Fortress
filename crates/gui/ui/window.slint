@@ -1,4 +1,4 @@
-import { CheckBox, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { AboutSlint, CheckBox, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { Design, ActionButton, StatusMark } from "design.slint";
 export { Design }
 
@@ -151,7 +151,7 @@ export component FortressWindow inherits Window {
                 ActionButton {
                     nav: true; compact: root.narrow; dense: root.short-window; show-icon: true;
                     icon: @image-url("icons/lock.svg");
-                    label: root.screen.signed-in ? Design.tr("Lock session", "Завершить сеанс") : Design.tr("Admin sign-in", "Вход в режим админа");
+                    label: root.screen.signed-in ? Design.tr("Lock session", "Завершить сеанс") : Design.tr("Admin sign-in", "Администратор");
                     clicked => { root.action("admin", "", 0); }
                 }
                 if !root.narrow: Rectangle { height: 1px; background: #364967; }
@@ -366,6 +366,7 @@ export component FortressWindow inherits Window {
                         x: 0px; y: 0px; width: max(0px, body.width - 12px); spacing: 12px;
                         Text { text: root.modal.title; color: Design.ink; font-size: 22px; font-weight: 720; wrap: word-wrap; }
                         if root.modal.body != "": Text { text: root.modal.body; color: Design.muted; wrap: word-wrap; }
+                        if root.modal.kind == "about": AboutSlint { preferred-height: 96px; }
                         if root.notice-error && root.notice != "": Text { text: root.notice; color: Design.danger; wrap: word-wrap; }
                         if root.modal.field != "": HorizontalLayout {
                             spacing: 7px;

@@ -189,9 +189,23 @@ impl Preferences {
                 "Update the service and app together to use the same IPC version.",
                 "Обновите службу и приложение до одной версии IPC.",
             ),
-            "ACCESS_DENIED" | "ADMIN_PEER_UNVERIFIED" | "RECOVERY_ACCESS_DENIED" => (
+            #[cfg(windows)]
+            "ACCESS_DENIED" => (
+                "Open Fortress with Run as administrator to use management actions.",
+                "Для управления откройте Fortress через «Запуск от имени администратора».",
+            ),
+            #[cfg(not(windows))]
+            "ACCESS_DENIED" => (
                 "This action requires an authorized system account.",
                 "Для этого действия нужна уполномоченная учётная запись ОС.",
+            ),
+            "ADMIN_PEER_UNVERIFIED" => (
+                "This action requires an authorized system account.",
+                "Для этого действия нужна уполномоченная учётная запись ОС.",
+            ),
+            "RECOVERY_ACCESS_DENIED" => (
+                "Check access to the selected location for the service and the signed-in user.",
+                "Проверьте доступ службы и вошедшего пользователя к выбранному каталогу.",
             ),
             "ADMIN_SESSION_INVALID" | "ADMIN_SESSION_REQUIRED" => (
                 "Sign in as an administrator to continue.",
