@@ -226,6 +226,26 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                     }
                     match command {
                         Command::Recovery(command) => {
+                            #[cfg(windows)]
+                            let capture = match &command {
+                                fortress_ipc::RecoveryCommand::SetPolicy {
+                                    directory,
+                                    expected_revision,
+                                    mode,
+                                } => {
+                                    let file = match mode {
+                                        fortress_ipc::RecoveryMode::RecoverDamagedCopy {
+                                            file,
+                                            ..
+                                        } => Some(file.clone()),
+                                        _ => None,
+                                    };
+                                    expected_revision
+                                        .checked_add(1)
+                                        .map(|revision| (*directory, revision, file))
+                                }
+                                _ => None,
+                            };
                             let scope = match &command {
                                 fortress_ipc::RecoveryCommand::SetPolicy { directory, .. } => {
                                     Some(*directory)
@@ -236,6 +256,12 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                                 .as_ref()
                                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
                                 .recovery_command(command, peer.service_account, root);
+                            #[cfg(windows)]
+                            if result.is_ok()
+                                && let Some((directory, revision, file)) = capture
+                            {
+                                risk.signals.recovery_policy(directory, revision, file);
+                            }
                             if let Some(id) = scope {
                                 journal.write(
                                     if result.is_ok() { "INFO" } else { "WARN" },

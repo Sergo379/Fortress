@@ -1,5 +1,5 @@
 mod analysis;
-mod content;
+pub(crate) mod content;
 mod model;
 mod policy;
 pub(crate) mod repository;
@@ -70,6 +70,8 @@ impl Feed {
 }
 
 struct Input {
+    #[cfg(windows)]
+    damage_targets: HashMap<DirectoryId, (i64, Option<String>)>,
     directories: Vec<SavedDirectory>,
     stats: HashMap<DirectoryId, Feed>,
     events: VecDeque<(DirectoryId, InputEvent)>,
@@ -85,7 +87,7 @@ struct InputEvent {
     invalidates: Option<u64>,
     missing_path: bool,
     #[cfg(windows)]
-    removal: Option<crate::backup::recovery::automatic::Removal>,
+    recovery_change: Option<crate::backup::recovery::automatic::Change>,
 }
 
 pub struct Signals {
@@ -101,6 +103,8 @@ impl Signals {
             epoch: Instant::now(),
             hashing: RandomState::new(),
             input: Mutex::new(Input {
+                #[cfg(windows)]
+                damage_targets: HashMap::new(),
                 directories: directories.to_vec(),
                 stats: directories
                     .iter()
@@ -122,6 +126,10 @@ impl Signals {
 
     pub fn configure(&self, directories: &[SavedDirectory]) {
         let mut input = self.input.lock().expect("risk input");
+        #[cfg(windows)]
+        input
+            .damage_targets
+            .retain(|id, _| directories.iter().any(|root| root.id == *id));
         input
             .stats
             .retain(|id, _| directories.iter().any(|item| item.id == *id));
@@ -136,6 +144,24 @@ impl Signals {
         input.refresh = true;
         input.changed = true;
         self.wake.notify_one();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recovery_policy(
+        &self,
+        directory: DirectoryId,
+        revision: i64,
+        file: Option<String>,
+    ) {
+        let mut input = self.input.lock().expect("risk input");
+        if input.stats.contains_key(&directory)
+            && input
+                .damage_targets
+                .get(&directory)
+                .is_none_or(|target| target.0 < revision)
+        {
+            input.damage_targets.insert(directory, (revision, file));
+        }
     }
 
     pub(crate) fn refresh(&self) {
@@ -261,6 +287,19 @@ impl Signals {
         } else {
             event.change.operation()
         };
+        #[cfg(windows)]
+        let damage_revision =
+            input
+                .damage_targets
+                .get(&event.directory_id)
+                .and_then(|(revision, file)| {
+                    (operation == FileOperation::Modify
+                        && file
+                            .as_deref()
+                            .zip(path.to_str())
+                            .is_some_and(|(file, path)| file.eq_ignore_ascii_case(path)))
+                    .then_some(*revision)
+                });
         let sample = event.object == ObjectKind::File
             && matches!(operation, FileOperation::Modify | FileOperation::Rename);
         let tick = self.tick();
@@ -302,17 +341,20 @@ impl Signals {
             event.directory_id,
             InputEvent {
                 #[cfg(windows)]
-                removal: (event.source == fortress_core::EventSource::WindowsDirectoryChanges
-                    && operation == FileOperation::Remove
+                recovery_change: (event.source
+                    == fortress_core::EventSource::WindowsDirectoryChanges
+                    && (operation == FileOperation::Remove || damage_revision.is_some())
                     && event.object == ObjectKind::File
                     && event.previous_file_size.is_some()
                     && !publishing)
                     .then(|| {
                         path.to_str().filter(|name| name.len() <= 120).map(|name| {
-                            crate::backup::recovery::automatic::Removal {
+                            crate::backup::recovery::automatic::Change {
                                 path: name.into(),
                                 version: event.version,
                                 utc,
+                                removed: operation == FileOperation::Remove,
+                                revision: damage_revision,
                             }
                         })
                     })
@@ -383,13 +425,13 @@ struct View {
     incomplete_until: u64,
     reviewed_event: Option<u64>,
     #[cfg(windows)]
-    removal: Option<PendingRemoval>,
+    recovery_change: Option<PendingRecoveryChange>,
 }
 
 #[cfg(windows)]
-struct PendingRemoval {
+struct PendingRecoveryChange {
     observed: u64,
-    removal: crate::backup::recovery::automatic::Removal,
+    change: crate::backup::recovery::automatic::Change,
     conflicted: bool,
 }
 
@@ -413,7 +455,7 @@ impl View {
             incomplete_until: 0,
             reviewed_event: None,
             #[cfg(windows)]
-            removal: None,
+            recovery_change: None,
         }
     }
 
@@ -422,12 +464,21 @@ impl View {
         self.latest = Some(event.tick);
         #[cfg(windows)]
         {
-            if let Some(pending) = &mut self.removal {
-                pending.conflicted = true;
-            } else if let Some(removal) = input.removal {
-                self.removal = Some(PendingRemoval {
+            if let Some(pending) = &mut self.recovery_change {
+                if let Some(change) = input.recovery_change
+                    && !change.removed
+                    && !pending.change.removed
+                    && pending.change.path.eq_ignore_ascii_case(&change.path)
+                {
+                    pending.observed = event.tick;
+                    pending.change = change;
+                } else {
+                    pending.conflicted = true;
+                }
+            } else if let Some(change) = input.recovery_change {
+                self.recovery_change = Some(PendingRecoveryChange {
                     observed: event.tick,
-                    removal,
+                    change,
                     conflicted: false,
                 });
             }
@@ -775,9 +826,12 @@ impl Risk {
                     &root.policy,
                 );
                 #[cfg(windows)]
-                if let Some(pending) = &root.removal
+                if let Some(pending) = &root.recovery_change
                     && tick.saturating_sub(pending.observed) >= 1_500
-                    && let Some(pending) = root.removal.take()
+                    && (pending.change.removed
+                        || !decision.content_analysis_pending
+                        || tick.saturating_sub(pending.observed) >= 5_000)
+                    && let Some(pending) = root.recovery_change.take()
                     && let Some((backup, conn)) = backup.zip(conn)
                 {
                     let complete = !root.saved.paused
@@ -785,11 +839,11 @@ impl Risk {
                         && !decision.content_analysis_pending
                         && !pending.conflicted
                         && stats.population.is_some()
-                        && score.windows[1].removes == 1;
+                        && score.windows[1].removes == u64::from(pending.change.removed);
                     match backup.submit_automatic(
                         conn,
                         *id,
-                        pending.removal,
+                        pending.change,
                         self.signals.clone(),
                         stats.recovery_observation(),
                         complete,

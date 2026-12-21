@@ -57,7 +57,7 @@ def main():
     status = output("git", "status", "--porcelain=v1", "--untracked-files=no")
     if status or output("git", "rev-parse", "HEAD") != commit:
         raise SystemExit("Check out the requested commit with a clean tracked tree.")
-    folder = ROOT / ".fortress-test" / "stage95" / uuid.uuid4().hex
+    folder = ROOT / ".fortress-test" / "stage951" / uuid.uuid4().hex
     folder.mkdir(parents=True)
     print(folder, flush=True)
     binaries = {
@@ -69,8 +69,8 @@ def main():
     manifest = dict(commit=commit, tree=output("git", "rev-parse", "HEAD^{tree}"), tracked_status=status,
                     cargo_lock=artifact(ROOT / "Cargo.lock"), rustc=output("rustc", "-Vv"), executables=binaries,
                     fixture=artifact(ROOT / "crates/service/tests/lifecycle.rs"),
-                    expected={"lifecycle": "Both native fixtures pass with real restoration and unchanged targets on denial",
-                              "gui-test": "RU/EN policy flow and SHA-256 manual recovery pass"})
+                    expected={"lifecycle": "Missing file restoration and verified damage copies pass SHA-256, originals and conflicting targets are preserved",
+                              "gui-test": "Missing and damaged recovery policies in RU/EN and SHA-256 manual recovery pass"})
     write_new(folder / "manifest.json", manifest)
     scratch = folder / "tmp"
     scratch.mkdir()

@@ -73,6 +73,19 @@ pub enum RecoveryMode {
         file: String,
         snapshot: SnapshotId,
     },
+    RecoverDamagedCopy {
+        file: String,
+        snapshot: SnapshotId,
+        condition: DamageCondition,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DamageCondition {
+    ZeroFill,
+    SevereTruncation,
+    StructureMismatch,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

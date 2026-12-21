@@ -3179,6 +3179,14 @@ mod windows_test {
             app.submit("", "", 1).unwrap();
             app.management.select_group(4);
             click(&mut app, "manage-recovery-rule", "", 0);
+            app.submit("accepted.txt", &point, 3).unwrap();
+            for russian in [false, true] {
+                app.prefs.russian = russian;
+                let detail = app.present().screen.detail;
+                assert!(detail.contains(app.prefs.signal("zero_fill")), "{detail}");
+            }
+            println!("STAGE951_GUI_DAMAGE_POLICY_RU_EN=passed");
+            click(&mut app, "manage-recovery-rule", "", 0);
             app.submit("accepted.txt", &point, 2).unwrap();
             for russian in [false, true] {
                 app.prefs.russian = russian;

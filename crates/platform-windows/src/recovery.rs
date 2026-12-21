@@ -145,6 +145,18 @@ impl Directory {
         )
     }
 
+    /// Keep a read handle that excludes ordinary write and delete opens until it is dropped.
+    pub fn stable_existing(&self, name: &OsStr) -> io::Result<File> {
+        self.open_at(
+            name,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            false,
+        )
+    }
+
     pub fn temporary(&self, name: &OsStr) -> io::Result<File> {
         self.open_at(
             name,

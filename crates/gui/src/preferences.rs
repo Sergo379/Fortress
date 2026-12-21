@@ -368,6 +368,31 @@ impl Preferences {
             "AUTO_RECOVERY_COMPLETED" => {
                 ("File restored and verified", "Файл восстановлен и проверен")
             }
+            "zero_fill" => (
+                "Copy after complete zero fill",
+                "Копия при полном обнулении",
+            ),
+            "severe_truncation" => ("Copy after severe truncation", "Копия при сильном усечении"),
+            "structure_mismatch" => (
+                "Copy after verified structural damage",
+                "Копия при подтверждённом повреждении структуры",
+            ),
+            "AUTO_RECOVERY_COPY_READY" => (
+                "Verified copy is ready. Review replacement",
+                "Проверенная копия готова. Рассмотрите замену",
+            ),
+            "AUTO_RECOVERY_NO_DAMAGE" => (
+                "The selected damage condition was not confirmed",
+                "Условие повреждения не подтвердилось",
+            ),
+            "AUTO_RECOVERY_SOURCE_BUSY" => (
+                "Another process holds the file. Review recovery after it is closed.",
+                "Файл занят другим процессом. Рассмотрите восстановление после его закрытия.",
+            ),
+            "AUTO_RECOVERY_REFERENCE_UNSUITABLE" => (
+                "The selected version is unsuitable for this condition",
+                "Выбранная версия не подходит для этого условия",
+            ),
             "RECOVERY_CONFLICT_CHANGED" => (
                 "The destination changed. Review it before restoring.",
                 "Назначение изменилось. Проверьте его перед восстановлением.",

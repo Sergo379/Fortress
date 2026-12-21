@@ -1,11 +1,13 @@
-//! One explicitly enrolled Windows file per directory. The only automatic action is
-//! publishing a pinned version to an absent name, using no-replace rename.
+//! A pinned version is published to an absent name, using no-replace rename.
+//! For verified damage the destination is a separate sibling copy.
 use super::*;
 use fortress_core::{DirectoryId, FileVersion};
-use fortress_ipc::{ConflictPolicy, RecoveryMode, RestoreSource};
+use fortress_ipc::{ConflictPolicy, DamageCondition, RecoveryMode, RestoreSource};
+use std::io::Read;
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES: i64 = 4096;
+const MAX_DAMAGE_BYTES: u64 = 8192;
 
 struct Publication {
     directory: DirectoryId,
@@ -74,18 +76,85 @@ fn publish_owned(
     result
 }
 
-pub(crate) struct Removal {
+pub(crate) struct Change {
     pub path: Box<str>,
     pub version: Option<FileVersion>,
     pub utc: i64,
+    pub removed: bool,
+    pub revision: Option<i64>,
 }
 
 pub(super) struct Task {
     directory: DirectoryId,
     revision: i64,
-    removal: Removal,
+    change: Change,
     signals: Arc<crate::risk::Signals>,
     observation: crate::risk::RecoveryObservation,
+}
+
+struct CheckedOriginal {
+    file: String,
+    handle: File,
+    mark: Mark,
+}
+
+fn selection(mode: &RecoveryMode) -> Option<(&str, SnapshotId, Option<DamageCondition>)> {
+    match mode {
+        RecoveryMode::RestoreMissing { file, snapshot } => Some((file, *snapshot, None)),
+        RecoveryMode::RecoverDamagedCopy {
+            file,
+            snapshot,
+            condition,
+        } => Some((file, *snapshot, Some(*condition))),
+        _ => None,
+    }
+}
+
+fn snapshot_object(
+    conn: &Connection,
+    snapshot: SnapshotId,
+    file: &str,
+) -> io::Result<(Object, String)> {
+    let (object, identity): (String, String) = conn
+        .query_row(
+            "SELECT v.object_id,t.identity FROM snapshots s
+        JOIN snapshot_entries e ON e.snapshot_id=s.id JOIN file_versions v ON v.id=e.version_id
+        JOIN tracked_files t ON t.id=v.tracked_id WHERE s.id=?1 AND e.path=?2
+        AND s.state='completed' AND s.integrity!='damaged' AND s.risk_suspect=0",
+            params![snapshot.to_string(), file],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or(io::ErrorKind::NotFound)?;
+    Ok((available(conn, &object)?, identity))
+}
+
+fn damage_verified(
+    condition: DamageCondition,
+    file: &str,
+    reference: &[u8],
+    current: &[u8],
+) -> bool {
+    if reference == current || reference.iter().filter(|&&byte| byte != 0).take(16).count() < 16 {
+        return false;
+    }
+    match condition {
+        DamageCondition::ZeroFill => {
+            current.len() == reference.len() && current.iter().all(|&byte| byte == 0)
+        }
+        DamageCondition::SevereTruncation => {
+            reference.len() >= 64
+                && current.len() <= reference.len() / 4
+                && reference.starts_with(current)
+        }
+        DamageCondition::StructureMismatch => {
+            let format = crate::risk::content::format(Path::new(file));
+            matches!(format, "pdf" | "png" | "jpeg" | "zip")
+                && crate::risk::content::analyze(format, current, true, Some(reference)).feature_bp
+                    == Some(10_000)
+        }
+    }
 }
 
 struct Policy {
@@ -198,6 +267,18 @@ pub(crate) fn denied(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, Denial(reason))
 }
 
+fn stable_source(directory: &Directory, name: &str) -> io::Result<File> {
+    directory
+        .stable_existing(OsStr::new(name))
+        .map_err(|error| {
+            if fortress_platform_windows::vault::source_busy(&error) {
+                denied("AUTO_RECOVERY_SOURCE_BUSY")
+            } else {
+                error
+            }
+        })
+}
+
 #[derive(Debug)]
 struct Denial(&'static str);
 
@@ -224,7 +305,7 @@ impl Backup {
     pub(crate) fn automatic_armed(&self) -> bool {
         self.db.lock().expect("backup query lock").query_row(
             "SELECT EXISTS(SELECT 1 FROM automatic_recovery_policies p JOIN directories d ON d.id=p.directory
-            WHERE p.result='AUTO_RECOVERY_ARMED' AND p.session=?1 AND d.active=1)",
+            WHERE p.claimed=0 AND p.session=?1 AND d.active=1)",
             [self.automatic_session()], |row|row.get(0)).unwrap_or(false)
     }
 
@@ -240,7 +321,9 @@ impl Backup {
         let policy = policy(&conn, directory)?;
         let result = if policy.session.as_deref() != Some(&self.automatic_session()) {
             match policy.result.as_str() {
-                "AUTO_RECOVERY_ARMED" => "AUTO_RECOVERY_SESSION_EXPIRED",
+                "AUTO_RECOVERY_ARMED" | "AUTO_RECOVERY_NO_DAMAGE" => {
+                    "AUTO_RECOVERY_SESSION_EXPIRED"
+                }
                 "AUTO_RECOVERY_PENDING" | "AUTO_RECOVERY_RUNNING" => "AUTO_RECOVERY_INTERRUPTED",
                 other => other,
             }
@@ -282,7 +365,8 @@ impl Backup {
         let result = match &mode {
             RecoveryMode::Observe => "AUTO_RECOVERY_OBSERVE",
             RecoveryMode::Confirm => "AUTO_RECOVERY_MANUAL_CONFIRMATION",
-            RecoveryMode::RestoreMissing { file, snapshot } => {
+            RecoveryMode::RestoreMissing { file, snapshot }
+            | RecoveryMode::RecoverDamagedCopy { file, snapshot, .. } => {
                 if !safe_name(file)
                     || registered.paused
                     || !registered.options.exclusions.is_empty()
@@ -292,7 +376,8 @@ impl Backup {
                 let base = destination(&roots, directory, state, &self.store.root)?;
                 fortress_platform_windows::vault::ensure_local(&base)?;
                 let root = Directory::open(&base)?;
-                let mut live = root.existing(OsStr::new(file))?;
+                let condition = selection(&mode).and_then(|(_, _, condition)| condition);
+                let mut live = stable_source(&root, file)?;
                 let before = mark(&live)?;
                 let version = fortress_platform_windows::vault::watch_version(
                     &before.identity,
@@ -305,15 +390,14 @@ impl Backup {
                 {
                     return Err(denied("AUTO_RECOVERY_WRONG_SCOPE"));
                 }
-                let entry: (String, String) = conn.query_row("SELECT v.object_id,t.identity FROM snapshots s
-                    JOIN snapshot_entries e ON e.snapshot_id=s.id JOIN file_versions v ON v.id=e.version_id
-                    JOIN tracked_files t ON t.id=v.tracked_id WHERE s.id=?1 AND e.path=?2
-                    AND s.state='completed' AND s.integrity!='damaged' AND s.risk_suspect=0",
-                    params![id,file], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(sql)?
-                    .ok_or(io::ErrorKind::NotFound)?;
-                let object = available(&conn, &entry.0)?;
-                if entry.1 != before.identity
-                    || object.length > MAX_FILE_BYTES
+                let (object, saved_identity) = snapshot_object(&conn, *snapshot, file)?;
+                let limit = if condition.is_some() {
+                    MAX_DAMAGE_BYTES
+                } else {
+                    MAX_FILE_BYTES
+                };
+                if saved_identity != before.identity
+                    || object.length > limit
                     || before.length != object.length
                 {
                     return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
@@ -321,6 +405,24 @@ impl Backup {
                 let gate = Gate::new(Stop::new()?, 0);
                 self.store.verify(&object, &gate)?;
                 objects::verify_restored(&mut live, &object, &gate)?;
+                if let Some(condition) = condition {
+                    live.rewind()?;
+                    let mut reference = zeroize::Zeroizing::new(Vec::new());
+                    (&mut live)
+                        .take(MAX_DAMAGE_BYTES + 1)
+                        .read_to_end(&mut reference)?;
+                    let format = crate::risk::content::format(Path::new(file));
+                    if reference.iter().filter(|&&byte| byte != 0).take(16).count() < 16
+                        || (condition == DamageCondition::SevereTruncation && reference.len() < 64)
+                        || (condition == DamageCondition::StructureMismatch
+                            && (!matches!(format, "pdf" | "png" | "jpeg" | "zip")
+                                || crate::risk::content::analyze(format, &reference, true, None)
+                                    .feature_bp
+                                    != Some(0)))
+                    {
+                        return Err(denied("AUTO_RECOVERY_REFERENCE_UNSUITABLE"));
+                    }
+                }
                 if mark(&live)? != before {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
@@ -349,23 +451,25 @@ impl Backup {
         &self,
         conn: &Connection,
         directory: DirectoryId,
-        removal: Removal,
+        change: Change,
         signals: Arc<crate::risk::Signals>,
         observation: crate::risk::RecoveryObservation,
         complete: bool,
     ) -> io::Result<Option<&'static str>> {
         let current = policy(conn, directory)?;
-        let RecoveryMode::RestoreMissing { file, .. } = &current.mode else {
+        let Some((file, _, condition)) = selection(&current.mode) else {
             return Ok(None);
         };
         if current.claimed
             || current.session.as_deref() != Some(&self.automatic_session())
-            || !file.eq_ignore_ascii_case(&removal.path)
-            || removal.utc <= current.armed_utc
+            || !file.eq_ignore_ascii_case(&change.path)
+            || change.utc <= current.armed_utc
+            || change.removed != condition.is_none()
+            || (!change.removed && change.revision != Some(current.revision))
         {
             return Ok(None);
         }
-        let identity_matches = removal
+        let identity_matches = change
             .version
             .is_some_and(|version| current.object.as_deref() == Some(&identity(version)));
         let mut work = self.recovery.locked.lock().expect("recovery wake lock");
@@ -390,7 +494,7 @@ impl Backup {
             work.automatic = Some(Task {
                 directory,
                 revision: current.revision,
-                removal,
+                change,
                 signals,
                 observation,
             });
@@ -404,16 +508,17 @@ impl Backup {
         conn: &mut Connection,
         task: &Task,
         state: &Path,
-    ) -> io::Result<(Job, Item, i64)> {
+        stop: &Stop,
+    ) -> io::Result<(Job, Item, Option<CheckedOriginal>)> {
         let policy = policy(conn, task.directory)?;
-        let RecoveryMode::RestoreMissing { file, snapshot } = policy.mode else {
+        let Some((file, snapshot, condition)) = selection(&policy.mode) else {
             return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
         };
         if policy.revision != task.revision
             || !policy.claimed
             || policy.result != "AUTO_RECOVERY_PENDING"
             || policy.session.as_deref() != Some(&self.automatic_session())
-            || !file.eq_ignore_ascii_case(&task.removal.path)
+            || !file.eq_ignore_ascii_case(&task.change.path)
         {
             return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
         }
@@ -433,22 +538,63 @@ impl Backup {
         }
         let base = destination(&roots, task.directory, state, &self.store.root)?;
         let root = Directory::open(&base)?;
-        if policy.root.as_deref() != Some(&root.identity()?)
-            || existing(&root, OsStr::new(&file))?.is_some()
-        {
+        if policy.root.as_deref() != Some(&root.identity()?) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         if !healthy_snapshot(conn, &snapshot.to_string())? {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let original = if let Some(condition) = condition {
+            let mut handle = stable_source(&root, file)?;
+            let before = mark(&handle)?;
+            let observed =
+                fortress_platform_windows::vault::watch_version(&before.identity, before.changed);
+            if observed.is_none()
+                || observed != task.change.version
+                || before.length > MAX_DAMAGE_BYTES
+            {
+                return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
+            }
+            let (object, saved_identity) = snapshot_object(conn, snapshot, file)?;
+            if saved_identity != before.identity || object.length > MAX_DAMAGE_BYTES {
+                return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
+            }
+            let mut reference = zeroize::Zeroizing::new(Vec::new());
+            let mut current = zeroize::Zeroizing::new(Vec::new());
+            self.store
+                .restore(&object, &mut *reference, &Gate::new(stop.clone(), 0))?;
+            (&mut handle)
+                .take(MAX_DAMAGE_BYTES + 1)
+                .read_to_end(&mut current)?;
+            if current.len() as u64 != before.length || mark(&handle)? != before {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if !damage_verified(condition, file, &reference, &current) {
+                return Err(denied("AUTO_RECOVERY_NO_DAMAGE"));
+            }
+            Some(CheckedOriginal {
+                file: file.to_owned(),
+                handle,
+                mark: before,
+            })
+        } else {
+            if existing(&root, OsStr::new(file))?.is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            None
+        };
         let request = RestoreRequest {
             source: RestoreSource::Snapshot {
                 id: snapshot,
-                paths: vec![file.clone()],
+                paths: vec![file.to_owned()],
             },
             destination: Some(task.directory),
             subdirectory: None,
-            policy: ConflictPolicy::FailOnConflict,
+            policy: if original.is_some() {
+                ConflictPolicy::PreserveBoth
+            } else {
+                ConflictPolicy::FailOnConflict
+            },
             bytes_per_second: None,
         };
         let id = planner::plan(conn, &self.store, &roots, state, request, None)?;
@@ -465,7 +611,7 @@ impl Backup {
         }
         if item.expected.is_some()
             || item.state != "planned"
-            || item.destination != file
+            || (original.is_some() == item.destination.eq_ignore_ascii_case(file))
             || planner::next_item(conn, &id, item.index)?.is_some()
             || job.base_identity != root.identity()?
         {
@@ -475,11 +621,16 @@ impl Backup {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(sql)?;
-        tx.execute(
-            "UPDATE recovery_jobs SET state='preparing' WHERE id=?1 AND state='planned'",
-            [&id],
-        )
-        .map_err(sql)?;
+        if tx
+            .execute(
+                "UPDATE recovery_jobs SET state='preparing' WHERE id=?1 AND state='planned'",
+                [&id],
+            )
+            .map_err(sql)?
+            != 1
+        {
+            return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
+        }
         let changed = tx
             .execute(
                 "UPDATE automatic_recovery_policies SET job=?3,result='AUTO_RECOVERY_RUNNING'
@@ -491,7 +642,7 @@ impl Backup {
             return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
         }
         tx.commit().map_err(sql)?;
-        Ok((job, item, policy.revision))
+        Ok((job, item, original))
     }
 
     pub(super) fn run_automatic(
@@ -504,7 +655,8 @@ impl Backup {
     ) {
         let result = (|| {
             let mut planning = db::open(&self.store.root, false)?;
-            let (job, item, revision) = self.prepare_automatic(&mut planning, &task, state)?;
+            let (job, item, original) =
+                self.prepare_automatic(&mut planning, &task, state, stop)?;
             let gate = Gate::new(stop.clone(), job.rate);
             let applied = execute_with_publication(
                 conn,
@@ -531,13 +683,13 @@ impl Backup {
                     )
                     .map_err(sql)?;
                     let current = policy(&policy_lock, task.directory)?;
-                    if current.revision != revision
+                    if current.revision != task.revision
                         || current.result != "AUTO_RECOVERY_RUNNING"
                         || current.job.as_deref() != Some(&job.id)
                     {
                         return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
                     }
-                    let RecoveryMode::RestoreMissing { snapshot, .. } = current.mode else {
+                    let Some((_, snapshot, _)) = selection(&current.mode) else {
                         return Err(denied("AUTO_RECOVERY_POLICY_CHANGED"));
                     };
                     if !healthy_snapshot(&policy_lock, &snapshot.to_string())? {
@@ -556,6 +708,14 @@ impl Backup {
                     gate.check()?;
                     task.signals
                         .with_recovery_observation(task.directory, task.observation, || {
+                            if let Some(original) = &original {
+                                let named = stable_source(parent, &original.file)?;
+                                if mark(&named)? != original.mark
+                                    || mark(&original.handle)? != original.mark
+                                {
+                                    return Err(io::ErrorKind::AlreadyExists.into());
+                                }
+                            }
                             publish_owned(task.directory, parent, temp, leaf, staged)
                         })
                 },
@@ -577,10 +737,16 @@ impl Backup {
             } else {
                 finish(conn, &job.id, None, None)?;
             }
-            applied
+            applied.map(|()| {
+                if original.is_some() {
+                    "AUTO_RECOVERY_COPY_READY"
+                } else {
+                    "AUTO_RECOVERY_COMPLETED"
+                }
+            })
         })();
         let code = match &result {
-            Ok(()) => "AUTO_RECOVERY_COMPLETED",
+            Ok(code) => code,
             Err(error) => error
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<Denial>())
@@ -588,7 +754,7 @@ impl Backup {
                 .unwrap_or(error_code(error)),
         };
         if let Err(error) = conn.execute(
-            "UPDATE automatic_recovery_policies SET result=?2 WHERE directory=?1
+            "UPDATE automatic_recovery_policies SET result=?2,claimed=CASE WHEN ?2='AUTO_RECOVERY_NO_DAMAGE' THEN 0 ELSE claimed END WHERE directory=?1
             AND revision=?3 AND result IN ('AUTO_RECOVERY_PENDING','AUTO_RECOVERY_RUNNING')",
             params![task.directory.to_string(), code, task.revision],
         ) {
@@ -600,7 +766,11 @@ impl Backup {
             );
         }
         journal.write(
-            if result.is_ok() { "INFO" } else { "WARN" },
+            if result.is_ok() || code == "AUTO_RECOVERY_NO_DAMAGE" {
+                "INFO"
+            } else {
+                "WARN"
+            },
             code,
             Some(task.directory),
             result.err().and_then(|error| error.raw_os_error()),

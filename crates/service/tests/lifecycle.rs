@@ -27,6 +27,265 @@ struct Fixture {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "writes and verifies isolated Windows recovery copies"]
+fn stage95_native_damaged_copy_preserves_the_original() {
+    use fortress_ipc::{
+        BackupCommand, ConflictPolicy, DamageCondition, Page, RecoveryCommand, RecoveryMode,
+        RestoreRequest, RestoreSource, RiskCommand,
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new();
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fortress-service")));
+    let service = fixture.start_binary(&binary, true, &[]);
+    let client = fixture.administrator();
+    let good = b"%PDF-1.7\nFortress synthetic reference bytes for a bounded test.\nSecond synthetic line ending in EOF.\n";
+    let backup = |command| {
+        let Payload::Backup(value) = client.request(command).unwrap() else {
+            panic!("missing backup payload")
+        };
+        value
+    };
+    for (name, condition) in [
+        ("zero", DamageCondition::ZeroFill),
+        ("structure", DamageCondition::StructureMismatch),
+        ("truncation", DamageCondition::SevereTruncation),
+        ("locked", DamageCondition::ZeroFill),
+        ("replacement", DamageCondition::ZeroFill),
+    ] {
+        let dir = fixture.root.join(name);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("reference.pdf");
+        fs::write(&path, good).unwrap();
+        let root = add(&client, &dir, true, Vec::new());
+        watching(&client, root);
+        let snapshot: fortress_core::SnapshotId = until(Duration::from_secs(15), || {
+            backup(Command::Backup(BackupCommand::Snapshots {
+                directory: Some(root),
+                after: None,
+                limit: 8,
+            }))["items"]
+                .as_array()?
+                .iter()
+                .find(|row| row["state"] == "completed" && row["files"] == 1)?["id"]
+                .as_str()?
+                .parse()
+                .ok()
+        });
+        let set = |revision, mode| {
+            backup(Command::Recovery(RecoveryCommand::SetPolicy {
+                directory: root,
+                expected_revision: revision,
+                mode,
+            }))
+        };
+        let query = || {
+            backup(Command::Recovery(RecoveryCommand::Policy {
+                directory: root,
+            }))
+        };
+        let observed = || {
+            let Payload::Risk(status) = client
+                .request(Command::Risk(RiskCommand::Directory { id: root }))
+                .unwrap()
+            else {
+                panic!("missing risk status")
+            };
+            status["telemetry"]["accepted"].as_u64().unwrap_or(0)
+        };
+        let outcome = || {
+            until(Duration::from_secs(18), || {
+                let value = query();
+                (!matches!(
+                    value["result"].as_str(),
+                    Some("AUTO_RECOVERY_ARMED" | "AUTO_RECOVERY_PENDING" | "AUTO_RECOVERY_RUNNING")
+                ))
+                .then_some(value)
+            })
+        };
+        set(
+            0,
+            RecoveryMode::RecoverDamagedCopy {
+                file: "reference.pdf".into(),
+                snapshot,
+                condition,
+            },
+        );
+        thread::sleep(Duration::from_millis(60));
+        if name == "zero" {
+            let mut edited = good.to_vec();
+            edited[20] = b'X';
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&edited)
+                .unwrap();
+            let result = outcome();
+            println!("STAGE951_ORDINARY={result}");
+            assert_eq!(result["result"], "AUTO_RECOVERY_NO_DAMAGE");
+            assert_eq!(fs::read(&path).unwrap(), edited);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        let mut damaged = match condition {
+            DamageCondition::ZeroFill => vec![0; good.len()],
+            DamageCondition::SevereTruncation => good[..10].to_vec(),
+            DamageCondition::StructureMismatch => {
+                let mut bytes = good.to_vec();
+                bytes[..5].copy_from_slice(b"BAD!!");
+                bytes
+            }
+        };
+        match name {
+            "truncation" => OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(10)
+                .unwrap(),
+            "replacement" => {
+                let before = observed();
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(&damaged)
+                    .unwrap();
+                until(Duration::from_secs(5), || {
+                    (observed() > before).then_some(())
+                });
+                fs::rename(&path, dir.join("previous-object.pdf")).unwrap();
+                damaged = b"concurrent legitimate file".to_vec();
+                fs::write(&path, &damaged).unwrap();
+            }
+            _ => {
+                let before = observed();
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(&damaged)
+                    .unwrap();
+                if name == "locked" {
+                    until(Duration::from_secs(5), || {
+                        (observed() > before).then_some(())
+                    });
+                    let locked = OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&path)
+                        .unwrap();
+                    let result = outcome();
+                    println!("STAGE951_LOCKED={result}");
+                    assert_eq!(result["job"], serde_json::Value::Null);
+                    drop(locked);
+                    assert_eq!(fs::read(&path).unwrap(), damaged);
+                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                    continue;
+                }
+            }
+        }
+        let result = if name == "zero" {
+            until(Duration::from_secs(18), || {
+                let value = query();
+                (!matches!(
+                    value["result"].as_str(),
+                    Some(
+                        "AUTO_RECOVERY_ARMED"
+                            | "AUTO_RECOVERY_NO_DAMAGE"
+                            | "AUTO_RECOVERY_PENDING"
+                            | "AUTO_RECOVERY_RUNNING"
+                    )
+                ))
+                .then_some(value)
+            })
+        } else {
+            outcome()
+        };
+        println!("STAGE951_CASE {name} {result}");
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        if name == "replacement" {
+            assert_ne!(result["result"], "AUTO_RECOVERY_COPY_READY");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+            continue;
+        }
+        assert_eq!(result["result"], "AUTO_RECOVERY_COPY_READY", "{result}");
+        let destination = result["job"]["entries"]["items"][0]["target_path"]
+            .as_str()
+            .unwrap();
+        assert_ne!(destination, "reference.pdf");
+        let copy = fs::read(dir.join(destination)).unwrap();
+        let digest = Sha256::digest(&copy);
+        assert_eq!(digest, Sha256::digest(good));
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        println!("STAGE951_SHA256 {name} {hex}");
+
+        if name == "zero" {
+            for bytes in [good.as_slice(), damaged.as_slice()] {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(bytes)
+                    .unwrap();
+            }
+            thread::sleep(Duration::from_millis(1800));
+            assert_eq!(query()["job"]["job"]["id"], result["job"]["job"]["id"]);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+            let execute = |source, policy, subdirectory| {
+                let planned = backup(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+                    source,
+                    destination: Some(root),
+                    subdirectory,
+                    policy,
+                    bytes_per_second: None,
+                })));
+                let job = planned["job"]["id"].as_str().unwrap().parse().unwrap();
+                client
+                    .request(Command::Recovery(RecoveryCommand::Start { plan: job }))
+                    .unwrap();
+                until(Duration::from_secs(12), || {
+                    let status = backup(Command::Recovery(RecoveryCommand::Status {
+                        job,
+                        page: Page::default(),
+                    }));
+                    (status["job"]["state"] == "completed").then_some(status)
+                });
+                job
+            };
+            let restored = execute(
+                RestoreSource::Snapshot {
+                    id: snapshot,
+                    paths: vec!["reference.pdf".into()],
+                },
+                ConflictPolicy::Overwrite,
+                None,
+            );
+            assert_eq!(Sha256::digest(fs::read(&path).unwrap()), digest);
+            execute(
+                RestoreSource::Original {
+                    job: restored,
+                    item: 0,
+                },
+                ConflictPolicy::FailOnConflict,
+                Some("saved-original".into()),
+            );
+            assert_eq!(
+                fs::read(dir.join("saved-original/reference.pdf")).unwrap(),
+                damaged
+            );
+            println!("STAGE951_MANUAL_PRESERVED=true");
+        }
+    }
+    service.stop();
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "runs real automatic file publication on an isolated local NTFS fixture"]
 fn stage95_native_missing_file_policy_is_one_shot() {
     use fortress_ipc::{BackupCommand, Page, RecoveryCommand, RecoveryMode};

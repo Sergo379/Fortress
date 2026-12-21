@@ -124,6 +124,22 @@ impl App {
                     rule["revision"].as_i64().ok_or_else(invalid)?;
                 Prompt::AutomaticRecovery
             }
+            "manage-review-recovery" => {
+                let directory = self.management.scope.ok_or_else(invalid)?;
+                let rule = self
+                    .session
+                    .data(Command::Recovery(RecoveryCommand::Policy { directory }))?;
+                if rule["result"] != "AUTO_RECOVERY_COPY_READY" {
+                    return Err(invalid());
+                }
+                let mode = &rule["policy"];
+                let file = mode["file"].as_str().ok_or_else(invalid)?;
+                let point = text(mode, "snapshot").parse().map_err(|_| invalid())?;
+                let mut draft = Draft::snapshot(point, [file.to_owned()].into());
+                draft.target = Some(directory);
+                self.begin_restore(draft);
+                return Ok(());
+            }
             "manage-import" => Prompt::Import,
             "manage-export" => Prompt::Export,
             "manage-idle" => Prompt::Idle,
@@ -282,6 +298,15 @@ impl App {
                     2 => fortress_ipc::RecoveryMode::RestoreMissing {
                         file: first.trim().to_owned(),
                         snapshot: second.trim().parse().map_err(|_| invalid())?,
+                    },
+                    3..=5 => fortress_ipc::RecoveryMode::RecoverDamagedCopy {
+                        file: first.trim().to_owned(),
+                        snapshot: second.trim().parse().map_err(|_| invalid())?,
+                        condition: [
+                            fortress_ipc::DamageCondition::ZeroFill,
+                            fortress_ipc::DamageCondition::SevereTruncation,
+                            fortress_ipc::DamageCondition::StructureMismatch,
+                        ][(index - 3) as usize],
                     },
                     _ => return Err(invalid()),
                 };
@@ -459,8 +484,8 @@ impl App {
                     "Политика восстановления каталога",
                 );
                 modal.body = t(
-                    "Automatic mode permits one restoration of the selected missing file from the selected snapshot. Fill the two fields for automatic mode.",
-                    "Автоматический режим разрешает один раз восстановить выбранный отсутствующий файл из указанной точки. Для автоматического режима заполните оба поля.",
+                    "Select a file and snapshot for one automatic action. After damage, Fortress creates a separate copy for review.",
+                    "Выберите файл и точку для одного автоматического действия. При повреждении Fortress создаёт отдельную копию для рассмотрения.",
                 );
                 modal.choices = vec![
                     t("Observe", "Наблюдение"),
@@ -468,6 +493,15 @@ impl App {
                     t(
                         "Restore missing file once",
                         "Однократно вернуть отсутствующий файл",
+                    ),
+                    t(
+                        "Copy after complete zero fill",
+                        "Копия при полном обнулении",
+                    ),
+                    t("Copy after severe truncation", "Копия при сильном усечении"),
+                    t(
+                        "Copy after verified structural damage",
+                        "Копия при подтверждённом повреждении структуры",
                     ),
                 ];
                 modal.field = t(
@@ -1232,6 +1266,7 @@ impl App {
                             "Restore missing file once",
                             "Однократно вернуть отсутствующий файл",
                         ),
+                        "recover_damaged_copy" => p.signal(text(mode, "condition")),
                         _ => p.t("Observe", "Наблюдение"),
                     };
                     view.detail = format!(
@@ -1248,6 +1283,28 @@ impl App {
                         p.t("Edit recovery policy", "Изменить политику восстановления"),
                         true,
                     ));
+                    if rule["result"] == "AUTO_RECOVERY_COPY_READY" {
+                        if let Some(copy) =
+                            rule["job"]["entries"]["items"][0]["target_path"].as_str()
+                        {
+                            view.detail = format!(
+                                "{}\n{} {}\n{}",
+                                view.detail,
+                                p.t("Verified copy", "Проверенная копия"),
+                                copy,
+                                p.t(
+                                    "The current file remains available at its original path.",
+                                    "Текущий файл сохранён по исходному пути."
+                                )
+                            )
+                            .into();
+                        }
+                        view.actions.push(action(
+                            "manage-review-recovery",
+                            p.t("Review replacement", "Рассмотреть замену"),
+                            false,
+                        ));
+                    }
                 } else {
                     view.detail = p
                         .t(
