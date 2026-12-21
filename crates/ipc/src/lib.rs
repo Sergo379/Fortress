@@ -116,6 +116,7 @@ impl Command {
                 RecoveryCommand::Start { .. }
                     | RecoveryCommand::StartForIncident { .. }
                     | RecoveryCommand::Cancel { .. }
+                    | RecoveryCommand::SetPolicy { .. }
             ),
             Self::Backup(command) => matches!(
                 command,

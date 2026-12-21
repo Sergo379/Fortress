@@ -107,6 +107,10 @@ impl Signals {
             return;
         };
         let root = Path::new(&directory.options.path);
+        #[cfg(windows)]
+        if recovery::automatic::own_publication(event) {
+            return;
+        }
         let temporary = |path: &Path| {
             path.file_name().is_some_and(recovery::is_temporary_name)
                 && recovery::is_own_temporary(&root.join(path))

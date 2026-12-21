@@ -112,6 +112,18 @@ impl App {
                 Prompt::Edit
             }
             "manage-confirm" => Prompt::Apply,
+            "manage-recovery-rule" => {
+                let directory = self
+                    .management
+                    .scope
+                    .ok_or_else(|| ReplyError::code("GUI_DIRECTORY_SCOPE_REQUIRED"))?;
+                let rule = self
+                    .session
+                    .data(Command::Recovery(RecoveryCommand::Policy { directory }))?;
+                self.management.automatic_revision =
+                    rule["revision"].as_i64().ok_or_else(invalid)?;
+                Prompt::AutomaticRecovery
+            }
             "manage-import" => Prompt::Import,
             "manage-export" => Prompt::Export,
             "manage-idle" => Prompt::Idle,
@@ -261,6 +273,25 @@ impl App {
     ) -> Result<(), ReplyError> {
         let scope = self.management.scope;
         match prompt {
+            Prompt::AutomaticRecovery => {
+                let directory =
+                    scope.ok_or_else(|| ReplyError::code("GUI_DIRECTORY_SCOPE_REQUIRED"))?;
+                let mode = match index {
+                    0 => fortress_ipc::RecoveryMode::Observe,
+                    1 => fortress_ipc::RecoveryMode::Confirm,
+                    2 => fortress_ipc::RecoveryMode::RestoreMissing {
+                        file: first.trim().to_owned(),
+                        snapshot: second.trim().parse().map_err(|_| invalid())?,
+                    },
+                    _ => return Err(invalid()),
+                };
+                self.session
+                    .request(Command::Recovery(RecoveryCommand::SetPolicy {
+                        directory,
+                        expected_revision: self.management.automatic_revision,
+                        mode,
+                    }))?;
+            }
             Prompt::Scope => {
                 self.management.scope = usize::try_from(index)
                     .ok()
@@ -422,6 +453,30 @@ impl App {
             ..Modal::default()
         };
         match prompt {
+            Prompt::AutomaticRecovery => {
+                modal.title = t(
+                    "Recovery policy for this directory",
+                    "Политика восстановления каталога",
+                );
+                modal.body = t(
+                    "Automatic mode permits one restoration of the selected missing file from the selected snapshot. Fill the two fields for automatic mode.",
+                    "Автоматический режим разрешает один раз восстановить выбранный отсутствующий файл из указанной точки. Для автоматического режима заполните оба поля.",
+                );
+                modal.choices = vec![
+                    t("Observe", "Наблюдение"),
+                    t("Administrator confirmation", "Подтверждение администратора"),
+                    t(
+                        "Restore missing file once",
+                        "Однократно вернуть отсутствующий файл",
+                    ),
+                ];
+                modal.field = t(
+                    "Exact file name in this directory",
+                    "Точное имя файла в этом каталоге",
+                );
+                modal.second = t("Verified snapshot ID", "ID проверенной точки");
+                modal.submit = t("Apply policy", "Применить политику");
+            }
             Prompt::Scope => {
                 modal.title = t("Policy scope", "Область политики");
                 modal.choices = vec![t("Global", "Глобальная")];
@@ -974,6 +1029,7 @@ const FIELDS: &[Field] = &[
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Prompt {
+    AutomaticRecovery,
     Scope,
     Edit,
     Apply,
@@ -994,6 +1050,7 @@ pub(super) struct Management {
     pub enter_after_login: bool,
     group: Group,
     scope: Option<DirectoryId>,
+    automatic_revision: i64,
     pub selected: String,
     document: Value,
     defaults: Value,
@@ -1159,6 +1216,46 @@ impl App {
                     p.t("Manage directories", "Управление каталогами"),
                     true,
                 ));
+            }
+            Group::Response if self.management.selected.is_empty() && cfg!(windows) => {
+                view.detail_title = p.t("Recovery policy", "Политика восстановления").into();
+                if let Some(directory) = self.management.scope {
+                    let rule = self
+                        .session
+                        .data(Command::Recovery(RecoveryCommand::Policy { directory }))?;
+                    let mode = &rule["policy"];
+                    let label = match text(mode, "mode") {
+                        "confirm" => {
+                            p.t("Administrator confirmation", "Подтверждение администратора")
+                        }
+                        "restore_missing" => p.t(
+                            "Restore missing file once",
+                            "Однократно вернуть отсутствующий файл",
+                        ),
+                        _ => p.t("Observe", "Наблюдение"),
+                    };
+                    view.detail = format!(
+                        "{}\n{}\n{}\n{} {}",
+                        label,
+                        text(mode, "file"),
+                        text(mode, "snapshot"),
+                        p.t("Last outcome", "Последний результат"),
+                        p.signal(text(&rule, "result"))
+                    )
+                    .into();
+                    view.actions.push(action(
+                        "manage-recovery-rule",
+                        p.t("Edit recovery policy", "Изменить политику восстановления"),
+                        true,
+                    ));
+                } else {
+                    view.detail = p
+                        .t(
+                            "Select a protected directory to configure recovery.",
+                            "Выберите защищённый каталог, чтобы настроить восстановление.",
+                        )
+                        .into();
+                }
             }
             Group::Protection | Group::Response if self.management.selected.is_empty() => {
                 view.detail_title = p.t("Platform capabilities", "Возможности платформы").into();

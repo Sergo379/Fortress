@@ -431,6 +431,24 @@ fn intake_is_bounded_and_reconciliation_does_not_erase_loss_counters() {
     assert_eq!(counts.raw, super::CAPACITY as u64 + 1);
     assert_eq!(counts.lost, 1);
     assert_eq!(counts.reconciled, counts.gaps);
+    #[cfg(windows)]
+    {
+        let before = counts.recovery_observation();
+        drop(state);
+        assert!(
+            signal
+                .with_recovery_observation(id, before, || Ok(()))
+                .is_ok()
+        );
+        signal.gap(id);
+        signal.known(id, 1, true);
+        let denied: std::io::Result<()> =
+            signal.with_recovery_observation(id, before, || panic!("stale proof must not publish"));
+        assert_eq!(
+            denied.unwrap_err().to_string(),
+            "AUTO_RECOVERY_OBSERVATION_CHANGED"
+        );
+    }
 }
 
 fn png() -> [u8; 24] {

@@ -332,6 +332,43 @@ mod tests {
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
     #[test]
+    fn no_replace_publication_keeps_a_concurrently_created_destination() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "fortress-publish-{}",
+            fortress_core::DirectoryId::new()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let directory = Directory::open(&path).unwrap();
+        let stage = OsStr::new("stage.part");
+        let destination = OsStr::new("result.bin");
+        let mut handle = directory.temporary(stage).unwrap();
+        handle.write_all(b"restored bytes").unwrap();
+        std::fs::write(path.join(destination), b"concurrent local bytes").unwrap();
+        assert!(
+            directory
+                .publish(stage, destination, false, &handle)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(path.join(destination)).unwrap(),
+            b"concurrent local bytes"
+        );
+        std::fs::remove_file(path.join(destination)).unwrap();
+        directory
+            .publish(stage, destination, false, &handle)
+            .unwrap();
+        drop(handle);
+        assert_eq!(
+            std::fs::read(path.join(destination)).unwrap(),
+            b"restored bytes"
+        );
+        drop(directory);
+        std::fs::remove_file(path.join(destination)).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
     fn native_share_guard_refuses_writes_to_one_fixture_and_releases_on_close() {
         let path = std::env::temp_dir().join(format!(
             "fortress-share-{}",

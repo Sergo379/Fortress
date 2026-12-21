@@ -25,6 +25,257 @@ struct Fixture {
     password: Password,
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "runs real automatic file publication on an isolated local NTFS fixture"]
+fn stage95_native_missing_file_policy_is_one_shot() {
+    use fortress_ipc::{BackupCommand, Page, RecoveryCommand, RecoveryMode};
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let source = fixture.root.join("stage95-files");
+    fs::create_dir(&source).unwrap();
+    let selected = source.join("required.txt");
+    let neighbor = source.join("neighbor.txt");
+    let required = b"stage 9.5 protected fixture\n";
+    fs::write(&selected, required).unwrap();
+    fs::write(&neighbor, b"independent fixture").unwrap();
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fortress-service")));
+    let service = fixture.start_binary(&binary, true, &[]);
+    let client = fixture.administrator();
+    let root = add(&client, &source, true, Vec::new());
+    watching(&client, root);
+    let snapshot = until(Duration::from_secs(15), || {
+        let Payload::Backup(data) = client
+            .request(Command::Backup(BackupCommand::Snapshots {
+                directory: Some(root),
+                after: None,
+                limit: 8,
+            }))
+            .ok()?
+        else {
+            return None;
+        };
+        data["items"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["state"] == "completed" && entry["files"] == 2)?["id"]
+            .as_str()?
+            .parse()
+            .ok()
+    });
+    let policy = |client: &Client| {
+        let Payload::Backup(data) = client
+            .request(Command::Recovery(RecoveryCommand::Policy {
+                directory: root,
+            }))
+            .unwrap()
+        else {
+            panic!("missing policy")
+        };
+        data
+    };
+    let set = |expected_revision, mode| {
+        Command::Recovery(RecoveryCommand::SetPolicy {
+            directory: root,
+            expected_revision,
+            mode,
+        })
+    };
+    let mode = RecoveryMode::RestoreMissing {
+        file: "required.txt".into(),
+        snapshot,
+    };
+    assert_eq!(policy(&client)["policy"]["mode"], "observe");
+    assert!(
+        Client::new(fixture.endpoint.clone())
+            .request(set(0, mode.clone()))
+            .is_err()
+    );
+    let invalid = RecoveryMode::RestoreMissing {
+        file: "../neighbor.txt".into(),
+        snapshot,
+    };
+    assert!(client.request(set(0, invalid)).is_err());
+    client.request(set(0, mode.clone())).unwrap();
+    assert!(client.request(set(0, RecoveryMode::Observe)).is_err());
+    thread::sleep(Duration::from_millis(40));
+    fs::remove_file(&selected).unwrap();
+    let outcome = until(Duration::from_secs(15), || {
+        let data = policy(&client);
+        (!matches!(
+            data["result"].as_str(),
+            Some("AUTO_RECOVERY_ARMED" | "AUTO_RECOVERY_PENDING" | "AUTO_RECOVERY_RUNNING")
+        ))
+        .then_some(data)
+    });
+    println!("STAGE95_AUTOMATIC_OUTCOME={outcome}");
+    assert_eq!(outcome["result"], "AUTO_RECOVERY_COMPLETED");
+    assert_eq!(
+        Sha256::digest(fs::read(&selected).unwrap()),
+        Sha256::digest(required)
+    );
+    assert_eq!(fs::read(&neighbor).unwrap(), b"independent fixture");
+    fs::remove_file(&selected).unwrap();
+    thread::sleep(Duration::from_millis(1_900));
+    assert!(!selected.exists());
+    assert_eq!(
+        policy(&client)["job"]["job"]["id"],
+        outcome["job"]["job"]["id"]
+    );
+    let Payload::Backup(jobs) = client
+        .request(Command::Recovery(RecoveryCommand::Jobs(Page::default())))
+        .unwrap()
+    else {
+        panic!("missing jobs")
+    };
+    assert_eq!(jobs["items"].as_array().unwrap().len(), 1);
+    service.stop();
+    let service = fixture.start_binary(&binary, true, &[]);
+    let client = fixture.administrator();
+    watching(&client, root);
+    assert!(!selected.exists());
+    assert_eq!(policy(&client)["result"], "AUTO_RECOVERY_COMPLETED");
+    client.request(set(1, RecoveryMode::Confirm)).unwrap();
+    assert_eq!(policy(&client)["policy"]["mode"], "confirm");
+    let digest: String = Sha256::digest(required)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("STAGE95_AUTO_SHA256={digest}");
+    service.stop();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "checks automatic recovery refusals on isolated NTFS fixture files"]
+fn stage95_native_refusals_keep_current_data() {
+    use fortress_ipc::{BackupCommand, RecoveryCommand, RecoveryMode};
+    let fixture = Fixture::new();
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fortress-service")));
+    let service = fixture.start_binary(&binary, true, &[]);
+    let client = fixture.administrator();
+    let original = b"approved source data";
+    let new_data = b"new local work must survive";
+    for (name, expected) in [
+        ("conflict", "AUTO_RECOVERY_INCOMPLETE"),
+        ("revocation", "AUTO_RECOVERY_OBSERVE"),
+        ("corrupt", "RECOVERY_INTEGRITY_FAILED"),
+        ("restart", "AUTO_RECOVERY_ARMED"),
+    ] {
+        let source = fixture.root.join(name);
+        fs::create_dir(&source).unwrap();
+        let file = source.join("approved.txt");
+        fs::write(&file, [original.as_slice(), name.as_bytes()].concat()).unwrap();
+        let root = add(&client, &source, true, Vec::new());
+        watching(&client, root);
+        let snapshot: fortress_core::SnapshotId = until(Duration::from_secs(15), || {
+            let Payload::Backup(value) = client
+                .request(Command::Backup(BackupCommand::Snapshots {
+                    directory: Some(root),
+                    after: None,
+                    limit: 8,
+                }))
+                .ok()?
+            else {
+                return None;
+            };
+            value["items"]
+                .as_array()?
+                .iter()
+                .find(|row| row["state"] == "completed" && row["files"] == 1)?["id"]
+                .as_str()?
+                .parse()
+                .ok()
+        });
+        let set = |revision, mode| {
+            Command::Recovery(RecoveryCommand::SetPolicy {
+                directory: root,
+                expected_revision: revision,
+                mode,
+            })
+        };
+        let query = |client: &Client| {
+            let Payload::Backup(value) = client
+                .request(Command::Recovery(RecoveryCommand::Policy {
+                    directory: root,
+                }))
+                .unwrap()
+            else {
+                panic!("missing policy status")
+            };
+            value
+        };
+        client
+            .request(set(
+                0,
+                RecoveryMode::RestoreMissing {
+                    file: "approved.txt".into(),
+                    snapshot,
+                },
+            ))
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        if name == "corrupt" {
+            let storage = fixture.root.join("state/storage");
+            let catalog = rusqlite::Connection::open(storage.join("metadata.db")).unwrap();
+            let object: String = catalog
+                .query_row(
+                    "SELECT v.object_id FROM snapshot_entries e
+                JOIN file_versions v ON v.id=e.version_id WHERE e.snapshot_id=?1",
+                    [snapshot.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let object = storage.join("objects").join(object);
+            let mut damaged = fs::read(&object).unwrap();
+            damaged[0] ^= 1;
+            fs::write(object, damaged).unwrap();
+        }
+        if name == "restart" {
+            assert_eq!(query(&client)["result"], expected);
+            service.stop();
+            let service = fixture.start_binary(&binary, true, &[]);
+            let client = fixture.administrator();
+            watching(&client, root);
+            assert_eq!(query(&client)["result"], "AUTO_RECOVERY_SESSION_EXPIRED");
+            fs::remove_file(&file).unwrap();
+            thread::sleep(Duration::from_millis(1_900));
+            assert!(!file.exists());
+            println!("STAGE95_REFUSAL restart AUTO_RECOVERY_SESSION_EXPIRED");
+            service.stop();
+            return;
+        }
+        fs::remove_file(&file).unwrap();
+        match name {
+            "conflict" => fs::write(&file, new_data).unwrap(),
+            "revocation" => {
+                client.request(set(1, RecoveryMode::Observe)).unwrap();
+            }
+            _ => (),
+        }
+        let observed = until(Duration::from_secs(15), || {
+            let info = query(&client);
+            (!matches!(
+                info["result"].as_str(),
+                Some("AUTO_RECOVERY_ARMED" | "AUTO_RECOVERY_PENDING" | "AUTO_RECOVERY_RUNNING")
+            ))
+            .then_some(info)
+        });
+        println!("STAGE95_REFUSAL {name} {observed}");
+        assert_eq!(observed["result"], expected);
+        if name == "conflict" {
+            assert_eq!(fs::read(&file).unwrap(), new_data);
+        } else {
+            assert!(!file.exists());
+        }
+    }
+}
+
 fn fixture_password() -> Password {
     let mut random = zeroize::Zeroizing::new([0_u8; 16]);
     getrandom::fill(random.as_mut()).unwrap();

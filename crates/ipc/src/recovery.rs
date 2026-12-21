@@ -63,6 +63,18 @@ pub struct RestoreRequest {
     pub bytes_per_second: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecoveryMode {
+    #[default]
+    Observe,
+    Confirm,
+    RestoreMissing {
+        file: String,
+        snapshot: SnapshotId,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "type",
@@ -101,6 +113,14 @@ pub enum RecoveryCommand {
     },
     Cancel {
         job: SnapshotId,
+    },
+    Policy {
+        directory: DirectoryId,
+    },
+    SetPolicy {
+        directory: DirectoryId,
+        expected_revision: i64,
+        mode: RecoveryMode,
     },
 }
 

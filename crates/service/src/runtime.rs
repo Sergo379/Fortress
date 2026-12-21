@@ -225,10 +225,31 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                         }
                     }
                     match command {
-                        Command::Recovery(command) => stage
-                            .as_ref()
-                            .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
-                            .recovery_command(command, peer.service_account, root),
+                        Command::Recovery(command) => {
+                            let scope = match &command {
+                                fortress_ipc::RecoveryCommand::SetPolicy { directory, .. } => {
+                                    Some(*directory)
+                                }
+                                _ => None,
+                            };
+                            let result = stage
+                                .as_ref()
+                                .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
+                                .recovery_command(command, peer.service_account, root);
+                            if let Some(id) = scope {
+                                journal.write(
+                                    if result.is_ok() { "INFO" } else { "WARN" },
+                                    if result.is_ok() {
+                                        "AUTO_RECOVERY_POLICY_UPDATED"
+                                    } else {
+                                        "AUTO_RECOVERY_POLICY_REJECTED"
+                                    },
+                                    Some(id),
+                                    None,
+                                );
+                            }
+                            result
+                        }
                         Command::Risk(command) => risk.handle(command),
                         Command::Remote(command) => remote
                             .as_ref()
@@ -548,6 +569,14 @@ impl Manager {
             Command::Diagnostics => Ok(Payload::Diagnostics(self.diagnostics())),
             Command::ProtectionCapabilities => {
                 let kernel_audit = self.kernel.status();
+                #[cfg(windows)]
+                let automatic_recovery = self.admin_available
+                    && self
+                        .backup
+                        .as_ref()
+                        .is_some_and(|backup| backup.automatic_armed());
+                #[cfg(not(windows))]
+                let automatic_recovery = false;
                 Ok(Payload::ProtectionCapabilities(ProtectionCapabilities {
                     platform: std::env::consts::OS.to_owned(),
                     monitoring: NativeAdapter.capabilities().file_notifications,
@@ -573,7 +602,7 @@ impl Manager {
                     administrative_auth_available: self.admin_available,
                     executable_integrity: self.integrity.into(),
                     response_mode: "audit".into(),
-                    automatic_recovery: false,
+                    automatic_recovery,
                 }))
             }
             Command::Backup(command) => self

@@ -340,6 +340,54 @@ impl Preferences {
                 "File analysis has incomplete or pending results. Review the available evidence.",
                 "Анализ файлов неполон или ещё выполняется. Проверьте доступные свидетельства.",
             ),
+            "AUTO_RECOVERY_OBSERVE" => ("Observation", "Наблюдение"),
+            "AUTO_RECOVERY_MANUAL_CONFIRMATION" => (
+                "Administrator confirmation required",
+                "Требуется подтверждение администратора",
+            ),
+            "AUTO_RECOVERY_ARMED" => (
+                "Waiting for the selected file to disappear",
+                "Ожидается исчезновение выбранного файла",
+            ),
+            "AUTO_RECOVERY_SESSION_EXPIRED" => (
+                "Review the policy after the service restart",
+                "Проверьте политику после перезапуска службы",
+            ),
+            "AUTO_RECOVERY_INTERRUPTED" => (
+                "Recovery was interrupted. Administrator review is required.",
+                "Восстановление прервано. Требуется рассмотрение администратором.",
+            ),
+            "AUTO_RECOVERY_PENDING" => (
+                "Checking the recovery conditions",
+                "Проверяются условия восстановления",
+            ),
+            "AUTO_RECOVERY_RUNNING" => (
+                "Restoring the selected file",
+                "Восстанавливается выбранный файл",
+            ),
+            "AUTO_RECOVERY_COMPLETED" => {
+                ("File restored and verified", "Файл восстановлен и проверен")
+            }
+            "AUTO_RECOVERY_INCOMPLETE" | "AUTO_RECOVERY_OBSERVATION_CHANGED" => (
+                "Observation became incomplete or changed. Administrator review is required.",
+                "Наблюдение неполно или изменилось. Требуется рассмотрение администратором.",
+            ),
+            "AUTO_RECOVERY_OBJECT_UNVERIFIED" => (
+                "File identity could not be verified",
+                "Не удалось подтвердить идентичность файла",
+            ),
+            "AUTO_RECOVERY_POLICY_CHANGED" => (
+                "The recovery policy changed",
+                "Политика восстановления изменилась",
+            ),
+            "AUTO_RECOVERY_WRONG_SCOPE" => (
+                "The path falls outside the authorized recovery scope",
+                "Путь не входит в разрешённую область восстановления",
+            ),
+            "AUTO_RECOVERY_BUSY" => (
+                "Recovery is busy. Review this case manually.",
+                "Восстановление занято. Рассмотрите этот случай вручную.",
+            ),
             "RISK_VERIFIED_PREFIX_REGRESSION" => (
                 "Previously valid file format changed",
                 "Ранее корректный формат изменился",

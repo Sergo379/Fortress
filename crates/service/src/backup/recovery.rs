@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub(crate) mod automatic;
 mod planner;
 #[cfg(test)]
 mod tests;
@@ -36,12 +38,16 @@ use fortress_platform_windows::recovery::{Directory, file_identity};
 pub struct Signals {
     wake: Condvar,
     locked: Mutex<Work>,
+    #[cfg(windows)]
+    session: OnceLock<SnapshotId>,
 }
 
 #[derive(Default)]
 struct Work {
     running: Option<Active>,
     draft: Option<Draft>,
+    #[cfg(windows)]
+    automatic: Option<automatic::Task>,
 }
 
 struct Active {
@@ -146,6 +152,14 @@ impl Backup {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         match command {
+            #[cfg(windows)]
+            RecoveryCommand::Policy { directory } => self.automatic_policy(directory),
+            #[cfg(windows)]
+            RecoveryCommand::SetPolicy {
+                directory,
+                expected_revision,
+                mode,
+            } => self.set_automatic_policy(directory, expected_revision, mode, state_root),
             RecoveryCommand::Plan(request) => {
                 let roots = self
                     .signals
@@ -277,6 +291,13 @@ impl Backup {
                         let flag = Arc::new(AtomicBool::new(false));
                         work.running = Some(Active { id: id.clone(), cancelled: flag.clone(), progress: None });
                         break (id, flag, None);
+                    }
+                    #[cfg(windows)]
+                    if let Some(task) = work.automatic.take() {
+                        drop(work);
+                        self.run_automatic(&conn, task, state_root, stop, journal);
+                        work = self.recovery.locked.lock().expect("recovery wake lock");
+                        continue;
                     }
                     if let Some(draft) = work.draft.take() {
                         let flag = Arc::new(AtomicBool::new(false));
@@ -508,6 +529,18 @@ fn execute_item(
     gate: &Gate,
     fault: Fault,
 ) -> io::Result<()> {
+    execute_with_publication(conn, store, job, item, gate, fault, Directory::publish)
+}
+
+fn execute_with_publication(
+    conn: &Connection,
+    store: &Store,
+    job: &Job,
+    item: &Item,
+    gate: &Gate,
+    fault: Fault,
+    publish: impl FnOnce(&Directory, &OsStr, &OsStr, bool, &File) -> io::Result<()>,
+) -> io::Result<()> {
     let destination = relative(&item.destination)?;
     let base = open_base(job)?;
     let anchor = descend(&base, &relative(&item.anchor)?, false)?;
@@ -619,7 +652,7 @@ fn execute_item(
     fault.at("before")?;
     // The journal is durable before the rename. Errors here can still mean the file
     // was published and a subsequent directory sync failed, so recovery inspects it.
-    parent.publish(temp, leaf, item.expected.is_some(), &staged)?;
+    publish(&parent, temp, leaf, item.expected.is_some(), &staged)?;
     drop(target);
     fault.at("after")?;
     if item.readonly {
@@ -725,6 +758,7 @@ fn preserve(
     .map_err(sql)?;
     tx.commit().map_err(sql)?;
     store.publish(&original.id)?;
+    store.verify(&original, gate)?;
     let tx = conn.unchecked_transaction().map_err(sql)?;
     tx.execute(
         "UPDATE storage_objects SET state='ready' WHERE id=?1",

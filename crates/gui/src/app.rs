@@ -1246,8 +1246,8 @@ impl App {
                 )
             } else {
                 p.t(
-                    "Audit is active. Blocking and automatic recovery are unavailable.",
-                    "Аудит активен. Блокировка и автоматическое восстановление недоступны.",
+                    "Monitoring and audit are active. Recovery follows the policy for each protected directory.",
+                    "Мониторинг и аудит активны. Восстановление выполняется по политике защищённого каталога.",
                 )
             }
             .into(),
@@ -3173,6 +3173,34 @@ mod windows_test {
             .as_str()
             .unwrap()
             .to_owned();
+        if extra_files == 0 {
+            click(&mut app, "page", "", ADMINISTRATION);
+            click(&mut app, "manage-scope", "", 0);
+            app.submit("", "", 1).unwrap();
+            app.management.select_group(4);
+            click(&mut app, "manage-recovery-rule", "", 0);
+            app.submit("accepted.txt", &point, 2).unwrap();
+            for russian in [false, true] {
+                app.prefs.russian = russian;
+                let detail = app.present().screen.detail;
+                assert!(
+                    detail.contains(app.prefs.signal("AUTO_RECOVERY_ARMED")),
+                    "{detail}"
+                );
+                assert!(detail.contains("accepted.txt") && detail.contains(&point));
+            }
+            click(&mut app, "manage-recovery-rule", "", 0);
+            app.submit("", "", 1).unwrap();
+            assert!(
+                app.present()
+                    .screen
+                    .detail
+                    .contains(app.prefs.signal("AUTO_RECOVERY_MANUAL_CONFIRMATION"))
+            );
+            println!("STAGE95_GUI_POLICY_RU_EN=passed");
+            click(&mut app, "page", "", BACKUPS);
+            app.present();
+        }
         click(&mut app, "row", &point, 0);
         app.present();
         assert!(app.rows.iter().any(|row| row["path"] == "accepted.txt"));

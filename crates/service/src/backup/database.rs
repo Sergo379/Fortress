@@ -132,6 +132,8 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
                 .map_err(sql)?;
             tx.commit().map_err(sql)?;
         }
+        db.execute_batch(include_str!("automatic-recovery-schema.sql"))
+            .map_err(sql)?;
     }
     Ok(db)
 }

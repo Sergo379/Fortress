@@ -44,6 +44,29 @@ struct Feed {
     gaps: u64,
     reconciled: u64,
     population: Option<u64>,
+    #[cfg(windows)]
+    generation: u64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveryObservation {
+    generation: u64,
+    gaps: u64,
+    lost: u64,
+    accepted: u64,
+}
+
+#[cfg(windows)]
+impl Feed {
+    fn recovery_observation(&self) -> RecoveryObservation {
+        RecoveryObservation {
+            generation: self.generation,
+            gaps: self.gaps,
+            lost: self.lost,
+            accepted: self.accepted,
+        }
+    }
 }
 
 struct Input {
@@ -61,6 +84,8 @@ struct InputEvent {
     candidate: Option<Candidate>,
     invalidates: Option<u64>,
     missing_path: bool,
+    #[cfg(windows)]
+    removal: Option<crate::backup::recovery::automatic::Removal>,
 }
 
 pub struct Signals {
@@ -102,6 +127,10 @@ impl Signals {
             .retain(|id, _| directories.iter().any(|item| item.id == *id));
         for item in directories {
             input.stats.entry(item.id).or_default();
+        }
+        #[cfg(windows)]
+        for feed in input.stats.values_mut() {
+            feed.generation = feed.generation.wrapping_add(1);
         }
         input.directories = directories.to_vec();
         input.refresh = true;
@@ -155,6 +184,28 @@ impl Signals {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn with_recovery_observation<T>(
+        &self,
+        directory: DirectoryId,
+        expected: RecoveryObservation,
+        action: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let input = self.input.lock().expect("risk input");
+        if input.closed
+            || !input.stats.get(&directory).is_some_and(|feed| {
+                feed.population.is_some()
+                    && feed.gaps == feed.reconciled
+                    && feed.recovery_observation() == expected
+            })
+        {
+            return Err(crate::backup::recovery::automatic::denied(
+                "AUTO_RECOVERY_OBSERVATION_CHANGED",
+            ));
+        }
+        action()
+    }
+
     pub fn event(&self, event: &FileEvent) -> bool {
         let path = event.change.path();
         let mut input = self.input.lock().expect("risk input");
@@ -172,6 +223,8 @@ impl Signals {
                 && recovery::is_own_temporary(&Path::new(&root.options.path).join(relative))
         };
         let own = within_context(path);
+        #[cfg(windows)]
+        let own = own || recovery::automatic::own_publication(event);
         let publishing = if let FileChange::Renamed { from, .. } = &event.change {
             within_context(from.as_path()) && !own
         } else {
@@ -248,6 +301,22 @@ impl Signals {
         input.events.push_back((
             event.directory_id,
             InputEvent {
+                #[cfg(windows)]
+                removal: (event.source == fortress_core::EventSource::WindowsDirectoryChanges
+                    && operation == FileOperation::Remove
+                    && event.object == ObjectKind::File
+                    && event.previous_file_size.is_some()
+                    && !publishing)
+                    .then(|| {
+                        path.to_str().filter(|name| name.len() <= 120).map(|name| {
+                            crate::backup::recovery::automatic::Removal {
+                                path: name.into(),
+                                version: event.version,
+                                utc,
+                            }
+                        })
+                    })
+                    .flatten(),
                 candidate: sample,
                 invalidates,
                 missing_path,
@@ -313,6 +382,15 @@ struct View {
     current: Level,
     incomplete_until: u64,
     reviewed_event: Option<u64>,
+    #[cfg(windows)]
+    removal: Option<PendingRemoval>,
+}
+
+#[cfg(windows)]
+struct PendingRemoval {
+    observed: u64,
+    removal: crate::backup::recovery::automatic::Removal,
+    conflicted: bool,
 }
 
 impl View {
@@ -334,12 +412,26 @@ impl View {
             current: Level::Normal,
             incomplete_until: 0,
             reviewed_event: None,
+            #[cfg(windows)]
+            removal: None,
         }
     }
 
     fn observe(&mut self, input: InputEvent) {
         let event = input.observation;
         self.latest = Some(event.tick);
+        #[cfg(windows)]
+        {
+            if let Some(pending) = &mut self.removal {
+                pending.conflicted = true;
+            } else if let Some(removal) = input.removal {
+                self.removal = Some(PendingRemoval {
+                    observed: event.tick,
+                    removal,
+                    conflicted: false,
+                });
+            }
+        }
         self.model.record(&event);
         if self.policy.analysis == fortress_ipc::AnalysisDepth::Full {
             if let Some(previous) = input.invalidates {
@@ -682,6 +774,45 @@ impl Risk {
                     root.saved.options.profile,
                     &root.policy,
                 );
+                #[cfg(windows)]
+                if let Some(pending) = &root.removal
+                    && tick.saturating_sub(pending.observed) >= 1_500
+                    && let Some(pending) = root.removal.take()
+                    && let Some((backup, conn)) = backup.zip(conn)
+                {
+                    let complete = !root.saved.paused
+                        && !score.incomplete
+                        && !decision.content_analysis_pending
+                        && !pending.conflicted
+                        && stats.population.is_some()
+                        && score.windows[1].removes == 1;
+                    match backup.submit_automatic(
+                        conn,
+                        *id,
+                        pending.removal,
+                        self.signals.clone(),
+                        stats.recovery_observation(),
+                        complete,
+                    ) {
+                        Ok(Some(code)) => journal.write(
+                            if code == "AUTO_RECOVERY_PENDING" {
+                                "INFO"
+                            } else {
+                                "WARN"
+                            },
+                            code,
+                            Some(*id),
+                            None,
+                        ),
+                        Ok(None) => (),
+                        Err(error) => journal.write(
+                            "WARN",
+                            "AUTO_RECOVERY_SCHEDULING_FAILED",
+                            Some(*id),
+                            error.raw_os_error(),
+                        ),
+                    }
+                }
                 if score.names_only
                     && !score.incomplete
                     && !root.saved.paused
