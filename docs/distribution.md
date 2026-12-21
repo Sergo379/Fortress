@@ -8,7 +8,7 @@
 
 ### Воспроизводимая сборка
 
-Подготовьте Rust из `rust-toolchain.toml`, инструменты MSVC и кеш Cargo по `Cargo.lock`. Используйте подписанный `ISCC.exe` из Inno Setup 7.1.1. Официальный дистрибутив поддерживает распаковку компилятора с параметрами `/PORTABLE=1 /CURRENTUSER`. Для DLL укажите каталог Visual Studio Redist x64, доступный по условиям лицензии. [Inno Setup](https://jrsoftware.org/inno-setup/downloads/verify) · [Переносимый режим](https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm) · [Правила поставки DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)
+Подготовьте PowerShell 7, Rust из `rust-toolchain.toml`, инструменты MSVC и кеш Cargo по `Cargo.lock`. Используйте подписанный `ISCC.exe` из Inno Setup 7.1.1. Официальный дистрибутив поддерживает распаковку компилятора с параметрами `/PORTABLE=1 /CURRENTUSER`. Для DLL укажите каталог Visual Studio Redist x64, доступный по условиям лицензии. [Inno Setup](https://jrsoftware.org/inno-setup/downloads/verify) · [Переносимый режим](https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm) · [Правила поставки DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)
 
 ~~~powershell
 Set-Location C:\MyWorkP\Fortress

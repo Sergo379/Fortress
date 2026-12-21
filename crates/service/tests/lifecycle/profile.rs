@@ -2343,6 +2343,98 @@ fn stage9_load_profile() {
 }
 
 #[test]
+#[ignore = "native Windows periodic backup and SHA-256 recovery on isolated synthetic data"]
+fn stage96_scheduled_backup() {
+    use fortress_ipc::{BackupMode, BackupPolicy};
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    let input = fixture.root.join("interval-source");
+    let output = fixture.root.join("interval-destination");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    for index in 0..64 {
+        fs::write(input.join(format!("{index:02}.dat")), [index; 16_384]).unwrap();
+    }
+    let binary = std::env::var_os("FORTRESS_TEST_SERVICE_BINARY").expect("supply Release service");
+    let service = fixture.start_binary(Path::new(&binary), true, &[]);
+    let pid = service.0.as_ref().unwrap().id();
+    let client = fixture.administrator();
+    let interval = BackupPolicy {
+        mode: BackupMode::Interval,
+        interval_seconds: 5,
+        ..BackupPolicy::default()
+    };
+    store_result(
+        &client,
+        BackupCommand::SetPolicy {
+            directory: None,
+            policy: interval,
+        },
+    );
+    let source = add(&client, &input, false, Vec::new());
+    let destination = add(&client, &output, false, Vec::new());
+    let initial = closed_snapshot(&client, source);
+    watching(&client, source);
+    watching(&client, destination);
+    let changed = b"new synthetic version after the initial backup";
+    fs::write(input.join("00.dat"), changed).unwrap();
+
+    let volume = volume_of(&fixture.root);
+    let mut point = initial;
+    phase("interval-backup-including-wait", pid, volume, || {
+        point = until(Duration::from_secs(20), || {
+            let snapshots = store_result(
+                &client,
+                BackupCommand::Snapshots {
+                    directory: Some(source),
+                    after: None,
+                    limit: 8,
+                },
+            );
+            snapshots["items"]
+                .as_array()?
+                .iter()
+                .find(|row| row["state"] == "completed" && row["kind"] == "scheduled")?["id"]
+                .as_str()?
+                .parse()
+                .ok()
+        });
+    });
+    assert_ne!(initial, point);
+    let jobs = store_result(
+        &client,
+        BackupCommand::Jobs {
+            after: None,
+            limit: 16,
+        },
+    );
+    let point_text = point.to_string();
+    let capture = jobs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["snapshot"] == point_text && row["state"] == "completed")
+        .expect("scheduled point belongs to a completed backup job");
+    let capture_ms =
+        capture["finished_utc_ms"].as_i64().unwrap() - capture["created_utc_ms"].as_i64().unwrap();
+    phase("restore-one-file", pid, volume, || {
+        restore_file(&client, point, "00.dat", destination, &output);
+    });
+    let expected = Sha256::digest(changed);
+    assert_eq!(
+        Sha256::digest(fs::read(output.join("verified/00.dat")).unwrap()),
+        expected
+    );
+    let digest = expected
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    println!("STAGE96_SCHEDULED point={point} capture_ms={capture_ms} sha256={digest}");
+    service.stop();
+}
+
+#[test]
 #[ignore = "set FORTRESS_STAGE9_SOAK_SECONDS for a bounded isolated soak test"]
 fn stage9_soak() {
     use fortress_ipc::{BackupMode, BackupPolicy, RemoteCommand};
