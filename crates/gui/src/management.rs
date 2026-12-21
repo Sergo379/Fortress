@@ -1260,9 +1260,19 @@ impl App {
             Group::Protection | Group::Response if self.management.selected.is_empty() => {
                 view.detail_title = p.t("Platform capabilities", "Возможности платформы").into();
                 let caps = self.session.data(Command::ProtectionCapabilities)?;
-                view.detail=format!("{}\n\n{}",p.state(text(&caps,"response_mode")),
-                    p.t("Preventive blocking and automatic recovery are unavailable. Restore requires manual approval.",
-                        "Превентивная блокировка и автоматическое восстановление недоступны. Восстановление требует ручного подтверждения.")).into();
+                let recovery = if cfg!(windows) {
+                    p.t(
+                        "Configure directory recovery under Incident response.",
+                        "Настройте восстановление каталога в разделе «Реагирование».",
+                    )
+                } else {
+                    p.t(
+                        "Recovery requires administrator approval.",
+                        "Для восстановления требуется подтверждение администратора.",
+                    )
+                };
+                view.detail =
+                    format!("{}\n\n{}", p.state(text(&caps, "response_mode")), recovery).into();
             }
             Group::Storage => self.management_storage(view)?,
             Group::Trust => self.management_trust(view)?,

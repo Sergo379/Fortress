@@ -368,6 +368,18 @@ impl Preferences {
             "AUTO_RECOVERY_COMPLETED" => {
                 ("File restored and verified", "Файл восстановлен и проверен")
             }
+            "RECOVERY_CONFLICT_CHANGED" => (
+                "The destination changed. Review it before restoring.",
+                "Назначение изменилось. Проверьте его перед восстановлением.",
+            ),
+            "RECOVERY_DATA_OR_PATH_MISSING" => (
+                "The backup object or its path is unavailable",
+                "Объект резервной копии или его путь недоступен",
+            ),
+            "RECOVERY_INTEGRITY_FAILED" => (
+                "The backup object failed verification",
+                "Объект резервной копии не прошёл проверку",
+            ),
             "AUTO_RECOVERY_INCOMPLETE" | "AUTO_RECOVERY_OBSERVATION_CHANGED" => (
                 "Observation became incomplete or changed. Administrator review is required.",
                 "Наблюдение неполно или изменилось. Требуется рассмотрение администратором.",
