@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
 $root = Split-Path -Parent $PSScriptRoot
 $Compiler = (Get-Item -LiteralPath $Compiler).FullName
 $runtimeFile = Get-Item -LiteralPath $VcRuntime
@@ -18,8 +19,13 @@ foreach ($signedPath in @($Compiler, $runtimeFile.FullName)) {
     $publisher = if ($signature.SignerCertificate) {
         $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
     }
-    $expected = if ($signedPath -eq $Compiler) { 'Pyrsys B.V.' } else { 'Microsoft Corporation' }
-    if ($signature.Status -ne 'Valid' -or $publisher -cne $expected) {
+    $expected = if ($signedPath -eq $Compiler) {
+        $publisher -ceq 'Pyrsys B.V.'
+    } else {
+        $publisher -cin @('Microsoft Corporation', 'Microsoft Windows Software Compatibility Publisher') -and
+            $signature.SignerCertificate.Subject -match '(?:^|,\s*)O=Microsoft Corporation(?:,|$)'
+    }
+    if ($signature.Status -ne 'Valid' -or !$expected) {
         throw "Unexpected signature for $signedPath ($($signature.Status), $publisher)."
     }
 }

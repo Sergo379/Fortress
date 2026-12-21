@@ -209,6 +209,7 @@ begin
   ServiceModify := '(A;OICI;0x1301bf;;;' + ServiceSid + ')';
   Command :=
     '$ErrorActionPreference=''Stop'';' +
+    'Import-Module (Join-Path $PSHOME ''Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'');' +
     'function Ensure([string]$p,[string]$s) {' +
       '$acl=New-Object Security.AccessControl.DirectorySecurity;' +
       '$acl.SetSecurityDescriptorSddlForm(''O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)''+$s);' +
