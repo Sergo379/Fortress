@@ -12,7 +12,9 @@
 
 Проверка Win32 без драйвера, восстановление одной позиции и дерева, штатный перезапуск консольной службы, три сценария допуска авто-восстановления, контроль плана и перезапуск передачи SFTP завершились успешно на замороженных бинарниках исходного коммита. Изменения этапа в Rust сосредоточены в GUI. Полные хеши зафиксированы до прогона. [Первичный манифест](../../.fortress-test/stage96/native-840ce153370445bb997aa5e47dd6686a/manifest.json) · [Наблюдатель и восстановление](../../.fortress-test/stage96/native-840ce153370445bb997aa5e47dd6686a/profile-diploma_windows_driverless.log)
 
-Сценарий принудительного переполнения `stage92_native_rescan` завершился тайм-аутом. Диск и индекс сошлись к двум файлам, Windows доставила 57 935 событий без зарегистрированных потерь. В этом прогоне предусловие испытания сверки после потери не возникло. Два вызова с неполными именами тестов выполнили ноль тестов, их код завершения не считается приёмкой. [Журнал переполнения](../../.fortress-test/stage96/native-840ce153370445bb997aa5e47dd6686a/profile-stage92_native_rescan.stderr.log)
+Win32 и три сценария автоматического восстановления дополнительно прошли с точным `fortress-service.exe` из пакета, поскольку его SHA-256 отличается от исходного экземпляра. В тестах с `Fixture::start` используется путь Cargo, встроенный в тестовый бинарник. Манифест начального прогона сохранил копию соответствующего артефакта. Сценарии, выбирающие бинарник из `FORTRESS_TEST_SERVICE_BINARY`, проверены с неизменяемым кандидатом отдельно. [Манифест пакетного прогона](../../.fortress-test/stage96/package-native-3bce007d3d3e492e9aa1390b02f19eba/manifest.json) · [Win32](../../.fortress-test/stage96/package-native-3bce007d3d3e492e9aa1390b02f19eba/profile-diploma_windows_driverless.log) · [Удаление](../../.fortress-test/stage96/package-native-3bce007d3d3e492e9aa1390b02f19eba/stage95_native_missing_file_policy_is_one_shot.log) · [Повреждение](../../.fortress-test/stage96/package-native-3bce007d3d3e492e9aa1390b02f19eba/stage95_native_damaged_copy_preserves_the_original.log) · [Отказы](../../.fortress-test/stage96/package-native-3bce007d3d3e492e9aa1390b02f19eba/stage95_native_refusals_keep_current_data.log)
+
+Сценарий принудительного переполнения `stage92_native_rescan` завершился тайм-аутом. Диск и индекс сошлись к двум файлам, Windows доставила 57 935 событий без зарегистрированных потерь. В этом прогоне предусловие испытания сверки после потери не возникло. Исторический нативный Release-прогон зафиксировал `native_gaps=1`, `rescans=1` и прошёл сверку двух итоговых записей с восстановлением по SHA-256. Два вызова с неполными именами тестов этапа 9.6 выполнили ноль тестов и исключены из результатов. [Тайм-аут 9.6](../../.fortress-test/stage96/native-840ce153370445bb997aa5e47dd6686a/profile-stage92_native_rescan.stderr.log) · [Нативный Release 9.3](../../.fortress-test/stage93/rescan-release-final.log)
 
 Целевой тест Risk Engine дошёл до 38 переполнений аналитической очереди, зафиксировал неполноту анализа и отсутствие допуска рассмотрения. Другой тест подтвердил сохранение ограничений политики после перезапуска. Первый вызов теста полноты остановился на проверке пути стенда. Успешный запуск использовал отдельный подкаталог требуемого `.fortress-test/stage912`. [Нативный журнал Risk Engine](../../.fortress-test/stage96/risk-6a29c695504b45d5b800108d145f8de0/profile-risk_windows-stage912_content_completeness_native.log) · [Перезапуск](../../.fortress-test/stage96/risk-6a29c695504b45d5b800108d145f8de0/profile-risk_windows-stage912_policy_review_survives_service_restart.log)
 
@@ -29,7 +31,13 @@
 
 `Fortress-0.9.0-windows-x64-setup.exe` собран из `6ba03cf20b8857dd1ce0a13fb2d302d5acb3a7bb` в PowerShell 7 с Inno Setup 7.1.1 и VC Runtime 14.53.36930.0. SHA-256 EXE `7F81697134D6617E66552A57D9C181ED6A88911E0568DF84D271E2EA4955AE24`. Authenticode возвращает `NotSigned`. У трёх EXE подтверждён импорт `VCRUNTIME140.dll`, DLL присутствует в пакете. [Установщик](../../.fortress-test/stage96/package-bc2467f5650b4e01ba2c19d1f8156323/Fortress-0.9.0-windows-x64-setup.exe) · [Манифест](../../.fortress-test/stage96/package-bc2467f5650b4e01ba2c19d1f8156323/manifest.json) · [SHA-256](../../.fortress-test/stage96/package-bc2467f5650b4e01ba2c19d1f8156323/installer.sha256.json) · [Импорты службы](../../.fortress-test/stage96/package-bc2467f5650b4e01ba2c19d1f8156323/fortress-service.imports.txt)
 
-Windows PowerShell 5.1 разобрал синтаксис 23 сценариев. При попытке собрать установщик в дочернем процессе 5.1 в этой среде не разрешались команды системных модулей. Успешная сборка выполнена в PowerShell 7. Автоматический запуск повышенной приёмки на SERJ отклонён до отдельного разрешения. Установка, обновление, фактическая работа SCM, удаление с проверкой состояния и автозапуск на SERJ остаются открытыми. [Журнал успешной сборки](../../.fortress-test/stage96/installer-build-candidate.log) · [Сценарий SCM](../../scripts/check-windows-installation.ps1)
+Размер установщика — 10 131 743 байта. Повторно сверены SHA-256 установщика и пяти файлов состава. Windows PowerShell 5.1 разобрал синтаксис 23 сценариев. При попытке собрать установщик в дочернем процессе 5.1 в этой среде не разрешались команды системных модулей. Успешная сборка выполнена в PowerShell 7. [Повторная сверка](../../.fortress-test/stage96/package-revalidated.json) · [Сборка](../../.fortress-test/stage96/installer-build-candidate.log)
+
+## Установленная служба
+
+После явного разрешения пользователя проверено отсутствие предыдущей службы, каталогов Program Files и ProgramData и ярлыков Fortress. Повышенный запуск через UAC вернул отмену до начала сценария. После попытки `sc.exe query Fortress` вернул 1060, каталоги не появились. Приёмка регистрации, сбоя и восстановления SCM, сохранности ключа и копий и доступа после повторной установки осталась открытой. [Результат UAC и SCM](../../.fortress-test/stage96/scm-uac-attempt.json)
+
+Подготовленный сценарий проверяет установленный состав по хешам, запускает GUI из ярлыка, создаёт контрольную точку через настоящий административный IPC и сравнивает SHA-256 восстановленного файла после двух переустановок. Удаление проверяется сравнением файлов состояния, включая ключ, при остановленной службе. Тестовый пароль передаётся дочерней оснастке по stdin. Итоги автозапуска при реальной загрузке и входе требуют отдельной перезагрузки и наблюдения. [Сценарий](../../scripts/check-windows-installation.ps1) · [Манифест оснастки](../../.fortress-test/stage96/scm-harness.json)
 
 ## Ресурсы
 
@@ -48,7 +56,7 @@ Windows x64 25H2, сборка ОС 26200.8875, испытания на SERJ. Р
 
 ## Регрессия
 
-Проверены форматирование, workspace check, Clippy всех целей с `-D warnings`, Debug и Release. Штатный workspace-прогон даёт 119 пройденных, 0 упавших, 45 ignored, включая новый тест расписания. Отдельно запущены 15 тестов из числа ignored. Из них 14 прошли, 1 не достиг предусловия нативной потери событий. Оставшиеся 30 пропусков сгруппированы ниже. [Штатный журнал](../../.fortress-test/stage96/acceptance-tests.log) · [Clippy](../../.fortress-test/stage96/acceptance-clippy.log) · [Debug](../../.fortress-test/stage96/acceptance-debug.log) · [Release](../../.fortress-test/stage96/acceptance-release.log)
+Проверены форматирование, workspace check, Clippy всех целей с `-D warnings`, Debug и Release. Штатный workspace-прогон даёт 119 пройденных, 0 упавших и 46 ignored с учётом новой оснастки SCM. Отдельно запущены 15 тестов из числа ignored. Из них 14 прошли, 1 не достиг предусловия нативной потери событий. Оставшийся 31 пропуск сгруппирован ниже. [Штатный журнал](../../.fortress-test/stage96/scm-tests.log) · [Clippy](../../.fortress-test/stage96/scm-clippy.log) · [Debug](../../.fortress-test/stage96/scm-debug.log) · [Release](../../.fortress-test/stage96/scm-release.log)
 
 | Пропущено | Причина |
 | ---: | --- |
@@ -56,6 +64,7 @@ Windows x64 25H2, сборка ОС 26200.8875, испытания на SERJ. Р
 | 3 | Экспериментальный Minifilter и испытания на выделенной VM. Драйвер и VM исключены приёмкой. |
 | 7 | Крупные профили, прерывание большой записи, массовый SFTP, GUI-план на 5 000 файлов. Приёмка ограничена умеренной нагрузкой и пройденным 30-минутным сценарием. |
 | 8 | Парные исторические профили, предыдущий бинарник, архивные и компиляторные сценарии, повтор под нагрузкой и профиль экспорта ключей. Использованы текущий профиль, сценарий перезапуска незавершённого анализа и доказательства прошлых этапов. |
+| 1 | Оснастка установленной службы. Повышенный сценарий прервался на запросе UAC до запуска. |
 
 ## Безопасность
 
@@ -74,3 +83,10 @@ Windows x64 25H2, сборка ОС 26200.8875, испытания на SERJ. Р
 5. Проверить RU/EN, CLI, восстановление SHA-256 и обновление пакета с сохранением vault. Зафиксировать сравнительные ресурсы.
 
 До отдельного разрешения выполнены только доступные кросс-проверки. [Linux check](../../.fortress-test/stage96/linux-check.log) · [Linux Clippy](../../.fortress-test/stage96/linux-clippy.log)
+
+## Изменённые файлы
+
+- Пакет Windows. `installers/windows/fortress.iss`, `installers/windows/README.md`, `scripts/build-windows-installer.ps1`, `scripts/check-windows-installation.ps1`.
+- GUI. `crates/gui/src/app.rs`, `crates/gui/src/preferences.rs`, `crates/gui/ui/window.slint`.
+- Нативные сценарии расписания и установленной службы. `crates/service/tests/lifecycle/profile.rs`.
+- Документация. `README.md`, `CHANGELOG.md`, `docs/distribution.md`, `docs/progress.md`, `docs/roadmap.md`, `docs/technical-debt.md`, `docs/user-guide.md`, `docs/decisions/0015-windows-installer.md`, `docs/test-results/stage-9.6.md`, `docs/test-results/windows-final-acceptance.md`.

@@ -2343,6 +2343,119 @@ fn stage9_load_profile() {
 }
 
 #[test]
+#[ignore = "requires the dedicated clean installed SCM instance created by check-windows-installation.ps1"]
+fn stage96_installed_vault() {
+    use std::io::BufRead;
+
+    use fortress_ipc::{BackupMode, BackupPolicy, VerifyTarget};
+    use sha2::{Digest, Sha256};
+
+    let data = PathBuf::from(std::env::var_os("ProgramData").unwrap()).join("Fortress");
+    let root = PathBuf::from(std::env::var_os("FORTRESS_STAGE96_SCM_FIXTURE").unwrap());
+    assert_eq!(root.parent(), Some(data.as_path()));
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let suffix = name.strip_prefix("acceptance-").expect("test fixture name");
+    assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(fs::read(root.join("fixture")).unwrap(), b"FORTRESS-STAGE96");
+    let phase = std::env::var("FORTRESS_STAGE96_SCM_PHASE").unwrap();
+    let disk_record = root.join("snapshot.json");
+    let source = root.join("source");
+    let destination = root.join(&phase);
+    let known = b"Fortress v0.9.0 Windows installation fixture\n";
+    let password = std::io::stdin().lock().lines().next().unwrap().unwrap();
+    let password = Password::new(password);
+    let mut client = Client::new(fortress_ipc::default_endpoint());
+    let Payload::Admin(status) = client
+        .request(Command::Admin(AdminCommand::Status))
+        .unwrap()
+    else {
+        panic!("admin status missing")
+    };
+    if phase == "seed" {
+        assert_eq!(
+            status["enrolled"], false,
+            "expected newly initialized test state"
+        );
+        client
+            .request(Command::Admin(AdminCommand::Enroll(password.clone())))
+            .unwrap();
+    }
+    let Payload::Session(session) = client
+        .request(Command::Admin(AdminCommand::Login(password)))
+        .unwrap()
+    else {
+        panic!("installed service rejected administrative authorization")
+    };
+    client.set_session(session);
+    let policy = BackupPolicy {
+        mode: BackupMode::Manual,
+        ..Default::default()
+    };
+    if phase == "seed" {
+        fs::write(source.join("sample.txt"), b"synthetic initial version").unwrap();
+        let watched = add(&client, &source, false, Vec::new());
+        watching(&client, watched);
+        store_result(
+            &client,
+            BackupCommand::SetPolicy {
+                directory: Some(watched),
+                policy,
+            },
+        );
+        closed_snapshot(&client, watched);
+        fs::write(source.join("sample.txt"), known).unwrap();
+        let point = capture_snapshot(&client, watched);
+        fs::write(
+            disk_record,
+            json!({"source":watched, "snapshot":point}).to_string(),
+        )
+        .unwrap();
+        println!("STAGE96_INSTALLED seed snapshot={point}");
+    } else {
+        assert!(matches!(phase.as_str(), "upgrade" | "reinstall"));
+        let record: Value = serde_json::from_slice(&fs::read(disk_record).unwrap()).unwrap();
+        let watched = serde_json::from_value(record["source"].clone()).unwrap();
+        let point = serde_json::from_value(record["snapshot"].clone()).unwrap();
+        watching(&client, watched);
+        assert_eq!(
+            store_result(
+                &client,
+                BackupCommand::Policy {
+                    directory: Some(watched)
+                }
+            )["policy"],
+            json!(policy)
+        );
+        assert_eq!(
+            backup_job(
+                &client,
+                BackupCommand::Verify {
+                    target: VerifyTarget::Snapshot(point)
+                },
+                Duration::from_secs(15)
+            )["state"],
+            "completed"
+        );
+        let target = add(&client, &destination, false, Vec::new());
+        watching(&client, target);
+        restore_file(&client, point, "sample.txt", target, &destination);
+        let sha = Sha256::digest(known);
+        assert_eq!(
+            Sha256::digest(fs::read(destination.join("verified/sample.txt")).unwrap()),
+            sha
+        );
+        let digest = sha
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        println!("STAGE96_INSTALLED {phase} snapshot={point} sha256={digest}");
+    }
+    client
+        .request(Command::Admin(AdminCommand::Logout))
+        .unwrap();
+}
+
+#[test]
 #[ignore = "native Windows periodic backup and SHA-256 recovery on isolated synthetic data"]
 fn stage96_scheduled_backup() {
     use fortress_ipc::{BackupMode, BackupPolicy};
