@@ -118,7 +118,10 @@ fn main() -> Result<(), slint::PlatformError> {
     result
 }
 
-fn fit_startup_window(window: &slint::Window, native: &Window) -> bool {
+fn fit_window(window: &slint::Window, native: &Window) -> bool {
+    if native.is_maximized() || native.fullscreen().is_some() {
+        return true;
+    }
     let Some(monitor) = native
         .current_monitor()
         .or_else(|| native.primary_monitor())
@@ -134,16 +137,19 @@ fn fit_startup_window(window: &slint::Window, native: &Window) -> bool {
             || beyond_monitor(position.y, outer.height, origin.y, bounds.height)
     });
     if outside || outer.width > bounds.width || outer.height > bounds.height {
-        let width = fitted_side(outer.width, client.width, bounds.width);
-        let height = fitted_side(outer.height, client.height, bounds.height);
+        let margin = (128.0 * native.scale_factor()).ceil() as u32;
+        let width = fitted_side(outer.width, client.width, bounds.width, margin);
+        let height = fitted_side(outer.height, client.height, bounds.height, margin);
+        let outer_width = width.saturating_add(outer.width.saturating_sub(client.width));
+        let outer_height = height.saturating_add(outer.height.saturating_sub(client.height));
         window.set_size(slint::PhysicalSize::new(width, height));
         window.set_position(slint::PhysicalPosition::new(
             origin
                 .x
-                .saturating_add((bounds.width.saturating_sub(width) / 2) as i32),
+                .saturating_add((bounds.width.saturating_sub(outer_width) / 2) as i32),
             origin
                 .y
-                .saturating_add((bounds.height.saturating_sub(height) / 2) as i32),
+                .saturating_add((bounds.height.saturating_sub(outer_height) / 2) as i32),
         ));
     }
     true
@@ -165,7 +171,7 @@ fn track_native_viewport(component: &FortressWindow) {
             {
                 window.with_winit_window(|native| {
                     if !placed {
-                        placed = fit_startup_window(window, native);
+                        placed = fit_window(window, native);
                     }
                     // Queued resize events can describe an earlier size. Read the current client area.
                     let size = native.inner_size();
@@ -182,6 +188,16 @@ fn track_native_viewport(component: &FortressWindow) {
                     );
                 });
             }
+            if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                let weak = weak.clone();
+                // Winit applies the OS-suggested bounds after this handler returns.
+                slint::Timer::single_shot(Duration::from_millis(40), move || {
+                    if let Some(component) = weak.upgrade() {
+                        let window = component.window();
+                        window.with_winit_window(|native| fit_window(window, native));
+                    }
+                });
+            }
             EventResult::Propagate
         });
 }
@@ -194,9 +210,14 @@ fn set_viewport(component: &FortressWindow, size: slint::PhysicalSize, scale: f3
     }
 }
 
-fn fitted_side(outer: u32, inner: u32, extent: u32) -> u32 {
+fn fitted_side(outer: u32, inner: u32, extent: u32, margin: u32) -> u32 {
     let decorations = outer.saturating_sub(inner);
-    inner.min(extent.saturating_sub(decorations).saturating_sub(64).max(1))
+    inner.min(
+        extent
+            .saturating_sub(decorations)
+            .saturating_sub(margin)
+            .max(1),
+    )
 }
 
 fn beyond_monitor(position: i32, size: u32, origin: i32, extent: u32) -> bool {
@@ -211,8 +232,9 @@ mod window_tests {
 
     #[test]
     fn startup_bounds_allow_decorations_and_negative_monitor_origins() {
-        assert_eq!(fitted_side(2336, 2320, 1920), 1840);
-        assert_eq!(fitted_side(1192, 1160, 1920), 1160);
+        assert_eq!(fitted_side(2336, 2320, 1920, 64), 1840);
+        assert_eq!(fitted_side(1192, 1160, 1920, 64), 1160);
+        assert_eq!(fitted_side(1244, 1200, 1080, 224), 812);
         assert!(!beyond_monitor(-1928, 1600, -1920, 1920));
         assert!(beyond_monitor(-1700, 2320, -1920, 1920));
     }
