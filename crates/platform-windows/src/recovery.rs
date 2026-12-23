@@ -25,8 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
     FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_DATA, FileDispositionInfo, GetFileInformationByHandle, READ_CONTROL, ReOpenFile,
-    SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
+    FILE_WRITE_DATA, FileDispositionInfo, GetFileInformationByHandle, READ_CONTROL, SYNCHRONIZE,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -71,13 +71,19 @@ impl Directory {
             file,
             ancestors: Vec::new(),
         };
-        for part in parts {
+        let mut parts = parts.peekable();
+        while let Some(part) = parts.next() {
             let Component::Normal(name) = part else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
             let file = directory.open_at(
                 name,
-                FILE_READ_ATTRIBUTES,
+                FILE_READ_ATTRIBUTES
+                    | if parts.peek().is_none() {
+                        READ_CONTROL
+                    } else {
+                        0
+                    },
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
@@ -98,7 +104,7 @@ impl Directory {
         ancestors.push(self.file.try_clone()?);
         let file = self.open_at(
             name,
-            FILE_READ_ATTRIBUTES,
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             if create { FILE_OPEN_IF } else { FILE_OPEN },
             FILE_DIRECTORY_FILE,
@@ -116,22 +122,8 @@ impl Directory {
         token: &crate::access::ClientToken,
         directory: bool,
     ) -> io::Result<()> {
-        // SAFETY: the anchored handle refers to the existing directory, and a
-        // successful reopen transfers a new handle with permission to query its ACL.
-        let raw = unsafe {
-            ReOpenFile(
-                self.file.as_raw_handle(),
-                READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let handle = unsafe { File::from_raw_handle(raw) };
         token.check_file(
-            &handle,
+            &self.file,
             if directory {
                 FILE_ADD_SUBDIRECTORY
             } else {
