@@ -2584,8 +2584,30 @@ fn verify_installed_windows_access(
     use sha2::{Digest, Sha256};
 
     let source = fixture.join("source");
-    let snapshot = capture_snapshot(client, directory);
-    let denied = add(client, &fixture.join("denied"), false, Vec::new());
+    let capture = backup_job(
+        client,
+        BackupCommand::Create { directory },
+        Duration::from_secs(20),
+    );
+    let snapshot = match capture["state"].as_str() {
+        Some("completed") => capture["snapshot"].as_str().unwrap().parse().unwrap(),
+        // An earlier acceptance attempt may already have captured the same ACLs.
+        Some("unchanged") => closed_snapshot(client, directory),
+        _ => panic!("installed acceptance could not capture the source: {capture}"),
+    };
+    let denied_path = fixture.join("denied");
+    let Payload::DirectoryDashboard(directories) =
+        client.request(Command::DirectoryDashboard).unwrap()
+    else {
+        panic!("missing directory dashboard")
+    };
+    let denied = directories
+        .iter()
+        .find(|item| Path::new(&item.options.path) == denied_path)
+        .map_or_else(
+            || add(client, &denied_path, false, Vec::new()),
+            |item| item.summary.id,
+        );
     watching(client, denied);
     let request = Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
         source: RestoreSource::Snapshot {
@@ -2605,7 +2627,9 @@ fn verify_installed_windows_access(
         "RECOVERY_ACCESS_DENIED"
     );
     assert!(!fixture.join("denied/sample.txt").exists());
-    restore_file(client, snapshot, "restricted.txt", directory, &source);
+    if !source.join("verified/restricted.txt").exists() {
+        restore_file(client, snapshot, "restricted.txt", directory, &source);
+    }
     assert_eq!(
         fs::read(source.join("verified/restricted.txt")).unwrap(),
         b"Restricted synthetic source"
