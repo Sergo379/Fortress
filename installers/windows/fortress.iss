@@ -239,7 +239,9 @@ begin
       '$item=Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue;' +
       'if ($item -and (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) ' +
         '{ throw (''Unsafe package path: ''+$p) };' +
-    '}';
+    // A suppressed Get-Item error for the absent package can still set the
+    // powershell.exe -Command exit status. All terminating checks have passed.
+    '};exit 0';
   RequireSuccess(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoLogo -NoProfile -NonInteractive -Command ' + Quoted(Command));
 end;
