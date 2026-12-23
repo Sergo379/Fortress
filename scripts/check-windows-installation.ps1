@@ -4,7 +4,10 @@ param(
     [Parameter(Mandatory)][string] $Installer,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string] $Sha256,
     [Parameter(Mandatory)][string] $Harness,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string] $HarnessSha256
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string] $HarnessSha256,
+    [string] $UpgradeInstaller,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string] $UpgradeSha256,
+    [switch] $ResumeEmptyPreparation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,14 +16,34 @@ if ((Get-FileHash -LiteralPath $setup).Hash -ine $Sha256) { throw 'Installer has
 $Harness = (Get-Item -LiteralPath $Harness).FullName
 if ((Get-FileHash -LiteralPath $Harness).Hash -ine $HarnessSha256) { throw 'Harness hash mismatch.' }
 $package = Get-Content -LiteralPath (Join-Path (Split-Path $setup) 'manifest.json') -Raw | ConvertFrom-Json
+$upgradePackage = $null
+if ($UpgradeInstaller) {
+    $UpgradeInstaller = (Get-Item -LiteralPath $UpgradeInstaller).FullName
+    if (!$UpgradeSha256 -or (Get-FileHash -LiteralPath $UpgradeInstaller).Hash -ine $UpgradeSha256) {
+        throw 'Upgrade installer hash mismatch.'
+    }
+    $upgradePackage = Get-Content -LiteralPath (Join-Path (Split-Path $UpgradeInstaller) 'manifest.json') -Raw | ConvertFrom-Json
+    if ($upgradePackage.package -eq $package.package) { throw 'The upgrade must select a different package directory.' }
+}
 $program = Join-Path $env:ProgramFiles 'Fortress'
 $data = Join-Path $env:ProgramData 'Fortress'
 $startup = Join-Path ([Environment]::GetFolderPath('CommonStartup')) 'Fortress.lnk'
 $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Fortress.lnk'
-foreach ($path in @($program, $data, $startup, $shortcut)) {
-    if (Test-Path -LiteralPath $path) { throw "Use a clean test installation. Existing path: $path" }
-}
 if (Get-Service -Name Fortress -ErrorAction SilentlyContinue) { throw 'Fortress is already registered.' }
+foreach ($path in @($startup, $shortcut)) {
+    if (Test-Path -LiteralPath $path) { throw "Use a clean test installation. Existing shortcut: $path" }
+}
+foreach ($path in @($program, $data, (Join-Path $data 'state'))) {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+    if (!$item) { continue }
+    if (!$ResumeEmptyPreparation -or !$item.PSIsContainer -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Use a clean test installation. Existing path: $path"
+    }
+    $children = @(Get-ChildItem -LiteralPath $path -Force)
+    if ($path -eq $data) { $children = @($children | Where-Object { $_.Name -ine 'state' }) }
+    if ($children) { throw "Cannot resume a nonempty preparation directory: $path" }
+}
 
 $run = Join-Path (Split-Path -Parent $PSScriptRoot) ".fortress-test\stage96\scm-$([guid]::NewGuid().ToString('N'))"
 $null = New-Item -ItemType Directory -Path $run
@@ -29,6 +52,9 @@ $run
     Installer = $setup
     Sha256 = $Sha256
     PackageCommit = $package.commit
+    UpgradeInstaller = $UpgradeInstaller
+    UpgradeSha256 = $UpgradeSha256
+    UpgradeCommit = $upgradePackage.commit
     Harness = $Harness
     HarnessSha256 = $HarnessSha256
     Expected = 'SCM recovery, installed hashes, authenticated backup and restoration after reinstall and removal'
@@ -193,8 +219,16 @@ if ($next.State -ne 'Running' -or $next.ProcessId -eq $normalRestart.ProcessId) 
 $clock.ElapsedMilliseconds | Set-Content -LiteralPath (Join-Path $run 'crash-restart-ms')
 $null = Read-Fortress 'restarted'
 
-Run-Setup $setup 'reinstall' '/TASKS=logon'
-$null = Read-Fortress 'reinstalled'
+if ($upgradePackage) {
+    Run-Setup $UpgradeInstaller 'upgrade' '/TASKS=logon'
+    $package = $upgradePackage
+    $setup = $UpgradeInstaller
+    $upgraded = Read-Fortress 'upgraded'
+    if ($upgraded.PathName -eq $original.PathName) { throw 'SCM did not switch to the upgrade package.' }
+} else {
+    Run-Setup $setup 'reinstall' '/TASKS=logon'
+    $null = Read-Fortress 'reinstalled'
+}
 if ((Get-FileHash -LiteralPath $keyPath).Hash -cne $keyHash) { throw 'Vault key changed during reinstall.' }
 Run-Vault 'upgrade'
 Remove-TestInstallation 'uninstall'

@@ -118,7 +118,8 @@ var
   Code: Integer;
 begin
   Code := 0;
-  if not Exec(Filename, Parameters, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code)
+  if not ExecAndLogOutput(Filename, Parameters, ExpandConstant('{sys}'), SW_HIDE,
+       ewWaitUntilTerminated, Code, nil)
      or (Code <> 0) then
     RaiseException(Filename + ' returned ' + IntToStr(Code) + ' (' + Parameters + ')');
 end;
@@ -210,15 +211,26 @@ begin
   Command :=
     '$ErrorActionPreference=''Stop'';' +
     'Import-Module (Join-Path $PSHOME ''Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'');' +
+    // NTFS may reorder explicit allow ACEs. Compare their complete binary forms,
+    // with the owner and protected-DACL flag checked separately.
+    'function Rules($acl) {' +
+      '$sd=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0);' +
+      'if ($null -eq $sd.DiscretionaryAcl) { throw ''Expected a non-null DACL.'' };' +
+      '$entries=foreach ($ace in $sd.DiscretionaryAcl) {' +
+        '$bytes=New-Object byte[] $ace.BinaryLength; $ace.GetBinaryForm($bytes,0); [Convert]::ToBase64String($bytes)' +
+      '}; ($entries | Sort-Object) -join '','' ' +
+    '};' +
     'function Ensure([string]$p,[string]$s) {' +
       '$acl=New-Object Security.AccessControl.DirectorySecurity;' +
       '$acl.SetSecurityDescriptorSddlForm(''O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)''+$s);' +
-      '$sections=[Security.AccessControl.AccessControlSections]''Owner,Access'';' +
       '$item=Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue;' +
       'if (!$item) { $null=[IO.Directory]::CreateDirectory($p,$acl); $item=Get-Item -LiteralPath $p -Force };' +
-      'if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ' +
-          '((Get-Acl -LiteralPath $p).GetSecurityDescriptorSddlForm($sections) -cne ' +
-           '$acl.GetSecurityDescriptorSddlForm($sections))) { throw (''Unsafe directory: ''+$p) };' +
+      'if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) ' +
+        '{ throw (''Unsafe directory path: ''+$p) };' +
+      '$actual=Get-Acl -LiteralPath $p;' +
+      'if (!$actual.AreAccessRulesProtected -or ' +
+          '$actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne ''S-1-5-32-544'' -or ' +
+          '(Rules $actual) -cne (Rules $acl)) { throw (''Unexpected directory owner or permissions: ''+$p) };' +
     '};' +
     'Ensure ' + PathArgument(ProgramRoot) + ' ''(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;LS)'';' +
     'Ensure ' + PathArgument(ExpandConstant('{commonappdata}\Fortress')) + ' ''' + ServiceRead + ''';' +
