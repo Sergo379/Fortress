@@ -1808,14 +1808,16 @@ impl App {
                 .collect();
         }
         if remote["state"] == "transferring" {
-            view.progress_label = p
-                .t("Remote job running", "Выполняется удалённое задание")
-                .into();
             let total = remote["total_objects"].as_u64().unwrap_or(0);
-            if total > 0 {
-                let waiting = remote["remaining_objects"].as_u64().unwrap_or(0);
-                view.progress = total.saturating_sub(waiting) as f32 / total as f32;
-            }
+            let done = remote["remaining_objects"]
+                .as_u64()
+                .map(|waiting| total.saturating_sub(waiting));
+            (view.progress, view.progress_label) = super::measured_progress(
+                p.t("SFTP transfer", "Передача SFTP"),
+                done,
+                Some(total),
+                p.t("objects", "объектов"),
+            );
         }
         Ok(())
     }

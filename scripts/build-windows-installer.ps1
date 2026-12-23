@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1')
 $root = Split-Path -Parent $PSScriptRoot
 $Compiler = (Get-Item -LiteralPath $Compiler).FullName
@@ -39,7 +40,7 @@ try {
     }
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"$').Matches.Groups[1].Value
     if (!$version) { throw 'Cannot identify product version.' }
-    $scratch = Join-Path $root ".fortress-test\stage96\package-$([guid]::NewGuid().ToString('N'))"
+    $scratch = New-FortressRunDirectory -Parent (Join-Path $root '.fortress-test\stage96') -Purpose 'package'
     $payload = Join-Path $scratch 'payload'
     $null = New-Item -ItemType Directory -Path $payload
     $entries = @('fortress-service', 'fortress-gui', 'fortress-cli')
@@ -99,7 +100,7 @@ try {
         "/DNoticeHash=$($hashes['NOTICE.txt'])", 'installers/windows/fortress.iss')
     & $Compiler @compilerArguments
     if ($LASTEXITCODE -ne 0) { throw "Installer compiler returned $LASTEXITCODE." }
-    $setup = Join-Path $scratch "Fortress-$version-windows-x64-setup.exe"
+    $setup = Join-Path $scratch "FORTRESS_Setup_v$version.exe"
     Get-FileHash -LiteralPath $setup -Algorithm SHA256 | Select-Object Hash,Path |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $scratch 'installer.sha256.json') -Encoding UTF8
     Get-Item -LiteralPath $setup

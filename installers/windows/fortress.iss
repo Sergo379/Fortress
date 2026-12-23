@@ -11,6 +11,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=no
 UsePreviousTasks=yes
+SetupIconFile=..\..\crates\gui\ui\icons\fortress.ico
+UninstallDisplayIcon={code:PackageDir}\fortress-gui.exe
 PrivilegesRequired=admin
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
@@ -19,7 +21,7 @@ SetupMutex=Global\FortressSetup
 UninstallLogMode=append
 CloseApplications=no
 RestartApplications=no
-OutputBaseFilename=Fortress-{#ProductVersion}-windows-x64-setup
+OutputBaseFilename=FORTRESS_Setup_v{#ProductVersion}
 Compression=lzma2
 SolidCompression=yes
 
@@ -39,6 +41,7 @@ ru.UninstallError=Не удалось остановить или удалить
 
 [Tasks]
 Name: "logon"; Description: "{cm:LaunchAtLogon}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#Payload}\fortress-service.exe"; DestDir: "{code:PackageDir}"; Flags: onlyifdoesntexist
@@ -50,6 +53,7 @@ Source: "{#Payload}\NOTICE.txt"; DestDir: "{code:PackageDir}"; Flags: onlyifdoes
 [Icons]
 Name: "{commonprograms}\Fortress"; Filename: "{code:PackageDir}\fortress-gui.exe"; WorkingDir: "{code:PackageDir}"
 Name: "{commonstartup}\Fortress"; Filename: "{code:PackageDir}\fortress-gui.exe"; WorkingDir: "{code:PackageDir}"; Tasks: logon
+Name: "{commondesktop}\Fortress"; Filename: "{code:PackageDir}\fortress-gui.exe"; WorkingDir: "{code:PackageDir}"; Tasks: desktopicon
 
 [Run]
 Filename: "{code:PackageDir}\fortress-gui.exe"; WorkingDir: "{code:PackageDir}"; Description: "{cm:OpenFortress}"; Flags: postinstall skipifsilent unchecked runasoriginaluser nowait

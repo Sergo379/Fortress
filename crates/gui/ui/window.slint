@@ -5,6 +5,7 @@ export { Design }
 export struct Entry {
     id: string, name: string, summary: string, value: string, state: string,
     tone: int, selected: bool, checkable: bool, folder: bool,
+    progress: float, progress-label: string,
 }
 export struct Action { id: string, label: string, emphasis: bool, enabled: bool }
 export struct Metric { label: string, value: string, foot: string }
@@ -28,8 +29,8 @@ component Record inherits Rectangle {
     in property <bool> with-value: true;
     callback activated(string);
     callback toggled(string);
-    min-height: 54px;
-    preferred-height: 54px;
+    min-height: item.progress-label == "" ? 54px : 82px;
+    preferred-height: self.min-height;
     background: item.selected || hit.has-hover ? Design.selected : Design.paper;
     border-color: focus.has-focus ? Design.accent : transparent;
     border-width: focus.has-focus ? 2px : 0px;
@@ -64,6 +65,12 @@ component Record inherits Rectangle {
             horizontal-stretch: 1;
             Text { text: root.item.name; color: Design.ink; font-size: 14px; font-weight: 650; overflow: elide; }
             if root.item.summary != "": Text { text: root.item.summary; color: Design.muted; font-size: 12px; overflow: elide; }
+            if root.item.progress-label != "": Text {
+                text: root.item.progress-label; color: Design.ink; font-size: 12px; overflow: elide;
+            }
+            if root.item.progress-label != "": ProgressIndicator {
+                height: 6px; progress: max(0, root.item.progress); indeterminate: root.item.progress < 0;
+            }
         }
         if root.with-value && root.item.value != "": Text {
             min-width: 58px; max-width: 128px;
@@ -81,7 +88,7 @@ component Record inherits Rectangle {
 
 export component FortressWindow inherits Window {
     title: "Fortress";
-    icon: @image-url("icons/shield.svg");
+    icon: @image-url("icons/fortress.svg");
     preferred-width: 1160px;
     preferred-height: 680px;
     min-width: 640px;
@@ -274,9 +281,9 @@ export component FortressWindow inherits Window {
             }
             if root.screen.progress-label != "": HorizontalLayout {
                 height: 25px; spacing: 12px;
-                Text { text: root.screen.progress-label; color: Design.ink; font-size: 12px; vertical-alignment: center; }
+                Text { text: root.screen.progress-label; color: Design.ink; font-size: 12px; vertical-alignment: center; horizontal-stretch: 2; overflow: elide; }
                 ProgressIndicator {
-                    horizontal-stretch: 1; progress: root.screen.progress;
+                    horizontal-stretch: 1; progress: max(0, root.screen.progress);
                     indeterminate: root.screen.progress < 0;
                 }
             }

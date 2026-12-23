@@ -47,6 +47,7 @@ enum Dialog {
     Login,
     Enroll,
     Folder,
+    RenameDirectory,
     Remove,
     Prepare,
     Destination,
@@ -464,6 +465,7 @@ impl App {
                 }
             }
             "add" => self.open(Dialog::Folder),
+            "rename-directory" => self.open(Dialog::RenameDirectory),
             "pick" => match crate::picker::directory(stopped) {
                 Ok(Some(path)) => self.field = Some(path.into()),
                 Ok(None) => {}
@@ -816,6 +818,12 @@ impl App {
                     "Folder added. Check the initial backup.",
                     "Каталог добавлен. Проверьте первичную копию.",
                 );
+            }
+            Dialog::RenameDirectory => {
+                self.session.request(Command::RenameDirectory {
+                    id: self.directory.ok_or_else(invalid)?,
+                    name: first.trim().to_owned(),
+                })?;
             }
             Dialog::Remove => {
                 self.session.request(Command::Remove {
@@ -1503,7 +1511,7 @@ impl App {
                 let mut row_view = entry(
                     id,
                     text(&row["summary"], "name"),
-                    text(&row["options"], "path"),
+                    &display_path(text(&row["options"], "path")),
                     p.state(level),
                     p.state(state),
                     tone(state),
@@ -1537,7 +1545,7 @@ impl App {
             screen.detail_title = text(&selected["summary"], "name").into();
             screen.detail = format!(
                 "{}\n\n{} · {}\n{} {}\n{} {}{}",
-                text(&selected["options"], "path"),
+                display_path(text(&selected["options"], "path")),
                 p.state(state),
                 p.state(text(&selected["options"], "profile")),
                 p.t("Last complete backup", "Последняя полная копия"),
@@ -1595,6 +1603,11 @@ impl App {
             }
             screen.detail_actions = vec![
                 action("backup", p.t("Back up now", "Создать копию"), true),
+                action(
+                    "rename-directory",
+                    p.t("Change display name", "Изменить имя"),
+                    false,
+                ),
                 action(
                     if state == "paused" { "resume" } else { "pause" },
                     if state == "paused" {
@@ -1942,21 +1955,121 @@ fn active_job(state: &str) -> bool {
     )
 }
 
-fn progress(screen: &mut Screen, job: &Value, done: &str, total: &str, p: Preferences) {
-    if active_job(text(job, "state")) {
-        screen.progress_label = format!(
-            "{} · {} / {}",
-            p.state(text(job, "state")),
-            number(job, done),
-            number(job, total)
-        )
-        .into();
-        screen.progress = job[done]
-            .as_u64()
-            .zip(job[total].as_u64())
-            .filter(|(_, total)| *total > 0)
-            .map_or(-1.0, |(done, total)| (done as f32 / total as f32).min(1.0));
+fn measured_progress(
+    state: &str,
+    done: Option<u64>,
+    total: Option<u64>,
+    unit: &str,
+) -> (f32, SharedString) {
+    match done.zip(total).filter(|(_, total)| *total > 0) {
+        Some((done, total)) => {
+            let percent = ((u128::from(done) * 100 / u128::from(total)).min(99)) as u8;
+            (
+                f32::from(percent) / 100.0,
+                format!("{state} · {percent}% · {done} / {total} {unit}").into(),
+            )
+        }
+        None => (-1.0, state.into()),
     }
+}
+
+fn progress(screen: &mut Screen, job: &Value, done: &str, total: &str, p: Preferences) {
+    let state = text(job, "state");
+    let unit = if done == "processed_bytes" {
+        p.t("bytes", "байт")
+    } else {
+        p.t("files", "файлов")
+    };
+    if active_job(state) {
+        (screen.progress, screen.progress_label) = measured_progress(
+            p.state(state),
+            job[done].as_u64(),
+            job[total].as_u64(),
+            unit,
+        );
+    } else if state == "completed" {
+        (screen.progress, screen.progress_label) =
+            (1.0, format!("{} · 100%", p.state(state)).into());
+    }
+}
+
+fn job_progress(entry: &mut Entry, row: &Value, done: &str, total: &str, unit: &str) {
+    if active_job(text(row, "state")) {
+        (entry.progress, entry.progress_label) = measured_progress(
+            entry.state.as_str(),
+            row[done].as_u64(),
+            row[total].as_u64(),
+            unit,
+        );
+    }
+}
+
+fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(tail) = path.strip_prefix(r"\\?\") else {
+        return path.into();
+    };
+    if let Some(unc) = tail
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+    {
+        return format!(r"\\{}", &tail[unc.len()..]).into();
+    }
+    if matches!(
+        tail.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+    ) {
+        return tail.into();
+    }
+    path.into()
+}
+
+#[test]
+fn ui_progress_does_not_finish_before_the_service() {
+    let prefs = Preferences::default();
+    let mut screen = Screen::default();
+    progress(
+        &mut screen,
+        &serde_json::json!({"state":"verifying","processed":4,"total":4}),
+        "processed",
+        "total",
+        prefs,
+    );
+    assert_eq!(screen.progress, 0.99);
+    progress(
+        &mut screen,
+        &serde_json::json!({"state":"running","processed":0,"total":0}),
+        "processed",
+        "total",
+        prefs,
+    );
+    assert!(screen.progress < 0.0);
+    progress(
+        &mut screen,
+        &serde_json::json!({"state":"completed"}),
+        "processed",
+        "total",
+        prefs,
+    );
+    assert_eq!(screen.progress, 1.0);
+    let mut failed = Screen::default();
+    progress(
+        &mut failed,
+        &serde_json::json!({"state":"failed","processed":4,"total":4}),
+        "processed",
+        "total",
+        prefs,
+    );
+    assert!(failed.progress_label.is_empty());
+}
+
+#[test]
+fn display_paths_keep_the_native_path_untouched() {
+    assert_eq!(display_path(r"\\?\C:\Users\Fortress"), r"C:\Users\Fortress");
+    assert_eq!(display_path(r"\\?\UNC\server\share"), r"\\server\share");
+    assert_eq!(
+        display_path(r"\\?\Volume{example}\"),
+        r"\\?\Volume{example}\"
+    );
 }
 
 impl App {
@@ -2095,16 +2208,12 @@ impl App {
                     let steps = &job["planning"];
                     let done = steps["processed_steps"].as_u64().unwrap_or_default();
                     let total = steps["total_steps"].as_u64().unwrap_or_default();
-                    screen.progress_label = if total == 0 {
-                        p.state("planning").into()
-                    } else {
-                        format!("{} · {done} / {total}", p.state("planning")).into()
-                    };
-                    screen.progress = if total == 0 {
-                        -1.0
-                    } else {
-                        (done as f32 / total as f32).min(1.0)
-                    };
+                    (screen.progress, screen.progress_label) = measured_progress(
+                        p.state("planning"),
+                        Some(done),
+                        Some(total),
+                        p.t("steps", "шагов"),
+                    );
                     screen.detail_actions = vec![action(
                         "cancel-job",
                         p.t("Cancel plan", "Отменить план"),
@@ -2676,7 +2785,7 @@ impl App {
             text(row, "name"),
             &format!(
                 "{} · {} · {} {}",
-                text(row, "path"),
+                display_path(text(row, "path")),
                 p.date(row["backed_up_utc_ms"].as_i64()),
                 number(row, "snapshot_count"),
                 p.t("points", "точек")
@@ -2690,27 +2799,37 @@ impl App {
     fn job_row(&self, row: &Value) -> Entry {
         let p = self.prefs;
         let state = text(row, "state");
-        entry(
+        let mut view = entry(
             text(row, "id"),
             p.t("Recovery job", "Задание восстановления"),
             &p.date(row["created_utc_ms"].as_i64()),
             &size(row["total_bytes"].as_u64()),
             p.state(state),
             tone(state),
-        )
+        );
+        job_progress(
+            &mut view,
+            row,
+            "processed_bytes",
+            "estimated_staging_input_bytes",
+            p.t("bytes", "байт"),
+        );
+        view
     }
 
     fn backup_row(&self, row: &Value) -> Entry {
         let p = self.prefs;
         let state = text(row, "state");
-        entry(
+        let mut view = entry(
             text(row, "id"),
             p.state(text(row, "kind")),
             &p.date(row["created_utc_ms"].as_i64()),
             &format!("{} / {}", number(row, "processed"), number(row, "total")),
             p.state(state),
             tone(state),
-        )
+        );
+        job_progress(&mut view, row, "processed", "total", p.t("files", "файлов"));
+        view
     }
 
     fn journal_row(&self, index: usize, row: &Value) -> Entry {
@@ -2878,6 +2997,11 @@ impl App {
                     p.t("Top level only", "Только верхний уровень"),
                 ]);
                 view.submit = tr("Add directory", "Добавить каталог");
+            }
+            Dialog::RenameDirectory => {
+                view.title = tr("Change directory display name", "Изменить имя каталога");
+                view.field = tr("New display name", "Новое имя");
+                view.submit = tr("Save name", "Сохранить имя");
             }
             Dialog::Remove => {
                 view.title = tr("Remove from monitoring?", "Исключить из мониторинга?");

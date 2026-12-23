@@ -666,6 +666,20 @@ impl Manager {
                     .write("INFO", "DIRECTORY_ADDED", Some(id), None);
                 Ok(Payload::Added { id })
             }
+            Command::RenameDirectory { id, name } => {
+                let index = self.index(id)?;
+                let name = name.trim();
+                if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                    return Err(ReplyError::code("CONFIG_INVALID_OPTIONS"));
+                }
+                let mut settings = self.settings.clone();
+                settings.directories[index].options.name = name.to_owned();
+                self.persist(settings)?;
+                self.entries[index].saved.options.name = name.to_owned();
+                self.journal
+                    .write("INFO", "DIRECTORY_RENAMED", Some(id), None);
+                Ok(Payload::Done)
+            }
             Command::Remove { id } => {
                 let index = self.index(id)?;
                 let mut settings = self.settings.clone();

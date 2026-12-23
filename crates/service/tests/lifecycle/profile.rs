@@ -2362,7 +2362,13 @@ fn stage96_installed_vault() {
     for (directory, prefix) in [(run, "scm-"), (root.as_path(), "acceptance-")] {
         let name = directory.file_name().unwrap().to_str().unwrap();
         let suffix = name.strip_prefix(prefix).expect("test fixture name");
-        assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let legacy = suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let dated = prefix == "scm-"
+            && suffix.split('-').map(str::len).eq([8, 6, 3])
+            && suffix
+                .bytes()
+                .all(|byte| byte == b'-' || byte.is_ascii_digit());
+        assert!(legacy || dated);
     }
     assert_eq!(fs::read(root.join("fixture")).unwrap(), b"FORTRESS-STAGE96");
     let phase = std::env::var("FORTRESS_STAGE96_SCM_PHASE").unwrap();

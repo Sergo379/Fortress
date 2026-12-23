@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $setup = (Get-Item -LiteralPath $Installer).FullName
 if ((Get-FileHash -LiteralPath $setup).Hash -ine $Sha256) { throw 'Installer hash mismatch.' }
 $Harness = (Get-Item -LiteralPath $Harness).FullName
@@ -47,8 +48,7 @@ foreach ($path in @($program, $data, (Join-Path $data 'state'))) {
     if ($children) { throw "Cannot resume a nonempty preparation directory: $path" }
 }
 
-$run = Join-Path (Split-Path -Parent $PSScriptRoot) ".fortress-test\stage96\scm-$([guid]::NewGuid().ToString('N'))"
-$null = New-Item -ItemType Directory -Path $run
+$run = New-FortressRunDirectory -Parent (Join-Path (Split-Path -Parent $PSScriptRoot) '.fortress-test\stage96') -Purpose 'scm'
 $run
 @{
     Installer = $setup

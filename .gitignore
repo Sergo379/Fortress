@@ -1,6 +1,7 @@
 /target/
 /.cargo-cache/
 /.fortress-test/
+/dist/
 .env
 .env.*
 *.local.toml

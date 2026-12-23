@@ -68,6 +68,7 @@ pub enum Command {
     Configuration(ConfigurationCommand),
     Admin(AdminCommand),
     Add(DirectoryOptions),
+    RenameDirectory { id: DirectoryId, name: String },
     Remove { id: DirectoryId },
     Pause { id: DirectoryId },
     Resume { id: DirectoryId },
@@ -86,7 +87,11 @@ impl Command {
         }
         matches!(
             self,
-            Self::Add(_) | Self::Remove { .. } | Self::Pause { .. } | Self::Resume { .. }
+            Self::Add(_)
+                | Self::RenameDirectory { .. }
+                | Self::Remove { .. }
+                | Self::Pause { .. }
+                | Self::Resume { .. }
         )
     }
 
