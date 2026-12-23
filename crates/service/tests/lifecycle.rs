@@ -1408,7 +1408,7 @@ fn directories_are_independent_persist_and_recover_after_unavailability() {
     watching(&client, a);
     watching(&client, b);
 
-    let old_path = details(&client, a).summary.path;
+    let old_path = details(&client, a).options.path;
     assert_eq!(
         client
             .request(Command::RenameDirectory {
@@ -1428,10 +1428,10 @@ fn directories_are_independent_persist_and_recover_after_unavailability() {
             .unwrap(),
         Payload::Done
     );
-    let summary = details(&client, a).summary;
-    assert_eq!(summary.name, "Рабочие файлы");
-    assert_eq!(summary.path, old_path);
-    assert_eq!(summary.state, MonitoringState::Watching);
+    let directory = details(&client, a);
+    assert_eq!(directory.summary.name, "Рабочие файлы");
+    assert_eq!(directory.options.path, old_path);
+    assert_eq!(directory.summary.state, MonitoringState::Watching);
 
     let folder = first.join("nested");
     fs::create_dir(&folder).unwrap();
@@ -1523,10 +1523,10 @@ fn directories_are_independent_persist_and_recover_after_unavailability() {
     service.stop();
     service = fixture.start(true);
     let client = fixture.administrator();
-    let summary = details(&client, a).summary;
-    assert_eq!(summary.state, MonitoringState::Paused);
-    assert_eq!(summary.name, "Рабочие файлы");
-    assert_eq!(summary.path, old_path);
+    let directory = details(&client, a);
+    assert_eq!(directory.summary.state, MonitoringState::Paused);
+    assert_eq!(directory.summary.name, "Рабочие файлы");
+    assert_eq!(directory.options.path, old_path);
     watching(&client, b);
     assert_eq!(
         client.request(Command::Remove { id: b }).unwrap(),

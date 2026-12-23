@@ -17,7 +17,7 @@ $runtime = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC
 .\scripts\build-windows-installer.ps1 -Compiler $compiler -VcRuntime $runtime -Commit HEAD
 ~~~
 
-Сценарий проверяет подписи компилятора и CRT, выбирает бинарники по JSON Cargo и создаёт `Fortress-0.9.0-windows-x64-setup.exe`, `manifest.json` и `installer.sha256.json` в новом каталоге `.fortress-test/stage96/package-*`. Итоговый SHA-256 относится к конкретной сборке. У выпуска нет доверенной Authenticode-подписи. Сверьте SHA-256 перед запуском и соблюдайте действующие правила Windows и организации.
+Сценарий проверяет подписи компилятора и CRT, выбирает бинарники по JSON Cargo и создаёт `FORTRESS_Setup_v0.9.0.exe`, `manifest.json` и `installer.sha256.json` в новом каталоге `.fortress-test/stage96/package-YYYYMMDD-HHmmss-NNN`. Комплект в `dist/FORTRESS_Windows_v0.9.0` сопровождается SHA-256, метаданными и инструкцией. SHA-256 относится к конкретной сборке. У выпуска нет доверенной Authenticode-подписи. Сверьте SHA-256 перед запуском и соблюдайте действующие правила Windows и организации. [Краткая инструкция](test-results/stage-9.6.1-install.md)
 
 ### Установка и обслуживание
 
