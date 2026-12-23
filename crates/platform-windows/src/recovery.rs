@@ -22,10 +22,11 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
-    SYNCHRONIZE, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_DATA, FileDispositionInfo, GetFileInformationByHandle, READ_CONTROL, ReOpenFile,
+    SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -110,6 +111,39 @@ impl Directory {
         file_identity(&self.file)
     }
 
+    pub fn check_create(
+        &self,
+        token: &crate::access::ClientToken,
+        directory: bool,
+    ) -> io::Result<()> {
+        // SAFETY: the anchored handle refers to the existing directory, and a
+        // successful reopen transfers a new handle with permission to query its ACL.
+        let raw = unsafe {
+            ReOpenFile(
+                self.file.as_raw_handle(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = unsafe { File::from_raw_handle(raw) };
+        token.check_file(
+            &handle,
+            if directory {
+                FILE_ADD_SUBDIRECTORY
+            } else {
+                FILE_ADD_FILE
+            },
+        )
+    }
+
+    pub fn check_replace(file: &File, token: &crate::access::ClientToken) -> io::Result<()> {
+        token.check_file(file, FILE_WRITE_DATA | DELETE)
+    }
+
     pub(crate) fn nt_name(&self) -> io::Result<Vec<u16>> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
@@ -160,8 +194,8 @@ impl Directory {
     pub fn temporary(&self, name: &OsStr) -> io::Result<File> {
         self.open_at(
             name,
-            GENERIC_READ | GENERIC_WRITE | DELETE,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            GENERIC_READ | GENERIC_WRITE | DELETE | WRITE_DAC,
+            0,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE,
             true,

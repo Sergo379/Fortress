@@ -103,7 +103,7 @@ pub fn capture(
     work.execute_batch(
         "CREATE TEMP TABLE captured(path TEXT PRIMARY KEY, version TEXT,
         tracked TEXT, identity TEXT, object TEXT, modified INTEGER, changed INTEGER,
-        backed_up INTEGER, readonly INTEGER) WITHOUT ROWID;",
+        backed_up INTEGER, readonly INTEGER, windows_access TEXT) WITHOUT ROWID;",
     )
     .map_err(sql)?;
     {
@@ -115,7 +115,7 @@ pub fn capture(
             .map_err(sql)?;
         let mut rows = scan.query([]).map_err(sql)?;
         let mut put = work
-            .prepare("INSERT INTO captured VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
+            .prepare("INSERT INTO captured VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")
             .map_err(sql)?;
         let context = CaptureContext {
             store,
@@ -135,8 +135,8 @@ pub fn capture(
                 .map(|value| serde_json::from_str(&value))
                 .transpose()
                 .map_err(io::Error::other)?;
-            let file = if is_directory {
-                None
+            let (file, access) = if is_directory {
+                (None, None)
             } else {
                 let plan = FilePlan {
                     path: &path,
@@ -149,7 +149,7 @@ pub fn capture(
                     result = capture_file(db, &context, &plan, &mut used);
                 }
                 match result {
-                    Ok((file, bytes)) => {
+                    Ok((file, bytes, access)) => {
                         files += 1;
                         logical = logical
                             .checked_add(file.length)
@@ -157,13 +157,13 @@ pub fn capture(
                         physical = physical
                             .checked_add(bytes)
                             .ok_or_else(|| objects::invalid("physical size overflow"))?;
-                        Some(file)
+                        (Some(file), access)
                     }
                     Err(CaptureError::Source(error))
                         if error.kind() != io::ErrorKind::Interrupted =>
                     {
                         skipped += 1;
-                        None
+                        (None, None)
                     }
                     Err(error) => return Err(error.into_io()),
                 }
@@ -182,7 +182,8 @@ pub fn capture(
                     new.map(|f| f.modified),
                     new.map(|f| f.changed),
                     new.map(|f| f.backed_up),
-                    new.map(|f| f.readonly)
+                    new.map(|f| f.readonly),
+                    access
                 ])
                 .map_err(sql)?;
                 manifest.add(&Entry { path, file })?;
@@ -224,7 +225,7 @@ pub fn capture(
     {
         let mut staged = scratch
             .prepare(
-                "SELECT path,version,tracked,identity,object,modified,changed,backed_up,readonly
+                "SELECT path,version,tracked,identity,object,modified,changed,backed_up,readonly,windows_access
             FROM captured ORDER BY path",
             )
             .map_err(sql)?;
@@ -266,6 +267,13 @@ pub fn capture(
                         row.get::<_, bool>(8).map_err(sql)?
                     ])
                     .map_err(sql)?;
+                #[cfg(windows)]
+                if let (Some(version), Some(access)) = (
+                    version_id.as_deref(),
+                    row.get::<_, Option<String>>(9).map_err(sql)?,
+                ) {
+                    db::save_access(&tx, &store.keys, version, &access)?;
+                }
             }
             insert
                 .execute(params![snapshot, path, version_id])
@@ -351,7 +359,7 @@ fn capture_file(
     context: &CaptureContext<'_>,
     plan: &FilePlan<'_>,
     used: &mut u64,
-) -> Result<(FileRef, u64), CaptureError> {
+) -> Result<(FileRef, u64, Option<String>), CaptureError> {
     use CaptureError::{Source, Store as Failure};
     let CaptureContext {
         store,
@@ -363,10 +371,24 @@ fn capture_file(
     let relative = Path::new(plan.path);
     let mut file = fs::native::read_source(root, relative).map_err(Source)?;
     let mark = fs::mark(&file).map_err(Source)?;
+    #[cfg(windows)]
+    let access = fortress_platform_windows::access::capture(&file).ok();
+    #[cfg(not(windows))]
+    let access = None;
     let same_identity = plan.prior.filter(|file| {
         file.identity == mark.identity && !request.changes.removed.contains(plan.path)
     });
+    #[cfg(windows)]
+    let unchanged_access = match same_identity {
+        Some(prior) => {
+            db::windows_access(db, &store.keys, &prior.version).map_err(Failure)? == access
+        }
+        None => false,
+    };
+    #[cfg(not(windows))]
+    let unchanged_access = true;
     if let Some(prior) = same_identity
+        && unchanged_access
         && !request.changes.full
         && !request.changes.paths.contains(plan.path)
         && prior.matches(&mark)
@@ -388,7 +410,7 @@ fn capture_file(
                         && metadata.len() == prior.physical =>
                 {
                     fs::restate(root, relative, &file, &mark).map_err(Source)?;
-                    return Ok((prior.clone(), 0));
+                    return Ok((prior.clone(), 0, None));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     db::mark_object(db, &prior.object, "missing").map_err(Failure)?;
@@ -460,10 +482,11 @@ fn capture_file(
         (object, physical)
     };
     if let Some(prior) = same_identity
+        && unchanged_access
         && prior.object == object.id
         && prior.matches(&mark)
     {
-        return Ok((prior.clone(), allocated));
+        return Ok((prior.clone(), allocated, None));
     }
     let tracked = if let Some(prior) = same_identity {
         Some(prior.tracked.clone())
@@ -481,7 +504,7 @@ fn capture_file(
             .map_err(sql)
             .map_err(Failure)?
     };
-    Ok((new_version(&mark, tracked, object), allocated))
+    Ok((new_version(&mark, tracked, object), allocated, access))
 }
 
 fn new_version(mark: &Mark, tracked: Option<String>, object: Object) -> FileRef {

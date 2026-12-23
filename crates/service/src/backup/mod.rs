@@ -291,7 +291,7 @@ impl Backup {
         let unknown_files = maintenance::recover(&mut connection, &store, &gate)?;
         database::sync_directories(&mut connection, directories.iter().map(|item| item.id))?;
         recovery::directory_names(&connection, directories)?;
-        recovery::reconcile(&connection, directories, &gate)?;
+        recovery::reconcile(&connection, &store, directories, &gate)?;
         let signals = Arc::new(Signals::default());
         signals.update(directories.to_vec());
         Ok(Self {

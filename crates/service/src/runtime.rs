@@ -226,6 +226,14 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                     }
                     match command {
                         Command::Recovery(command) => {
+                            let authority = backup::recovery::Authority::from(peer.service_account);
+                            #[cfg(windows)]
+                            let authority = if options.system && !peer.service_account {
+                                peer.recovery_token
+                                    .map_or(authority, backup::recovery::Authority::Operator)
+                            } else {
+                                authority
+                            };
                             #[cfg(windows)]
                             let capture = match &command {
                                 fortress_ipc::RecoveryCommand::SetPolicy {
@@ -255,7 +263,7 @@ pub fn run(options: Options, stop: Stop, report: &mut dyn FnMut(ServiceState)) -
                             let result = stage
                                 .as_ref()
                                 .ok_or_else(|| ReplyError::code("BACKUP_UNAVAILABLE"))?
-                                .recovery_command(command, peer.service_account, root);
+                                .recovery_command(command, authority, root);
                             #[cfg(windows)]
                             if result.is_ok()
                                 && let Some((directory, revision, file)) = capture

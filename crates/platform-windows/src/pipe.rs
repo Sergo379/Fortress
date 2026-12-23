@@ -136,7 +136,7 @@ impl Connection<'_> {
         self.io.deadline = Instant::now() + timeout;
     }
 
-    fn client_principal(&self) -> Option<[u32; 3]> {
+    pub fn client_token(&self) -> Option<crate::access::ClientToken> {
         use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
         use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
         use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
@@ -155,7 +155,13 @@ impl Connection<'_> {
             return None;
         }
         // SAFETY: OpenThreadToken transferred ownership of the token.
-        token_principal(&unsafe { OwnedHandle::from_raw_handle(client) })
+        Some(crate::access::ClientToken(unsafe {
+            OwnedHandle::from_raw_handle(client)
+        }))
+    }
+
+    fn client_principal(&self) -> Option<[u32; 3]> {
+        token_principal(&self.client_token()?.0)
     }
 
     pub fn service_account(&self) -> bool {

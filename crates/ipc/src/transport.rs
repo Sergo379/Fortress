@@ -152,7 +152,9 @@ impl Listener {
                             if self.control && request.command.sends_password() {
                                 stream.extend_deadline(AUTH_TIMEOUT);
                             }
-                            let scoped = matches!(&request.command, Command::Recovery(command) if command.needs_peer())
+                            let recovery = self.control
+                                && matches!(&request.command, Command::Recovery(command) if command.needs_peer());
+                            let scoped = recovery
                                 || matches!(
                                     &request.command,
                                     Command::Admin(
@@ -167,6 +169,11 @@ impl Listener {
                             Peer {
                                 control: self.control,
                                 service_account: self.control && scoped && stream.service_account(),
+                                recovery_token: if recovery {
+                                    stream.client_token()
+                                } else {
+                                    None
+                                },
                                 identity: if needs_identity && self.control {
                                     stream.client_identity().map(|(principal, pid, instance)| {
                                         let instance = match instance {

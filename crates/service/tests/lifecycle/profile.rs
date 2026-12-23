@@ -2366,6 +2366,7 @@ fn stage96_installed_vault() {
     }
     assert_eq!(fs::read(root.join("fixture")).unwrap(), b"FORTRESS-STAGE96");
     let phase = std::env::var("FORTRESS_STAGE96_SCM_PHASE").unwrap();
+    let access_acceptance = std::env::var_os("FORTRESS_STAGE96_SCM_ACCESS").is_some();
     let disk_record = root.join("snapshot.json");
     let source = root.join("source");
     let selected = source.join("sample.txt");
@@ -2404,6 +2405,9 @@ fn stage96_installed_vault() {
     if phase == "seed" {
         fs::write(&selected, b"synthetic initial version").unwrap();
         fs::write(&neighbor, neighbor_bytes).unwrap();
+        if access_acceptance {
+            fs::write(source.join("damage.txt"), known).unwrap();
+        }
         let watched = add(&client, &source, false, Vec::new());
         watching(&client, watched);
         closed_snapshot(&client, watched);
@@ -2451,6 +2455,13 @@ fn stage96_installed_vault() {
             )["state"],
             "completed"
         );
+        if access_acceptance && phase == "upgrade" {
+            verify_installed_windows_access(&client, &root, watched, known);
+            client
+                .request(Command::Admin(AdminCommand::Logout))
+                .unwrap();
+            return;
+        }
         let denied = client
             .request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
                 source: RestoreSource::Snapshot {
@@ -2561,6 +2572,147 @@ fn stage96_installed_vault() {
     client
         .request(Command::Admin(AdminCommand::Logout))
         .unwrap();
+}
+
+fn verify_installed_windows_access(
+    client: &Client,
+    fixture: &Path,
+    directory: DirectoryId,
+    known: &[u8],
+) {
+    use fortress_ipc::{DamageCondition, RecoveryMode};
+    use sha2::{Digest, Sha256};
+
+    let source = fixture.join("source");
+    let snapshot = capture_snapshot(client, directory);
+    let denied = add(client, &fixture.join("denied"), false, Vec::new());
+    watching(client, denied);
+    let request = Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+        source: RestoreSource::Snapshot {
+            id: snapshot,
+            paths: vec!["sample.txt".into()],
+        },
+        destination: Some(denied),
+        subdirectory: None,
+        policy: ConflictPolicy::FailOnConflict,
+        bytes_per_second: None,
+    }));
+    assert_eq!(
+        client
+            .request(request)
+            .expect_err("operator may only read the denied root")
+            .code,
+        "RECOVERY_ACCESS_DENIED"
+    );
+    assert!(!fixture.join("denied/sample.txt").exists());
+    restore_file(client, snapshot, "restricted.txt", directory, &source);
+    assert_eq!(
+        fs::read(source.join("verified/restricted.txt")).unwrap(),
+        b"Restricted synthetic source"
+    );
+
+    let recovery = |command| match client.request(Command::Recovery(command)).unwrap() {
+        Payload::Backup(data) => data,
+        reply => panic!("unexpected recovery reply: {reply:?}"),
+    };
+    let policy = || recovery(RecoveryCommand::Policy { directory });
+    let set = |mode| {
+        recovery(RecoveryCommand::SetPolicy {
+            directory,
+            expected_revision: policy()["revision"].as_i64().unwrap(),
+            mode,
+        })
+    };
+    let wait_for_quiet = || {
+        let deadline = Instant::now() + Duration::from_secs(75);
+        loop {
+            let reply = client
+                .request(Command::Risk(RiskCommand::Directory { id: directory }))
+                .unwrap();
+            let Payload::Risk(status) = reply else {
+                panic!("telemetry response required")
+            };
+            if status["assessment"]["incomplete"] == false
+                && status["analysis"]["pending"] == 0
+                && status["telemetry"]["population"].is_number()
+                && status["telemetry"]["gaps"] == status["telemetry"]["reconciled"]
+                && status["last_event_age_ms"]
+                    .as_u64()
+                    .is_none_or(|age| age >= 11_000)
+                && status["assessment"]["windows"][1]["removes"] == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "incomplete recovery observation: {status}"
+            );
+            thread::sleep(Duration::from_secs(1));
+        }
+    };
+    let result = |expected| {
+        let outcome = until(Duration::from_secs(20), || {
+            let status = policy();
+            (!matches!(
+                status["result"].as_str(),
+                Some(
+                    "AUTO_RECOVERY_ARMED"
+                        | "AUTO_RECOVERY_PENDING"
+                        | "AUTO_RECOVERY_RUNNING"
+                        | "AUTO_RECOVERY_NO_DAMAGE"
+                )
+            ))
+            .then_some(status)
+        });
+        set(RecoveryMode::Observe);
+        assert_eq!(outcome["result"], expected, "{outcome}");
+        outcome
+    };
+    wait_for_quiet();
+    set(RecoveryMode::RestoreMissing {
+        file: "sample.txt".into(),
+        snapshot,
+    });
+    thread::sleep(Duration::from_millis(200));
+    wait_for_quiet();
+    fs::remove_file(source.join("sample.txt")).unwrap();
+    result("AUTO_RECOVERY_COMPLETED");
+    let hash = Sha256::digest(known);
+    assert_eq!(
+        Sha256::digest(fs::read(source.join("sample.txt")).unwrap()),
+        hash
+    );
+
+    wait_for_quiet();
+    set(RecoveryMode::RecoverDamagedCopy {
+        file: "damage.txt".into(),
+        snapshot,
+        condition: DamageCondition::ZeroFill,
+    });
+    thread::sleep(Duration::from_millis(200));
+    wait_for_quiet();
+    let zeros = vec![0; known.len()];
+    OpenOptions::new()
+        .write(true)
+        .open(source.join("damage.txt"))
+        .unwrap()
+        .write_all(&zeros)
+        .unwrap();
+    let copy = result("AUTO_RECOVERY_COPY_READY");
+    let copied = copy["job"]["entries"]["items"][0]["target_path"]
+        .as_str()
+        .unwrap();
+    assert_eq!(Sha256::digest(fs::read(source.join(copied)).unwrap()), hash);
+    assert_eq!(fs::read(source.join("damage.txt")).unwrap(), zeros);
+    assert_eq!(policy()["policy"]["mode"], "observe");
+    let sha256 = hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let record = json!({"snapshot":snapshot,"directory":directory,"source":source,
+        "missing":"sample.txt","copy":copied,"sha256":sha256,"denied_destination":"RECOVERY_ACCESS_DENIED"});
+    fs::write(fixture.join("access-result.json"), record.to_string()).unwrap();
+    println!("STAGE96_INSTALLED_ACCESS {record}");
 }
 
 #[test]

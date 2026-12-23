@@ -134,8 +134,63 @@ pub fn open(root: &Path, migrate: bool) -> Result<Connection> {
         }
         db.execute_batch(include_str!("automatic-recovery-schema.sql"))
             .map_err(sql)?;
+        #[cfg(windows)]
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS version_windows_access (
+            version_id TEXT PRIMARY KEY REFERENCES file_versions(id) ON DELETE CASCADE,
+            descriptor TEXT NOT NULL CHECK(length(descriptor) BETWEEN 1 AND 8192),
+            tag BLOB NOT NULL CHECK(length(tag)=32)
+        ) STRICT",
+        )
+        .map_err(sql)?;
     }
     Ok(db)
+}
+
+// Kept outside the snapshot manifest to preserve authentication of existing
+// catalogs and allow older binaries to keep reading their format.
+#[cfg(windows)]
+fn access_tag(keys: &Keys, version: &str, descriptor: &str) -> [u8; 32] {
+    let mut hasher = keys.mac();
+    hasher.update(b"windows-file-access-v1\0");
+    hasher.update(&(version.len() as u64).to_le_bytes());
+    hasher.update(version.as_bytes());
+    hasher.update(descriptor.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(windows)]
+pub fn save_access(db: &Connection, keys: &Keys, version: &str, descriptor: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO version_windows_access VALUES(?1,?2,?3)",
+        params![
+            version,
+            descriptor,
+            access_tag(keys, version, descriptor).as_slice()
+        ],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn windows_access(db: &Connection, keys: &Keys, version: &str) -> Result<Option<String>> {
+    let row: Option<(String, Vec<u8>)> = db
+        .query_row(
+            "SELECT CASE WHEN length(CAST(descriptor AS BLOB))<=8192 THEN descriptor END, tag
+        FROM version_windows_access WHERE version_id=?1",
+            [version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    row.map(|(descriptor, tag)| {
+        if access_tag(keys, version, &descriptor).as_slice() != tag {
+            return Err(invalid("Windows file access authentication"));
+        }
+        Ok(descriptor)
+    })
+    .transpose()
 }
 
 pub fn sync_directories(

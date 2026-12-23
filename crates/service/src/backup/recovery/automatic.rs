@@ -114,20 +114,20 @@ fn snapshot_object(
     conn: &Connection,
     snapshot: SnapshotId,
     file: &str,
-) -> io::Result<(Object, String)> {
-    let (object, identity): (String, String) = conn
+) -> io::Result<(Object, String, String)> {
+    let (object, identity, version): (String, String, String) = conn
         .query_row(
-            "SELECT v.object_id,t.identity FROM snapshots s
+            "SELECT v.object_id,t.identity,v.id FROM snapshots s
         JOIN snapshot_entries e ON e.snapshot_id=s.id JOIN file_versions v ON v.id=e.version_id
         JOIN tracked_files t ON t.id=v.tracked_id WHERE s.id=?1 AND e.path=?2
         AND s.state='completed' AND s.integrity!='damaged' AND s.risk_suspect=0",
             params![snapshot.to_string(), file],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sql)?
         .ok_or(io::ErrorKind::NotFound)?;
-    Ok((available(conn, &object)?, identity))
+    Ok((available(conn, &object)?, identity, version))
 }
 
 fn damage_verified(
@@ -220,6 +220,10 @@ fn policy(conn: &Connection, directory: DirectoryId) -> io::Result<Policy> {
 
 fn identity(version: FileVersion) -> String {
     format!("{}:{}", version.file_id, version.creation_token)
+}
+
+fn removal_identity(version: FileVersion) -> String {
+    format!("{}:{}", identity(version), version.change_token)
 }
 
 fn safe_name(name: &str) -> bool {
@@ -390,7 +394,14 @@ impl Backup {
                 {
                     return Err(denied("AUTO_RECOVERY_WRONG_SCOPE"));
                 }
-                let (object, saved_identity) = snapshot_object(&conn, *snapshot, file)?;
+                let (object, saved_identity, saved_version) =
+                    snapshot_object(&conn, *snapshot, file)?;
+                let access = db::windows_access(&conn, &self.store.keys, &saved_version)?;
+                if access.as_deref()
+                    != Some(fortress_platform_windows::access::capture(&live)?.as_str())
+                {
+                    return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
+                }
                 let limit = if condition.is_some() {
                     MAX_DAMAGE_BYTES
                 } else {
@@ -427,7 +438,11 @@ impl Backup {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
                 root_identity = Some(root.identity()?);
-                object_identity = Some(identity(version));
+                object_identity = Some(if condition.is_none() {
+                    removal_identity(version)
+                } else {
+                    identity(version)
+                });
                 session = Some(self.automatic_session());
                 "AUTO_RECOVERY_ARMED"
             }
@@ -469,9 +484,14 @@ impl Backup {
         {
             return Ok(None);
         }
-        let identity_matches = change
-            .version
-            .is_some_and(|version| current.object.as_deref() == Some(&identity(version)));
+        let identity_matches = change.version.is_some_and(|version| {
+            let observed = if change.removed {
+                removal_identity(version)
+            } else {
+                identity(version)
+            };
+            current.object.as_deref() == Some(observed.as_str())
+        });
         let mut work = self.recovery.locked.lock().expect("recovery wake lock");
         let reason = if !complete {
             "AUTO_RECOVERY_INCOMPLETE"
@@ -555,7 +575,13 @@ impl Backup {
             {
                 return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
             }
-            let (object, saved_identity) = snapshot_object(conn, snapshot, file)?;
+            let (object, saved_identity, saved_version) = snapshot_object(conn, snapshot, file)?;
+            let access = db::windows_access(conn, &self.store.keys, &saved_version)?;
+            if access.as_deref()
+                != Some(fortress_platform_windows::access::capture(&handle)?.as_str())
+            {
+                return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
+            }
             if saved_identity != before.identity || object.length > MAX_DAMAGE_BYTES {
                 return Err(denied("AUTO_RECOVERY_OBJECT_UNVERIFIED"));
             }
@@ -663,8 +689,11 @@ impl Backup {
                 &self.store,
                 &job,
                 &item,
-                &gate,
-                Fault::None,
+                Execution {
+                    gate: &gate,
+                    fault: Fault::None,
+                    authority: &Authority::Owner,
+                },
                 |parent, temp, leaf, replace, staged| {
                     let configuration = self.signals.work.lock().expect("backup schedule lock");
                     if replace

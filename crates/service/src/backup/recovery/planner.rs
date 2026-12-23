@@ -6,7 +6,7 @@ use fortress_core::{DirectoryId, SnapshotId};
 use fortress_ipc::{ConflictPolicy, RestoreRequest, RestoreSource};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Directory, Mark, PlanningProgress, db, existing, mark, now, sql};
+use super::{Authority, Directory, Mark, PlanningProgress, db, existing, mark, now, sql};
 use crate::backup::{
     filesystem::Gate,
     objects::{Store, invalid},
@@ -37,6 +37,7 @@ pub fn enqueue(
     roots: &[SavedDirectory],
     state_root: &Path,
     request: &RestoreRequest,
+    authority: &Authority,
 ) -> io::Result<String> {
     let RestoreSource::Snapshot { id, paths } = &request.source else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -64,7 +65,9 @@ pub fn enqueue(
             .map_err(|_| invalid("snapshot directory ID"))?,
     );
     let path = destination(roots, directory, state_root, &store.root)?;
-    let identity = Directory::open(&path)?.identity()?;
+    let root = Directory::open(&path)?;
+    authority.create(&root, false)?;
+    let identity = root.identity()?;
     let rate = rate(&tx, request, directory)?;
     let job = SnapshotId::new().to_string();
     tx.execute("INSERT INTO recovery_jobs(id,source,directory_id,base,base_identity,policy,rate,created,state,total_bytes)
@@ -243,6 +246,8 @@ pub struct Item {
     pub index: i64,
     pub destination: String,
     pub object: Option<String>,
+    #[cfg(windows)]
+    pub version: Option<String>,
     pub expected: Option<Mark>,
     pub prepared: Option<String>,
     pub anchor: String,
@@ -261,6 +266,7 @@ struct Inspection {
     conflict: Option<&'static str>,
 }
 
+#[cfg(any(windows, test))]
 pub fn plan(
     conn: &mut Connection,
     store: &Store,
@@ -268,6 +274,26 @@ pub fn plan(
     state_root: &Path,
     request: RestoreRequest,
     background: Option<Build<'_>>,
+) -> io::Result<String> {
+    plan_with_access(
+        conn,
+        store,
+        roots,
+        state_root,
+        request,
+        background,
+        &Authority::Owner,
+    )
+}
+
+pub(super) fn plan_with_access(
+    conn: &mut Connection,
+    store: &Store,
+    roots: &[SavedDirectory],
+    state_root: &Path,
+    request: RestoreRequest,
+    background: Option<Build<'_>>,
+    authority: &Authority,
 ) -> io::Result<String> {
     let subdirectory = request.subdirectory.as_deref().unwrap_or("");
     relative(subdirectory)?;
@@ -277,6 +303,7 @@ pub fn plan(
     let directory = request.destination.unwrap_or(origin);
     let base_path = destination(roots, directory, state_root, &store.root)?;
     let base = Directory::open(&base_path)?;
+    authority.create(&base, false)?;
     let base_identity = base.identity()?;
     let rate = rate(&read, &request, directory)?;
     let id = background.map_or_else(
@@ -745,12 +772,14 @@ pub fn load_job(conn: &Connection, id: &str) -> io::Result<Job> {
 }
 
 pub fn next_item(conn: &Connection, id: &str, after: i64) -> io::Result<Option<Item>> {
-    conn.prepare_cached("SELECT item,destination,object_id,expected,prepared,anchor,anchor_identity,modified,readonly,state
+    conn.prepare_cached("SELECT item,destination,object_id,expected,prepared,anchor,anchor_identity,modified,readonly,state,version_id
         FROM recovery_entries WHERE job=?1 AND item>?2 ORDER BY item LIMIT 1").map_err(sql)?
         .query_row(params![id,after], |row| {
         let expected = row.get::<_,Option<String>>(3)?.as_deref().map(serde_json::from_str).transpose()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         Ok(Item { index:row.get(0)?,destination:row.get(1)?,object:row.get(2)?,expected,prepared:row.get(4)?,
+                #[cfg(windows)]
+                version:row.get(10)?,
             anchor:row.get(5)?,anchor_identity:row.get(6)?,modified:row.get(7)?,readonly:row.get(8)?,state:row.get(9)? })
     }).optional().map_err(sql)
 }

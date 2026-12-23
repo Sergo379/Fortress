@@ -88,7 +88,15 @@ fn unfinished_background_plan_has_no_entries_and_is_interrupted_on_reopen() {
         policy: ConflictPolicy::FailOnConflict,
         bytes_per_second: None,
     };
-    let job = planner::enqueue(&mut h.db, &h.store, roots, &state, &request).unwrap();
+    let job = planner::enqueue(
+        &mut h.db,
+        &h.store,
+        roots,
+        &state,
+        &request,
+        &Authority::Owner,
+    )
+    .unwrap();
     let rejected = Arc::new(AtomicBool::new(true));
     let gate = Gate::new(Stop::new().unwrap(), 0).cancellable(rejected);
     let error = planner::plan(
@@ -106,7 +114,7 @@ fn unfinished_background_plan_has_no_entries_and_is_interrupted_on_reopen() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     assert!(planner::next_item(&h.db, &job, -1).unwrap().is_none());
-    reconcile(&h.db, roots, &h.gate).unwrap();
+    reconcile(&h.db, &h.store, roots, &h.gate).unwrap();
     let result = status(&h.db, &job, &Page::default()).unwrap();
     assert_eq!(result["job"]["state"], "interrupted");
     assert_eq!(result["job"]["message"], "SERVICE_INTERRUPTED");
@@ -655,7 +663,7 @@ fn interrupted_staging_and_publication_are_reconciled_without_blind_rollback() {
                 .kind(),
             io::ErrorKind::Interrupted
         );
-        reconcile(&h.db, std::slice::from_ref(&h.directory), &h.gate).unwrap();
+        reconcile(&h.db, &h.store, std::slice::from_ref(&h.directory), &h.gate).unwrap();
         let after = status(&h.db, &job.id, &Page::default()).unwrap();
         if fault == Fault::AfterPublish {
             assert_eq!(after["job"]["state"], "completed");

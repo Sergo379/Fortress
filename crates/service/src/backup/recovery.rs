@@ -48,6 +48,32 @@ struct Work {
     draft: Option<Draft>,
     #[cfg(windows)]
     automatic: Option<automatic::Task>,
+    #[cfg(windows)]
+    approvals: HashMap<String, Authority>,
+}
+
+pub(crate) enum Authority {
+    Owner,
+    Refused,
+    #[cfg(windows)]
+    Operator(fortress_platform_windows::access::ClientToken),
+}
+
+impl From<bool> for Authority {
+    fn from(owner: bool) -> Self {
+        if owner { Self::Owner } else { Self::Refused }
+    }
+}
+
+impl Authority {
+    fn create(&self, _parent: &Directory, _directory: bool) -> io::Result<()> {
+        match self {
+            Self::Owner => Ok(()),
+            Self::Refused => Err(io::ErrorKind::PermissionDenied.into()),
+            #[cfg(windows)]
+            Self::Operator(token) => _parent.check_create(token, _directory),
+        }
+    }
 }
 
 struct Active {
@@ -60,6 +86,7 @@ struct Draft {
     id: String,
     request: RestoreRequest,
     progress: Arc<PlanningProgress>,
+    authority: Authority,
 }
 
 #[derive(Default)]
@@ -123,10 +150,10 @@ impl Backup {
     pub fn recovery_command(
         &self,
         command: RecoveryCommand,
-        owner: bool,
+        authority: impl Into<Authority>,
         state_root: &Path,
     ) -> Result<Payload, ReplyError> {
-        self.recovery_request(command, owner, state_root)
+        self.recovery_request(command, authority.into(), state_root)
             .map(Payload::Backup)
             .map_err(|error| {
                 let code = match error.kind() {
@@ -145,10 +172,10 @@ impl Backup {
     fn recovery_request(
         &self,
         command: RecoveryCommand,
-        owner: bool,
+        authority: Authority,
         state_root: &Path,
     ) -> io::Result<Value> {
-        if command.needs_peer() && !owner {
+        if command.needs_peer() && matches!(&authority, Authority::Refused) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         match command {
@@ -174,20 +201,35 @@ impl Backup {
                     if work.draft.is_some() {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
-                    let job =
-                        planner::enqueue(&mut conn, &self.store, &roots, state_root, &request)?;
+                    let job = planner::enqueue(
+                        &mut conn,
+                        &self.store,
+                        &roots,
+                        state_root,
+                        &request,
+                        &authority,
+                    )?;
                     let progress = Arc::new(PlanningProgress::default());
                     work.draft = Some(Draft {
                         id: job.clone(),
                         request,
                         progress: progress.clone(),
+                        authority,
                     });
                     self.recovery.wake.notify_one();
                     let mut response = status(&conn, &job, &Page::default())?;
                     response["job"]["planning"] = progress.value();
                     return Ok(response);
                 } else {
-                    planner::plan(&mut conn, &self.store, &roots, state_root, request, None)?
+                    planner::plan_with_access(
+                        &mut conn,
+                        &self.store,
+                        &roots,
+                        state_root,
+                        request,
+                        None,
+                        &authority,
+                    )?
                 };
                 status(&conn, &job, &Page::default())
             }
@@ -200,6 +242,8 @@ impl Backup {
                     .expect("backup schedule lock")
                     .directories
                     .clone();
+                #[cfg(windows)]
+                let mut approvals = self.recovery.locked.lock().expect("recovery wake lock");
                 let mut conn = db::open(&self.store.root, false)?;
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -211,13 +255,20 @@ impl Backup {
                 }
                 let job = planner::load_job(&tx, &id)?;
                 let root = destination(&roots, job.directory, state_root, &self.store.root)?;
-                if root != job.base || Directory::open(&root)?.identity()? != job.base_identity {
+                let handle = Directory::open(&root)?;
+                if root != job.base || handle.identity()? != job.base_identity {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
+                authority.create(&handle, false)?;
                 if let RecoveryCommand::StartForIncident { incident, .. } = command {
                     crate::risk::repository::approve_recovery(&tx, incident, &id, started)?;
                 }
                 tx.commit().map_err(sql)?;
+                #[cfg(windows)]
+                {
+                    approvals.approvals.insert(id, authority);
+                    drop(approvals);
+                }
                 self.recovery.notify();
                 Ok(json!({"job":plan}))
             }
@@ -244,6 +295,13 @@ impl Backup {
                 }
                 tx.commit().map_err(sql)?;
                 drop(conn);
+                #[cfg(windows)]
+                self.recovery
+                    .locked
+                    .lock()
+                    .expect("recovery wake lock")
+                    .approvals
+                    .remove(&id);
                 self.recovery.cancel(&id);
                 Ok(json!({"job":job,"cancellation_requested":true}))
             }
@@ -277,7 +335,7 @@ impl Backup {
     ) -> io::Result<()> {
         let conn = db::open(&self.store.root, false)?;
         loop {
-            let (job, cancelled, draft) = {
+            let (job, cancelled, draft, authority) = {
                 let mut work = self.recovery.locked.lock().expect("recovery wake lock");
                 loop {
                     if stop.wait(Some(Duration::ZERO))? {
@@ -290,7 +348,11 @@ impl Backup {
                         && conn.execute("UPDATE recovery_jobs SET state='preparing' WHERE id=?1 AND state='pending'", [&id]).map_err(sql)? == 1 {
                         let flag = Arc::new(AtomicBool::new(false));
                         work.running = Some(Active { id: id.clone(), cancelled: flag.clone(), progress: None });
-                        break (id, flag, None);
+                        #[cfg(windows)]
+                        let authority = work.approvals.remove(&id).unwrap_or(Authority::Refused);
+                        #[cfg(not(windows))]
+                        let authority = Authority::Owner;
+                        break (id, flag, None, authority);
                     }
                     #[cfg(windows)]
                     if let Some(task) = work.automatic.take() {
@@ -307,7 +369,7 @@ impl Backup {
                             cancelled: flag.clone(),
                             progress: Some(draft.progress.clone()),
                         });
-                        break (id, flag, Some(draft));
+                        break (id, flag, Some(draft), Authority::Owner);
                     }
                     work = self.recovery.wake.wait(work).expect("recovery wake lock");
                 }
@@ -322,7 +384,7 @@ impl Backup {
                     .clone();
                 let gate = Gate::new(stop.clone(), 0).cancellable(cancelled);
                 let result = db::open(&self.store.root, false).and_then(|mut stage| {
-                    planner::plan(
+                    planner::plan_with_access(
                         &mut stage,
                         &self.store,
                         &roots,
@@ -333,6 +395,7 @@ impl Backup {
                             gate: &gate,
                             progress: &draft.progress,
                         }),
+                        &draft.authority,
                     )
                 });
                 if let Err(error) = result {
@@ -349,7 +412,7 @@ impl Backup {
             }
             let job = planner::load_job(&conn, &job)?;
             let gate = Gate::new(stop.clone(), job.rate).cancellable(cancelled);
-            let result = self.run_recovery_job(&conn, &job, state_root, &gate);
+            let result = self.run_recovery_job(&conn, &job, state_root, &gate, &authority);
             if let Err(error) = result {
                 journal.write(
                     "WARN",
@@ -380,6 +443,7 @@ impl Backup {
         job: &Job,
         state_root: &Path,
         gate: &Gate,
+        authority: &Authority,
     ) -> io::Result<()> {
         if job.policy == "fail_on_conflict" && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM recovery_entries WHERE job=?1 AND state='conflict')",
@@ -412,7 +476,18 @@ impl Backup {
                 }
                 continue;
             }
-            let result = execute_item(conn, &self.store, job, &item, gate, Fault::None);
+            let result = execute_with_publication(
+                conn,
+                &self.store,
+                job,
+                &item,
+                Execution {
+                    gate,
+                    fault: Fault::None,
+                    authority,
+                },
+                Directory::publish,
+            );
             match result {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -521,6 +596,7 @@ impl Fault {
     }
 }
 
+#[cfg(test)]
 fn execute_item(
     conn: &Connection,
     store: &Store,
@@ -529,7 +605,24 @@ fn execute_item(
     gate: &Gate,
     fault: Fault,
 ) -> io::Result<()> {
-    execute_with_publication(conn, store, job, item, gate, fault, Directory::publish)
+    execute_with_publication(
+        conn,
+        store,
+        job,
+        item,
+        Execution {
+            gate,
+            fault,
+            authority: &Authority::Owner,
+        },
+        Directory::publish,
+    )
+}
+
+struct Execution<'a> {
+    gate: &'a Gate,
+    fault: Fault,
+    authority: &'a Authority,
 }
 
 fn execute_with_publication(
@@ -537,28 +630,60 @@ fn execute_with_publication(
     store: &Store,
     job: &Job,
     item: &Item,
-    gate: &Gate,
-    fault: Fault,
+    execution: Execution<'_>,
     publish: impl FnOnce(&Directory, &OsStr, &OsStr, bool, &File) -> io::Result<()>,
 ) -> io::Result<()> {
+    let Execution {
+        gate,
+        fault,
+        authority,
+    } = execution;
     let destination = relative(&item.destination)?;
     let base = open_base(job)?;
+    authority.create(&base, false)?;
     let anchor = descend(&base, &relative(&item.anchor)?, false)?;
     if anchor.identity()? != item.anchor_identity {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let Some(object_id) = &item.object else {
-        descend(&base, &destination, true)?;
+        create_path(&base, &destination, authority)?;
         return set_entry(conn, job, item, "completed", None);
     };
     let object = available(conn, object_id)?;
-    let (parent, leaf) = parent(&base, &destination, true)?;
+    let (leaf, names) = destination
+        .split_last()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let leaf = OsStr::new(leaf);
+    #[cfg(windows)]
+    let access = item
+        .version
+        .as_ref()
+        .map(|version| db::windows_access(conn, &store.keys, version))
+        .transpose()?
+        .flatten();
+    #[cfg(windows)]
+    if let Authority::Operator(token) = authority {
+        token.read_saved(access.as_deref().ok_or(io::ErrorKind::PermissionDenied)?)?;
+    }
+    let parent = create_path(&base, names, authority)?;
+    authority.create(&parent, false)?;
     let mut target = existing(&parent, leaf)?;
     if target.as_ref().map(mark).transpose()? != item.expected {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     if item.expected.is_some() && job.policy != "overwrite" {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(windows)]
+    if let Some(target) = target.as_ref() {
+        if let Authority::Operator(token) = authority {
+            Directory::check_replace(target, token)?;
+        }
+        if let Some(access) = access.as_deref()
+            && fortress_platform_windows::access::capture(target)? != access
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
     }
     #[cfg(target_os = "linux")]
     if item.expected.is_some() && !parent.private_owner()? {
@@ -616,10 +741,16 @@ fn execute_with_publication(
         gate.check()?;
         let current = open_base(job)?;
         let (checked, leaf) = super::recovery::parent(&current, &destination, false)?;
+        let current_file = existing(&checked, leaf)?;
         if checked.identity()? != parent.identity()?
-            || existing(&checked, leaf)?.as_ref().map(mark).transpose()? != item.expected
+            || current_file.as_ref().map(mark).transpose()? != item.expected
         {
             return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        authority.create(&checked, false)?;
+        #[cfg(windows)]
+        if let (Authority::Operator(token), Some(target)) = (authority, current_file.as_ref()) {
+            Directory::check_replace(target, token)?;
         }
         Ok(())
     })();
@@ -654,6 +785,13 @@ fn execute_with_publication(
     // was published and a subsequent directory sync failed, so recovery inspects it.
     publish(&parent, temp, leaf, item.expected.is_some(), &staged)?;
     drop(target);
+    #[cfg(windows)]
+    if let Some(access) = access.as_deref() {
+        fortress_platform_windows::access::apply(&staged, access)?;
+        if !fortress_platform_windows::access::matches(&staged, access)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
     fault.at("after")?;
     if item.readonly {
         let mut permissions = staged.metadata()?.permissions();
@@ -834,6 +972,22 @@ fn descend(base: &Directory, names: &[&str], create: bool) -> io::Result<Directo
     Ok(opened)
 }
 
+fn create_path(base: &Directory, names: &[&str], authority: &Authority) -> io::Result<Directory> {
+    let mut directory = base.try_clone()?;
+    for name in names {
+        let name = OsStr::new(name);
+        directory = match directory.child(name, false) {
+            Ok(next) => next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                authority.create(&directory, true)?;
+                directory.child(name, true)?
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(directory)
+}
+
 fn parent<'a>(
     base: &Directory,
     path: &'a [&'a str],
@@ -920,7 +1074,12 @@ pub fn is_own_temporary(path: &Path) -> bool {
         })
 }
 
-pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io::Result<()> {
+pub fn reconcile(
+    conn: &Connection,
+    store: &Store,
+    roots: &[SavedDirectory],
+    gate: &Gate,
+) -> io::Result<()> {
     planner::expire(conn)?;
     conn.execute("UPDATE recovery_jobs SET state='interrupted',message='SERVICE_INTERRUPTED',finished=?1 WHERE state='planning'",
         [now()]).map_err(sql)?;
@@ -945,7 +1104,7 @@ pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io
                 item.state.as_str(),
                 "preparing" | "prepared" | "publishing" | "verifying" | "recovery_required"
             ) {
-                if location && reconcile_item(conn, &job, &item, gate).is_ok() {
+                if location && reconcile_item(conn, store, &job, &item, gate).is_ok() {
                     continue;
                 }
                 set_entry(
@@ -975,7 +1134,13 @@ pub fn reconcile(conn: &Connection, roots: &[SavedDirectory], gate: &Gate) -> io
     Ok(())
 }
 
-fn reconcile_item(conn: &Connection, job: &Job, item: &Item, gate: &Gate) -> io::Result<()> {
+fn reconcile_item(
+    conn: &Connection,
+    _store: &Store,
+    job: &Job,
+    item: &Item,
+    gate: &Gate,
+) -> io::Result<()> {
     let base = open_base(job)?;
     let path = relative(&item.destination)?;
     let (parent, leaf) = parent(&base, &path, false)?;
@@ -993,6 +1158,13 @@ fn reconcile_item(conn: &Connection, job: &Job, item: &Item, gate: &Gate) -> io:
                 .ok_or_else(|| invalid("missing source object"))?,
         )?;
         verify_published(&mut file, &object, identity, gate)?;
+        #[cfg(windows)]
+        if let Some(version) = &item.version
+            && let Some(access) = db::windows_access(conn, &_store.keys, version)?
+            && !fortress_platform_windows::access::matches(&file, &access)?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         return set_entry(conn, job, item, "completed", None);
     }
     let temp = temporary_name(&job.id, item.index);

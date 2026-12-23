@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string] $HarnessSha256,
     [string] $UpgradeInstaller,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string] $UpgradeSha256,
-    [switch] $ResumeEmptyPreparation
+    [switch] $ResumeEmptyPreparation,
+    [switch] $RecoveryAccess
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ $Harness = (Get-Item -LiteralPath $Harness).FullName
 if ((Get-FileHash -LiteralPath $Harness).Hash -ine $HarnessSha256) { throw 'Harness hash mismatch.' }
 $package = Get-Content -LiteralPath (Join-Path (Split-Path $setup) 'manifest.json') -Raw | ConvertFrom-Json
 $upgradePackage = $null
+if ($RecoveryAccess -and !$UpgradeInstaller) { throw 'Recovery access acceptance needs a distinct upgrade package.' }
 if ($UpgradeInstaller) {
     $UpgradeInstaller = (Get-Item -LiteralPath $UpgradeInstaller).FullName
     if (!$UpgradeSha256 -or (Get-FileHash -LiteralPath $UpgradeInstaller).Hash -ine $UpgradeSha256) {
@@ -58,6 +60,7 @@ $run
     Harness = $Harness
     HarnessSha256 = $HarnessSha256
     AcceptanceScriptSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash
+    RecoveryAccess = [bool]$RecoveryAccess
     Expected = 'SCM recovery and installed hashes, intact snapshot and manual-plan denial after upgrade and reinstall, one-shot restore after reinstall'
     Started = Get-Date -Format o
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'manifest.json')
@@ -117,7 +120,8 @@ function Run-Vault([string] $Phase) {
         $stderr = $child.StandardError.ReadToEndAsync()
         $child.StandardInput.WriteLine($passphrase)
         $child.StandardInput.Close()
-        if (!$child.WaitForExit(135000)) { $child.Kill(); throw "Vault phase timed out: $Phase" }
+        $timeout = if ($RecoveryAccess) { 330000 } else { 135000 }
+        if (!$child.WaitForExit($timeout)) { $child.Kill(); throw "Vault phase timed out: $Phase" }
         $stdout.Result | Set-Content -LiteralPath (Join-Path $run "vault-$Phase.log")
         $stderr.Result | Set-Content -LiteralPath (Join-Path $run "vault-$Phase.stderr.log")
         if ($child.ExitCode -ne 0 -or $stdout.Result -notmatch '1 passed; 0 failed') {
@@ -189,10 +193,59 @@ if ($LASTEXITCODE) { throw 'Cannot configure the synthetic source ACL.' }
 [IO.File]::WriteAllBytes((Join-Path $fixture 'fixture'), [Text.Encoding]::ASCII.GetBytes('FORTRESS-STAGE96'))
 $env:FORTRESS_STAGE96_SCM_FIXTURE = $fixture
 $passphrase = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+if ($RecoveryAccess) {
+    $env:FORTRESS_STAGE96_SCM_ACCESS = '1'
+    $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $serviceSid = $sid.Substring(1)
+    $restriction = Join-Path $source 'restricted.txt'
+    [IO.File]::WriteAllText($restriction, 'Restricted synthetic source')
+    $denied = Join-Path $fixture 'denied'
+    $null = New-Item -ItemType Directory -Path $denied
+    $sourceAcl = Get-Acl -LiteralPath $source
+    $sourceAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BA)(A;OICI;0x1301bf;;;${serviceSid})(A;OICI;0x1301bf;;;${userSid})",'Access')
+    Set-Acl -LiteralPath $source -AclObject $sourceAcl
+    $fileAcl = Get-Acl -LiteralPath $restriction
+    $fileAcl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;SY)(A;;0x1301bf;;;BA)(A;;0x1200a9;;;${serviceSid})",'Access')
+    Set-Acl -LiteralPath $restriction -AclObject $fileAcl
+    $deniedAcl = Get-Acl -LiteralPath $denied
+    $deniedAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BA)(A;OICI;0x1301bf;;;${serviceSid})",'Access')
+    Set-Acl -LiteralPath $denied -AclObject $deniedAcl
+    # The credential is specific to this throwaway fixture and inferable from
+    # its random name for interactive GUI and CLI checks on the same host.
+    $passphrase = 'Fortress stage 9.6 synthetic ' + (Split-Path $fixture -Leaf)
+}
 Run-Vault 'seed'
 $keyPath = Join-Path $data 'state\storage\master.key'
 $keyHash = (Get-FileHash -LiteralPath $keyPath).Hash
 $keyHash | Set-Content -LiteralPath (Join-Path $run 'master-key.sha256')
+
+if ($RecoveryAccess) {
+    Run-Setup $UpgradeInstaller 'upgrade' '/TASKS=logon'
+    $package = $upgradePackage
+    $upgraded = Read-Fortress 'upgraded'
+    if ($upgraded.PathName -eq $original.PathName) { throw 'SCM did not switch to the upgrade package.' }
+    if ((Get-FileHash -LiteralPath $keyPath).Hash -cne $keyHash) { throw 'Vault key changed during upgrade.' }
+    Run-Vault 'upgrade'
+    $receipt = Get-Content -LiteralPath (Join-Path $run 'upgraded.json') -Raw | ConvertFrom-Json
+    $gui = Join-Path (Split-Path $receipt.Image.Path) 'fortress-gui.exe'
+    $wsh = New-Object -ComObject WScript.Shell
+    foreach ($link in @($shortcut,$startup)) {
+        if ($wsh.CreateShortcut($link).TargetPath -ine $gui) { throw "Invalid shortcut target: $link" }
+    }
+    $env:FORTRESS_ENDPOINT = 'system'
+    $env:FORTRESS_GUI_SETTINGS = Join-Path $run 'gui-settings.json'
+    '{"setup_complete":true,"local_time":true,"notifications":true}' | Set-Content -LiteralPath $env:FORTRESS_GUI_SETTINGS -Encoding ascii
+    $window = Start-Process -FilePath $gui -PassThru
+    @{
+        Fixture = $fixture
+        Image = $gui
+        Pid = $window.Id
+        Cli = Join-Path (Split-Path $gui) 'fortress-cli.exe'
+        Result = Join-Path $fixture 'access-result.json'
+        StartupLink = $startup
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'interactive.json')
+    return
+}
 
 $env:FORTRESS_ENDPOINT = 'system'
 $env:FORTRESS_GUI_SETTINGS = Join-Path $run 'gui-settings.json'

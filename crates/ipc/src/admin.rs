@@ -141,9 +141,10 @@ pub enum ProcessInstance {
     Sequence(u64),
 }
 
-#[derive(Clone, Copy)]
 pub struct Peer {
     pub control: bool,
     pub service_account: bool,
     pub identity: Option<ClientIdentity>,
+    #[cfg(windows)]
+    pub recovery_token: Option<fortress_platform_windows::access::ClientToken>,
 }

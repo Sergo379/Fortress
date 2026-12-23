@@ -34,6 +34,8 @@ struct Options {
     state: PathBuf,
     storage: PathBuf,
     endpoint: String,
+    #[cfg(windows)]
+    system: bool,
     owner_control: bool,
     stop_on_eof: bool,
     kernel_audit: Vec<DirectoryId>,
@@ -254,6 +256,8 @@ fn options(args: &[OsString], system: bool) -> io::Result<Options> {
         storage,
         state,
         endpoint,
+        #[cfg(windows)]
+        system,
         owner_control,
         stop_on_eof,
         kernel_audit,
