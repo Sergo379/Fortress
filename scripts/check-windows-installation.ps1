@@ -57,7 +57,8 @@ $run
     UpgradeCommit = $upgradePackage.commit
     Harness = $Harness
     HarnessSha256 = $HarnessSha256
-    Expected = 'SCM recovery, installed hashes, authenticated backup and restoration after reinstall and removal'
+    AcceptanceScriptSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash
+    Expected = 'SCM recovery and installed hashes, intact snapshot and manual-plan denial after upgrade and reinstall, one-shot restore after reinstall'
     Started = Get-Date -Format o
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'manifest.json')
 
@@ -109,13 +110,14 @@ function Run-Vault([string] $Phase) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['RUST_BACKTRACE'] = '1'
     $child = [Diagnostics.Process]::Start($psi)
     try {
         $stdout = $child.StandardOutput.ReadToEndAsync()
         $stderr = $child.StandardError.ReadToEndAsync()
         $child.StandardInput.WriteLine($passphrase)
         $child.StandardInput.Close()
-        if (!$child.WaitForExit(80000)) { $child.Kill(); throw "Vault phase timed out: $Phase" }
+        if (!$child.WaitForExit(135000)) { $child.Kill(); throw "Vault phase timed out: $Phase" }
         $stdout.Result | Set-Content -LiteralPath (Join-Path $run "vault-$Phase.log")
         $stderr.Result | Set-Content -LiteralPath (Join-Path $run "vault-$Phase.stderr.log")
         if ($child.ExitCode -ne 0 -or $stdout.Result -notmatch '1 passed; 0 failed') {
@@ -137,10 +139,23 @@ function Remove-TestInstallation([string] $Name) {
     (Get-Service Fortress).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(45))
     $before = @(State-Hashes)
     if ($before.Count -lt 2) { throw 'Expected initialized Fortress state.' }
+    $guiHash = (Get-FileHash -LiteralPath $env:FORTRESS_GUI_SETTINGS).Hash
     $before | Set-Content -LiteralPath (Join-Path $run "$Name-before.sha256")
     $uninstaller = @(Get-ChildItem -LiteralPath $program -Filter 'unins*.exe' -File)
     if ($uninstaller.Count -ne 1) { throw 'Cannot identify the Fortress uninstaller.' }
     Run-Setup $uninstaller[0].FullName $Name ''
+    # Inno performs the final removal of its own files after the launcher exits.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $left = @(Get-ChildItem -LiteralPath $program -Force)
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            $left = @()
+        }
+        if (!$left) { break }
+        Start-Sleep -Milliseconds 200
+    } while ($clock.Elapsed.TotalSeconds -lt 15)
+    if ($left) { throw 'Fortress program files were left after uninstallation.' }
     if ((Get-Service -Name Fortress -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath $startup) -or (Test-Path -LiteralPath $shortcut) -or
         (Get-Process fortress-service,fortress-gui -ErrorAction SilentlyContinue |
@@ -150,10 +165,10 @@ function Remove-TestInstallation([string] $Name) {
     $after = @(State-Hashes)
     $after | Set-Content -LiteralPath (Join-Path $run "$Name-after.sha256")
     if (Compare-Object $before $after) { throw 'Uninstallation changed the Fortress state files.' }
-    if (Test-Path -LiteralPath $program) {
-        $left = @(Get-ChildItem -LiteralPath $program -Recurse -File -Filter 'fortress-*.exe')
-        if ($left) { throw 'Fortress executables were left after uninstallation.' }
+    if ((Get-FileHash -LiteralPath $env:FORTRESS_GUI_SETTINGS).Hash -cne $guiHash) {
+        throw 'Uninstallation changed the synthetic GUI settings.'
     }
+    $guiHash | Set-Content -LiteralPath (Join-Path $run "$Name-gui-settings.sha256")
 }
 
 Run-Setup $setup 'install' '/TASKS=logon'
@@ -162,18 +177,15 @@ if (!(Test-Path -LiteralPath $startup) -or !(Test-Path -LiteralPath $shortcut)) 
 & sc.exe qfailure Fortress | Set-Content -LiteralPath (Join-Path $run 'scm-recovery.txt')
 if ($LASTEXITCODE) { throw 'Could not inspect recovery settings.' }
 
-$fixture = Join-Path $data ('acceptance-' + [guid]::NewGuid().ToString('N'))
+$fixture = Join-Path $run ('acceptance-' + [guid]::NewGuid().ToString('N'))
 $sid = '*S-1-5-80-3318791657-1262190564-4234053146-1978626958-1704359907'
 $null = New-Item -ItemType Directory -Path $fixture
 & icacls.exe $fixture /grant:r ($sid + ':(RX)')
 if ($LASTEXITCODE) { throw 'Cannot configure the synthetic parent ACL.' }
-foreach ($name in 'source','upgrade','reinstall') {
-    $root = Join-Path $fixture $name
-    $null = New-Item -ItemType Directory -Path $root
-    $rights = if ($name -eq 'source') { 'RX' } else { 'M' }
-    & icacls.exe $root /grant:r ($sid + ':(OI)(CI)' + $rights)
-    if ($LASTEXITCODE) { throw 'Cannot configure the synthetic root ACL.' }
-}
+$source = Join-Path $fixture 'source'
+$null = New-Item -ItemType Directory -Path $source
+& icacls.exe $source /grant:r ($sid + ':(OI)(CI)M')
+if ($LASTEXITCODE) { throw 'Cannot configure the synthetic source ACL.' }
 [IO.File]::WriteAllBytes((Join-Path $fixture 'fixture'), [Text.Encoding]::ASCII.GetBytes('FORTRESS-STAGE96'))
 $env:FORTRESS_STAGE96_SCM_FIXTURE = $fixture
 $passphrase = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
@@ -237,5 +249,5 @@ $null = Read-Fortress 'reopened'
 if ((Get-FileHash -LiteralPath $keyPath).Hash -cne $keyHash) { throw 'Vault key changed after uninstall and reinstall.' }
 Run-Vault 'reinstall'
 Remove-TestInstallation 'final-uninstall'
-"PASS. Preserved $(@(State-Hashes).Count) state files and restored the same snapshot after both reinstallations; boot/logon require observation." |
+"PASS. Preserved $(@(State-Hashes).Count) state files and restored the seeded snapshot by its one-shot policy after reinstall. Manual planning refused for an interactive administrator. Boot/logon require observation." |
     Set-Content -LiteralPath (Join-Path $run 'result.txt')

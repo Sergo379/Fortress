@@ -2347,21 +2347,31 @@ fn stage9_load_profile() {
 fn stage96_installed_vault() {
     use std::io::BufRead;
 
-    use fortress_ipc::{BackupMode, BackupPolicy, VerifyTarget};
+    use fortress_ipc::{BackupMode, BackupPolicy, RecoveryMode, VerifyTarget};
     use sha2::{Digest, Sha256};
 
-    let data = PathBuf::from(std::env::var_os("ProgramData").unwrap()).join("Fortress");
-    let root = PathBuf::from(std::env::var_os("FORTRESS_STAGE96_SCM_FIXTURE").unwrap());
-    assert_eq!(root.parent(), Some(data.as_path()));
-    let name = root.file_name().unwrap().to_str().unwrap();
-    let suffix = name.strip_prefix("acceptance-").expect("test fixture name");
-    assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let runs = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.fortress-test/stage96")
+        .canonicalize()
+        .unwrap();
+    let root = PathBuf::from(std::env::var_os("FORTRESS_STAGE96_SCM_FIXTURE").unwrap())
+        .canonicalize()
+        .unwrap();
+    let run = root.parent().unwrap();
+    assert_eq!(run.parent(), Some(runs.as_path()));
+    for (directory, prefix) in [(run, "scm-"), (root.as_path(), "acceptance-")] {
+        let name = directory.file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix(prefix).expect("test fixture name");
+        assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
     assert_eq!(fs::read(root.join("fixture")).unwrap(), b"FORTRESS-STAGE96");
     let phase = std::env::var("FORTRESS_STAGE96_SCM_PHASE").unwrap();
     let disk_record = root.join("snapshot.json");
     let source = root.join("source");
-    let destination = root.join(&phase);
+    let selected = source.join("sample.txt");
+    let neighbor = source.join("neighbor.txt");
     let known = b"Fortress v0.9.0 Windows installation fixture\n";
+    let neighbor_bytes = b"Independent synthetic file\n";
     let password = std::io::stdin().lock().lines().next().unwrap().unwrap();
     let password = Password::new(password);
     let mut client = Client::new(fortress_ipc::default_endpoint());
@@ -2392,18 +2402,23 @@ fn stage96_installed_vault() {
         ..Default::default()
     };
     if phase == "seed" {
-        fs::write(source.join("sample.txt"), b"synthetic initial version").unwrap();
+        fs::write(&selected, b"synthetic initial version").unwrap();
+        fs::write(&neighbor, neighbor_bytes).unwrap();
         let watched = add(&client, &source, false, Vec::new());
         watching(&client, watched);
-        store_result(
-            &client,
-            BackupCommand::SetPolicy {
-                directory: Some(watched),
-                policy,
-            },
-        );
         closed_snapshot(&client, watched);
-        fs::write(source.join("sample.txt"), known).unwrap();
+        until(Duration::from_secs(10), || {
+            let change = BackupCommand::SetPolicy {
+                directory: Some(watched),
+                policy: policy.clone(),
+            };
+            match client.request(Command::Backup(change)) {
+                Ok(Payload::Backup(_)) => Some(()),
+                Err(error) if error.code == "BACKUP_BUSY" => None,
+                reply => panic!("installed service could not set the backup policy: {reply:?}"),
+            }
+        });
+        fs::write(&selected, known).unwrap();
         let point = capture_snapshot(&client, watched);
         fs::write(
             disk_record,
@@ -2436,14 +2451,107 @@ fn stage96_installed_vault() {
             )["state"],
             "completed"
         );
-        let target = add(&client, &destination, false, Vec::new());
-        watching(&client, target);
-        restore_file(&client, point, "sample.txt", target, &destination);
+        let denied = client
+            .request(Command::Recovery(RecoveryCommand::Plan(RestoreRequest {
+                source: RestoreSource::Snapshot {
+                    id: point,
+                    paths: vec!["sample.txt".into()],
+                },
+                destination: Some(watched),
+                subdirectory: Some("verified".into()),
+                policy: ConflictPolicy::FailOnConflict,
+                bytes_per_second: None,
+            })))
+            .expect_err("interactive administrator has a different logon from LocalService");
+        assert_eq!(denied.code, "RECOVERY_ACCESS_DENIED");
+        assert!(!source.join("verified").exists());
+        assert_eq!(fs::read(&selected).unwrap(), known);
+        println!("STAGE96_INSTALLED {phase} manual_plan={}", denied.code);
+        if phase == "upgrade" {
+            println!("STAGE96_INSTALLED upgrade verified_snapshot={point}");
+            client
+                .request(Command::Admin(AdminCommand::Logout))
+                .unwrap();
+            return;
+        }
+
+        let recovery = |command| match client.request(Command::Recovery(command)).unwrap() {
+            Payload::Backup(data) => data,
+            reply => panic!("unexpected recovery reply: {reply:?}"),
+        };
+        let observation =
+            || match client.request(Command::Risk(RiskCommand::Directory { id: watched })) {
+                Ok(Payload::Risk(data)) => Some(data),
+                Err(error) if error.code == "RISK_RECORD_NOT_FOUND" => None,
+                reply => panic!("unexpected telemetry reply: {reply:?}"),
+            };
+        assert_eq!(fs::read(&neighbor).unwrap(), neighbor_bytes);
+        fs::write(&neighbor, neighbor_bytes).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(75);
+        loop {
+            let state = observation();
+            if let Some(status) = state.as_ref()
+                && status["assessment"]["incomplete"] == false
+                && status["analysis"]["pending"] == 0
+                && status["telemetry"]["population"] == 2
+                && status["telemetry"]["gaps"] == status["telemetry"]["reconciled"]
+                && status["assessment"]["windows"][1]["removes"] == 0
+            {
+                println!("STAGE96_INSTALLED recovery_ready={status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery readiness timed out: {state:?}"
+            );
+            thread::sleep(Duration::from_secs(1));
+        }
+        let read_policy = || recovery(RecoveryCommand::Policy { directory: watched });
+        let set_policy = |mode| {
+            recovery(RecoveryCommand::SetPolicy {
+                directory: watched,
+                expected_revision: read_policy()["revision"].as_i64().unwrap(),
+                mode,
+            })
+        };
+        assert_eq!(read_policy()["policy"]["mode"], "observe");
+        set_policy(RecoveryMode::RestoreMissing {
+            file: "sample.txt".into(),
+            snapshot: point,
+        });
+        assert_eq!(read_policy()["result"], "AUTO_RECOVERY_ARMED");
+        // Let observations from opening the test file during policy validation settle.
+        // Content candidates are retained for 10 seconds even when pending is zero.
+        thread::sleep(Duration::from_secs(11));
+        let settled = until(Duration::from_secs(5), || {
+            let status = observation()?;
+            (status["assessment"]["incomplete"] == false
+                && status["analysis"]["pending"] == 0
+                && status["last_event_age_ms"]
+                    .as_u64()
+                    .is_none_or(|age| age >= 10_000))
+            .then_some(status)
+        });
+        println!("STAGE96_INSTALLED recovery_settled={settled}");
+        fs::remove_file(&selected).unwrap();
+        let outcome = until(Duration::from_secs(15), || {
+            let data = read_policy();
+            (!matches!(
+                data["result"].as_str(),
+                Some("AUTO_RECOVERY_ARMED" | "AUTO_RECOVERY_PENDING" | "AUTO_RECOVERY_RUNNING")
+            ))
+            .then_some(data)
+        });
+        println!("STAGE96_INSTALLED {phase} automatic_result={outcome}");
+        if let Some(status) = observation() {
+            println!("STAGE96_INSTALLED recovery_observation={status}");
+        }
+        set_policy(RecoveryMode::Observe);
+        assert_eq!(read_policy()["policy"]["mode"], "observe");
+        assert_eq!(outcome["result"], "AUTO_RECOVERY_COMPLETED");
+        assert_eq!(fs::read(&neighbor).unwrap(), neighbor_bytes);
         let sha = Sha256::digest(known);
-        assert_eq!(
-            Sha256::digest(fs::read(destination.join("verified/sample.txt")).unwrap()),
-            sha
-        );
+        assert_eq!(Sha256::digest(fs::read(&selected).unwrap()), sha);
         let digest = sha
             .iter()
             .map(|byte| format!("{byte:02x}"))
