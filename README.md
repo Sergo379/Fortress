@@ -1,148 +1,69 @@
-# Fortress
+<img src="crates/gui/ui/icons/fortress.svg" alt="FORTRESS shield" width="64">
 
-Fortress защищает файлы в выбранных каталогах. Проект дипломной работы предусматривает событийный мониторинг, инкрементальное резервное копирование, защищённые версии и восстановление после критических изменений.
+# FORTRESS
 
-## Fortress v0.9.0
+File monitoring, encrypted versioned backups, and verified recovery for selected directories. FORTRESS is a diploma project with a native Windows service, a desktop interface, and a command-line client.
 
-Этап 9.6.1 добавляет фирменные ресурсы Windows, измеряемый прогресс заданий и редактирование названия защищаемого каталога. [Приёмка обновления](docs/test-results/stage-9.6.1.md) · [Именование](docs/naming-conventions.md)
+[![v0.9.0 release](https://img.shields.io/badge/release-v0.9.0-2f66b3)](https://github.com/Sergo379/Fortress/releases/tag/v0.9.0)
+[![Windows x64](https://img.shields.io/badge/Windows-x64-34516e)](docs/test-results/windows-final-acceptance.md)
 
-Для Windows x64 предусмотрен офлайн-установщик с системной службой LocalService. Установленная служба проверяет права оператора и восстанавливает поддерживаемую DACL NTFS. [Установка Windows](docs/distribution.md#windows-exe) · [Руководство пользователя](docs/user-guide.md) · [Приёмка Windows](docs/test-results/windows-final-acceptance.md)
+**English** · [Русский](README.ru.md)
 
-Windows поддерживает однократное автоматическое восстановление выбранного исчезнувшего файла и создание отдельной проверенной копии при явно заданном условии повреждения. Оригинал заменяется после подтверждения администратора. Наблюдение используется по умолчанию. [Проверки и демонстрация 9.5.1](docs/test-results/stage-9.5.1.md)
+## Install on Windows
 
-В этапе 9.3 код Minifilter получил ограниченные диагностические выборки и явные счётчики потерь. Штатный наблюдатель Windows продолжает обеспечивать Risk Engine. Выпуск экспериментального драйвера требует WDK, подписи и проверки в FORTRESS-WIN. [Статус приёмки](docs/test-results/stage-9.3.md)
+1. Download the [offline Windows x64 installer](https://github.com/Sergo379/Fortress/releases/download/v0.9.0/FORTRESS_Setup_v0.9.0.exe) and its [SHA-256 checksum](https://github.com/Sergo379/Fortress/releases/download/v0.9.0/SHA256SUMS.txt).
+2. Compare the checksum with the result of `Get-FileHash .\FORTRESS_Setup_v0.9.0.exe -Algorithm SHA256`.
+3. Run the installer with administrator rights to register the Windows service. Open FORTRESS from the Start menu and check that the service is connected. Use the first-run setup to enroll a FORTRESS administrator and select the directories to protect.
 
-Этап 9.2 переносит инвентаризацию, сверку наблюдателя и подготовку больших планов восстановления в дисковые рабочие таблицы SQLite. Для крупных точек CLI показывает состояние `planning`, а интерфейс обновляет план до готовности. [Результаты и ограничения](docs/test-results/stage-9.2.md)
+The installer requires Windows x64 build 17763 or later, as configured in the package. The published acceptance results cover Windows 11 x64 on NTFS. The package includes its application-local Visual C++ runtime and works offline. See the [installation guide](docs/test-results/stage-9.6.1-install.md) for the package signature and upgrade details.
 
-В этапе 9.1.1 Risk Engine получил ограниченный повтор проверок и явную диагностику неполного анализа. Проба привязывается к версии, наблюдавшейся на NTFS. [Результаты и ограничения](docs/test-results/stage-9.1.1.md)
+## What it does
 
-В подэтапе 9.1 уточнены сигналы Risk Engine и проверены 520 синтетических трасс. На итоговом разделе Recall 81,3%, FPR 25,0%. Подэтап остаётся открытым. [Отчёт 9.1](docs/test-results/stage-9.1.md)
+- Monitors selected directories with native file notifications and reconciles the index after notification gaps.
+- Creates restore points in an encrypted local vault with full-file deduplication, compression, and integrity verification.
+- Previews recovery plans, restores files from saved versions, and applies supported NTFS access permissions.
+- Supports one-shot automatic policies for a selected missing file or for creating a separate verified copy after supported damage. Observation is the default mode. Replacing an existing original requires administrator confirmation.
+- Replicates encrypted backups over SFTP with server-key verification. The service can retrieve a published point and its portable key through a separate console workflow.
+- Provides English and Russian interfaces, job progress, incident records, and an administrative audit trail.
 
-Этап 9 усиливает обработку IPC и проверку путей, снижает стоимость просмотра каталога и исключает повторное чтение шифротекста при подготовке SFTP. Лимит одного корня повышен до 16 384 записей. Испытания включают крупные файлы, одновременные локальные и удалённые операции и независимую оценку Risk Engine. [Отчёт](docs/test-results/stage-9.md) · [Производительность](docs/test-results/performance.md) · [Аудит](docs/test-results/security-audit.md) · [Технический долг](docs/technical-debt.md)
+## Windows interface
 
-## Fortress v0.8.0
+<img src="docs/evidence/recovery-progress.jpg" alt="Installed Windows interface showing file recovery at 50 percent" width="860">
 
-Административная панель управляет политиками мониторинга, обнаружения и резервирования. Настройки можно проверить, сравнить, перенести через JSON и откатить по истории ревизий. Фоновая служба проверяет учётную запись и административную сессию через IPC v8. Интерфейс доступен на русском и английском.
+[English overview](docs/evidence/windows-overview-en.jpg) · [Russian settings](docs/evidence/windows-settings-ru.jpg) · [Screenshot provenance](docs/evidence/README.md)
 
-Fortress передаёт зашифрованные копии на SFTP через независимую очередь. Ключ сервера проверяется до отправки пароля. Для восстановления на другой машине используются опубликованная точка и переносимый контейнер ключей. [Администрирование](docs/administration.md) · [Ресурсы](docs/resource-management.md) · [SFTP](docs/remote-storage.md) · [Удалённое восстановление](docs/remote-recovery.md) · [Испытания](docs/test-results/stage-8.md)
+## Architecture
 
-## Fortress v0.7.0
+```mermaid
+flowchart LR
+    User["Slint desktop GUI and CLI"] -->|"Local IPC v8"| Service["Windows service · LocalService"]
+    Watch["ReadDirectoryChangesExW and disk reconciliation"] --> Service
+    Service --> Vault["SQLite catalog and encrypted vault"]
+    Service -->|"Encrypted replication"| Remote["SFTP server"]
+```
 
-Fortress GUI объединяет обзор, директории, резервные копии, восстановление, инциденты, журнал и настройки. Доступны русский и английский языки, системная, светлая и тёмная темы, мастер первого запуска и вход администратора. [Руководство](docs/user-guide.md) · [Снимки интерфейса](docs/screenshots/README.md) · [Проверки этапа 7](docs/test-results/stage-7.md)
+The Rust service owns monitoring, policies, and recovery. The GUI and CLI request operations through versioned local IPC. SQLite stores the catalog and disk-backed work indexes. The vault uses AES-256-GCM and Zstandard, while administrative passphrases use Argon2id.
 
-Запустите консольную службу из раздела Windows ниже. Во втором PowerShell укажите тот же адрес IPC.
+## Release evidence
 
-~~~powershell
-$env:FORTRESS_ENDPOINT = 'demo'
-cargo run --locked -p fortress-gui
-~~~
+| Windows v0.9.0 check | Recorded result |
+| --- | --- |
+| Workspace regression | 121 passed, 46 ignored, zero failures |
+| Installed recovery | Four files totaling 4 MiB restored with zero errors or skips. All four SHA-256 digests matched |
+| Installer upgrade | All five installed payload hashes matched the build manifest. Settings, key, and the earlier restore point remained available |
+| Installed idle working set | Service 14.43 MiB, GUI 30.09 MiB in an 8.017 s sample with two monitored roots and no jobs |
 
-Служба, CLI и GUI используют IPC v7. Обновляйте их вместе.
+The idle sample is a historical measurement for an installed v0.9.0 build. It does not establish peak or sustained resource use. The former 16,384-entry inventory limit was replaced by disk-backed budgets. The current logical ceiling is one million file and directory entries, subject to path and temporary-storage budgets. The recorded Windows scale test processed 100,000 files. [Release evidence](docs/evidence/README.md) · [Scaling report](docs/test-results/storage-scalability.md)
 
-## Аудит и защита
+## Platform support and limits
 
-Штатная сборка по умолчанию работает в режиме наблюдения. Risk Engine различает исчезновение пути, быструю замену и потерю ранее проверенного формата. Слабое подозрение может зарегистрировать инцидент. Восстановление по подтверждённому плану доступно администратору, а активные автоматические политики Windows ограничены выбранными файлами. Опциональный ядерный аудит предназначен для отдельных стендов. [Подготовка стендов](docs/test-environments.md)
+| Platform | Status |
+| --- | --- |
+| Windows x64 | v0.9.0 released and verified through the installed Windows service |
+| Linux | In development. The inotify adapter and systemd configuration are present. Native acceptance and a release package are pending |
 
-~~~powershell
-fortress-cli capabilities
-fortress-cli admin status
-fortress-cli admin enroll
-fortress-cli admin run directories add C:\Data\Documents --recursive
-~~~
+The shipped Windows watcher reports file changes without reliable process attribution and does not block writes. The optional Minifilter is experimental and outside the release package. Security decisions may require administrator review when evidence is incomplete.
 
-Для операций с административными полномочиями войдите в GUI или используйте `admin run` в CLI. [Авторизация](docs/administrative-auth.md) · [Возможности платформ](docs/platform-capabilities.md) · [Испытания этапа 6](docs/test-results/stage-6.md)
+## Documentation
 
-## Обнаружение угроз
-
-Fortress оценивает файловые изменения в защищаемых каталогах и сохраняет причины оценки. Служба может удержать предшествующую точку от очистки и пометить более поздние точки для проверки. Выбор автоматического действия требует отдельной политики. Замена существующего оригинала проходит через подтверждённый план восстановления.
-
-~~~powershell
-fortress-cli risk status
-fortress-cli risk explain DIRECTORY_ID
-fortress-cli incidents list --active
-fortress-cli incidents info INCIDENT_ID
-fortress-cli incidents versions INCIDENT_ID
-fortress-cli policies show global
-~~~
-
-Команды используют управляющий канал IPC. [Risk Engine](docs/risk-engine.md) · [Политики](docs/protection-policies.md) · [Инциденты](docs/incident-management.md) · [Сравнение моделей](docs/test-results/detection-evaluation-v2.md)
-
-## Восстановление v0.4.0
-
-CLI показывает состав точек и историю файлов. Запуск восстановления требует явного подтверждения запланированных действий. Для альтернативного расположения добавьте каталог через `directories add` и передайте его UUID в `--to-directory`. Пример восстановления одного файла:
-
-~~~powershell
-fortress-cli snapshots list --directory DIRECTORY_ID
-fortress-cli snapshots browse SNAPSHOT_ID --parent 'documents'
-fortress-cli restore plan --snapshot SNAPSHOT_ID --path 'documents/report.txt' --conflict rename
-fortress-cli admin run restore start PLAN_ID
-fortress-cli restore status PLAN_ID
-~~~
-
-Укажите `job.id` из результата плана. Перенос ключа доступен командами `storage keys export|import VAULT_PATH CONTAINER_PATH STATE_DIR` при остановленной службе. [Политики и примеры](docs/recovery.md) · [Копирование хранилища и импорт ключа](docs/key-recovery.md)
-
-## Резервное копирование
-
-Служба резервирует данные в локальное объектное хранилище с SQLite, AES-256-GCM, дедупликацией целых файлов и Zstandard. В консольном режиме включите `--owner-control` для доступа к командам резервирования. По умолчанию хранилище находится в каталоге `storage` внутри состояния службы. Другой локальный каталог можно задать через `--storage-dir`.
-
-~~~powershell
-fortress-cli backup create DIRECTORY_ID
-fortress-cli backup jobs
-fortress-cli snapshots list --directory DIRECTORY_ID
-fortress-cli storage status
-fortress-cli storage verify
-fortress-cli storage prune --dry-run
-~~~
-
-Для изменения политики выполните `fortress-cli backup policy`, возьмите объект `policy` из ответа и сохраните его в отдельный JSON. Команда `fortress-cli admin run backup set-policy global --file policy.json` обновляет глобальные настройки. Вместо `global` можно передать UUID директории. Политика по умолчанию создаёт начальную точку и сочетает резервирование по событиям с интервалом 30 минут.
-
-Операции чтения резервных метаданных также требуют управляющего канала IPC. [Хранилище](docs/storage.md) · [SQLite](docs/database.md) · [Криптография и работа с ключом](docs/cryptography.md)
-
-## Мониторинг
-
-Служба одновременно наблюдает до 16 каталогов, сохраняет настройки и восстанавливает наблюдение при возврате доступа. CLI получает состояние и диагностику через локальный IPC, а авторизованные клиенты добавляют, удаляют, приостанавливают и возобновляют наблюдение. GUI показывает состояние службы при открытии.
-
-## Запуск и проверка на Windows
-
-В одном окне PowerShell запустите консольную службу для теста.
-
-~~~powershell
-$test = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ("fortress-" + [guid]::NewGuid()))
-$watch = New-Item -ItemType Directory -Path (Join-Path $test.FullName 'watch')
-$watch.FullName
-cargo run -p fortress-service -- run --state-dir (Join-Path $test.FullName 'state') --endpoint demo --owner-control
-~~~
-
-В другом окне укажите выведенный абсолютный путь к каталогу watch. CLI разрешает относительные пути до отправки запроса.
-
-~~~powershell
-cargo run -p fortress-cli -- --endpoint demo status
-cargo run -p fortress-cli -- --endpoint demo admin enroll
-cargo run -p fortress-cli -- --endpoint demo admin run directories add 'C:\path\to\fortress-test\watch' --recursive --exclude ignored
-cargo run -p fortress-cli -- --endpoint demo directories list
-cargo run -p fortress-cli -- --endpoint demo diagnostics
-$env:FORTRESS_ENDPOINT = 'demo'
-cargo run -p fortress-gui
-~~~
-
-Остановите консольную службу сочетанием Ctrl+C. Флаг **--owner-control** предназначен для управления от имени владельца тестового процесса в консольном режиме. Инструкции для Windows SCM и Linux systemd приведены в [плане распространения](docs/distribution.md).
-
-~~~powershell
-cargo fmt --all -- --check
-cargo check --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --workspace --locked
-cargo build --workspace --release --locked
-pwsh -NoProfile -File scripts/benchmark-stage4-windows.ps1 -BinaryDirectory target/release
-pwsh -NoProfile -File scripts/benchmark-stage5-windows.ps1 -BinaryDirectory target/release
-~~~
-
-Тесты и бенчмарк создают уникальные тестовые каталоги. Для межпроцессного теста Windows нужен обычный сеанс пользователя с доступом к Named Pipes. Rust и Cargo 1.100.1 с Edition 2024 остаются эталонной средой сборки.
-
-## Документация
-
-- [Спецификация](docs/specification.md), [архитектура](docs/architecture.md) и [безопасность](docs/security.md)
-- [Окружение](docs/environment.md), [этап 1](docs/test-results/stage-1-windows.md) и [этап 2](docs/test-results/stage-2.md)
-- [Испытания этапа 3](docs/test-results/stage-3.md) и [этапа 4](docs/test-results/stage-4.md)
-- [Распространение](docs/distribution.md), [дорожная карта](docs/roadmap.md) и [журнал разработки](docs/progress.md)
+[User guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [Recovery](docs/recovery.md) · [Security model](docs/security.md) · [Platform capabilities](docs/platform-capabilities.md) · [Windows acceptance](docs/test-results/windows-final-acceptance.md) · [Changelog](CHANGELOG.md) · [Roadmap](docs/roadmap.md)

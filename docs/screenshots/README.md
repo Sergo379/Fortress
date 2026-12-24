@@ -1,5 +1,11 @@
 # Fortress. Снимки Windows
 
+## v0.9.0
+
+[Обзор EN](../evidence/windows-overview-en.jpg) · [Настройки RU](../evidence/windows-settings-ru.jpg) · [Активное восстановление](../evidence/recovery-progress.jpg). Условия и происхождение приведены в [каталоге доказательств](../evidence/README.md).
+
+Ниже сохранены исторические снимки.
+
 ## v0.8.0
 
 Снимки сделаны в подключённом тестовом интерфейсе Fortress через IPC v8. Пример SFTP использует локальный изолированный сервер. [Условия испытаний](../test-results/stage-8.md)

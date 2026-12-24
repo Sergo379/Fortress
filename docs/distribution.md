@@ -6,6 +6,8 @@
 
 Пакет устанавливает Release GUI, CLI и службу. DLL Visual C++ Runtime x64 загружается из каталога приложения. Windows предоставляет Universal CRT и WinCNG. Пакет работает офлайн и не включает Minifilter, WDK или инструменты разработки. Минимальная версия, заданная для установщика, — Windows 10.0.17763 x64. Фактически испытанные конфигурации приведены в матрице. [Развёртывание Visual C++](https://learn.microsoft.com/en-us/cpp/windows/choosing-a-deployment-method) · [Матрица](test-results/windows-final-acceptance.md)
 
+[Опубликованный установщик, SHA-256 и метаданные v0.9.0](https://github.com/Sergo379/Fortress/releases/tag/v0.9.0) · [Доказательства установленной сборки](evidence/README.md)
+
 ### Воспроизводимая сборка
 
 Подготовьте PowerShell 7, Rust из `rust-toolchain.toml`, инструменты MSVC и кеш Cargo по `Cargo.lock`. Используйте подписанный `ISCC.exe` из Inno Setup 7.1.1. Официальный дистрибутив поддерживает распаковку компилятора с параметрами `/PORTABLE=1 /CURRENTUSER`. Для DLL укажите каталог Visual Studio Redist x64, доступный по условиям лицензии. [Inno Setup](https://jrsoftware.org/inno-setup/downloads/verify) · [Переносимый режим](https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm) · [Правила поставки DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)

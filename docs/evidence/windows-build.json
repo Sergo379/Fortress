@@ -1,0 +1,46 @@
+{
+  "version": "0.9.0",
+  "target": "x86_64-pc-windows-msvc",
+  "profile": "release",
+  "sourceCommit": "a726e3f987b5b622807bb18e10de2940c0766138",
+  "tree": "02ab514569c04ad6ea2240b6fc44c7c580c9c2f9",
+  "rustc": [
+    "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "binary: rustc",
+    "commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+    "commit-date: 2026-11-25",
+    "host: x86_64-pc-windows-msvc",
+    "release: 1.100.1",
+    "LLVM version: 23.1.5"
+  ],
+  "package": "1ddd1cd01e38c0344543b87f327516d1630939585c6607e0a83920688fc0dd1b",
+  "compiler": "Inno Setup 7.1.1",
+  "compilerSha256": "E0F9F1DC32032650C6629F6DEE41EB6D20BA140E4E3C07C25D8A24F9BA781644",
+  "cargoLockSha256": "FBFF1CCEF491C67FC85D80C8227E42757A821509984661DC8F4E5C833893A0A8",
+  "runtime": "14.53.36930.0",
+  "installer": "FORTRESS_Setup_v0.9.0.exe",
+  "installerBytes": 10145345,
+  "installerSha256": "A1C9EC79B2393F3BBE5D8E6069DC045F36E2545C67096E6123B6D7895C292D77",
+  "payload": [
+    {
+      "name": "fortress-cli.exe",
+      "sha256": "1816D6A09C8BF5468D6C5B27F87799FED91C2DA87275FD59491FB701C201A6F8"
+    },
+    {
+      "name": "fortress-gui.exe",
+      "sha256": "8D5D563832153D7FD760AC63A7A27A3B7AD246415DF8F1E1CA21BC1ED98997C0"
+    },
+    {
+      "name": "fortress-service.exe",
+      "sha256": "6979F7A33ADC96A67BDB8CD4A2E17C856A647A6855B69CD3F34D71AFAF6090CE"
+    },
+    {
+      "name": "NOTICE.txt",
+      "sha256": "3EEFA489A3F72B4151D671B6FC06DB3F5B1D40B0A6F6B0E566E05A8D9B00A620"
+    },
+    {
+      "name": "vcruntime140.dll",
+      "sha256": "49FB3A9FEE0ADB1DD23DA31256609102C9D48B960E5C4B574D81DB1D0562F0DD"
+    }
+  ]
+}
