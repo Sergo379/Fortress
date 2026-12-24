@@ -1,12 +1,14 @@
-# Стенды Fortress v0.6.1
+# Испытательные стенды Fortress
 
-## Что есть на хосте
+Приёмка опубликованной Windows v0.9.0 описана в [матрице Windows](test-results/windows-final-acceptance.md). Приведённые ниже требования к WDK относятся к экспериментальному Minifilter. Нативная приёмка Linux остаётся открытой.
+
+## Историческая инвентаризация хоста на этапе v0.6.1
 
 Проверены Visual Studio 2026 Community 18.12.12412.261, MSBuild, MSVC 14.44.35207, 14.52.37025 и 14.53.36930. Каталоги Windows SDK имеют номера сборок 22621, 26100 и 28000. Из SDK доступны SignTool, `fltUser.h` и `FltLib.lib`. C-клиент собран с SDK 28000 и MSVC 14.44. Заголовок ядра `fltKernel.h`, WDK-инструментарий `WindowsKernelModeDriver10.0`, InfVerif и Inf2Cat не найдены. Наличие SDK не подтверждает наличие WDK.
 
 Работает служба Hyper-V Host Compute Service. Доступная Windows VM для проверок не подтверждена. Исполняемые файлы VirtualBox, VMware Workstation и QEMU не обнаружены по штатным путям. WSL показывает только остановленный `docker-desktop`. Linux-демон Docker и кросс-компилятор `x86_64-linux-gnu-gcc` недоступны. Запрос заголовков пакета WDK из рабочей среды через настроенный proxy завершился ошибкой соединения. Системные изменения и загрузка VM не выполнялись.
 
-## Windows 11 x64
+## Изолированный стенд Minifilter на Windows 11 x64
 
 Используйте отдельную VM Windows 11 x64, тестовый том NTFS, снимок VM и учётную запись оператора с правами на установку внутри гостевой ОС. Подготовьте PowerShell 7 для сценариев, Visual Studio 2026 с **Desktop development with C++**, Windows SDK и WDK ветки **28000**. На уже подготовленной машине сохраняйте установленные VS и MSVC. Сверьте установленный SDK в «Установленных приложениях» и добавьте только отсутствующий компонент **Windows Driver Kit** через Visual Studio Installer и сам WDK с сайта Microsoft. Microsoft указывает для VS 2026 WDK **28000.3231**. Номер базовой сборки SDK и WDK должен совпадать, каталог `Include\10.0.28000.0` не отражает полный QFE. [Загрузка WDK, SDK и EWDK](https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-wdk) · [PowerShell для Windows](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell-on-windows)
 
