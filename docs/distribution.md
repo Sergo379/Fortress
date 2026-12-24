@@ -8,6 +8,8 @@
 
 [Опубликованный установщик, SHA-256 и метаданные v0.9.0](https://github.com/Sergo379/Fortress/releases/tag/v0.9.0) · [Доказательства установленной сборки](evidence/README.md)
 
+Пакет содержит `NOTICE.txt` с уведомлениями о Slint и Visual C++ Runtime. Статус остальных сторонних уведомлений следует сверять по версиям в [Cargo.lock](../Cargo.lock) и исходным материалам поставляемых компонентов. Полная ведомость уведомлений для этой сборки не опубликована.
+
 ### Воспроизводимая сборка
 
 Подготовьте PowerShell 7, Rust из `rust-toolchain.toml`, инструменты MSVC и кеш Cargo по `Cargo.lock`. Используйте подписанный `ISCC.exe` из Inno Setup 7.1.1. Официальный дистрибутив поддерживает распаковку компилятора с параметрами `/PORTABLE=1 /CURRENTUSER`. Для DLL укажите каталог Visual Studio Redist x64, доступный по условиям лицензии. [Inno Setup](https://jrsoftware.org/inno-setup/downloads/verify) · [Переносимый режим](https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm) · [Правила поставки DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute)
