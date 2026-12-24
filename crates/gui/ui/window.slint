@@ -279,14 +279,6 @@ export component FortressWindow inherits Window {
             if root.screen.path != "": Text {
                 text: root.screen.path; color: Design.muted; font-size: 12px; overflow: elide;
             }
-            if root.screen.progress-label != "": HorizontalLayout {
-                height: 25px; spacing: 12px;
-                Text { text: root.screen.progress-label; color: Design.ink; font-size: 12px; vertical-alignment: center; horizontal-stretch: 2; overflow: elide; }
-                ProgressIndicator {
-                    horizontal-stretch: 1; progress: max(0, root.screen.progress);
-                    indeterminate: root.screen.progress < 0;
-                }
-            }
             HorizontalLayout {
                 spacing: 13px;
                 Rectangle {
@@ -349,6 +341,17 @@ export component FortressWindow inherits Window {
                             label: a.label; emphasis: a.emphasis; enabled: a.enabled; clicked => { root.action(a.id, "", 0); }
                         }
                     }
+                }
+            }
+            if root.screen.progress-label != "": VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+                Text {
+                    text: root.screen.progress-label; color: Design.ink; font-size: 12px; overflow: elide;
+                }
+                ProgressIndicator {
+                    height: 8px; progress: max(0, root.screen.progress);
+                    indeterminate: root.screen.progress < 0;
                 }
             }
         }

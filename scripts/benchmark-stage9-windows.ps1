@@ -6,10 +6,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $servicePath = (Resolve-Path -LiteralPath $ServiceBinary).Path
 $guiPath = (Resolve-Path -LiteralPath $GuiBinary).Path
 $scratch = [IO.Path]::GetTempPath()
-$root = New-Item -ItemType Directory -Path (Join-Path $scratch ('fortress-benchmark-' + [guid]::NewGuid().ToString('N')))
+$root = Get-Item -LiteralPath (New-FortressRunDirectory -Parent $scratch -Purpose 'fortress-benchmark')
 $endpoint = $root.Name
 $oldEndpoint = $env:FORTRESS_ENDPOINT
 $oldSettings = $env:FORTRESS_GUI_SETTINGS

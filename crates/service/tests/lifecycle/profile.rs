@@ -2363,8 +2363,7 @@ fn stage96_installed_vault() {
         let name = directory.file_name().unwrap().to_str().unwrap();
         let suffix = name.strip_prefix(prefix).expect("test fixture name");
         let legacy = suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit());
-        let dated = prefix == "scm-"
-            && suffix.split('-').map(str::len).eq([8, 6, 3])
+        let dated = suffix.split('-').map(str::len).eq([8, 6, 3])
             && suffix
                 .bytes()
                 .all(|byte| byte == b'-' || byte.is_ascii_digit());

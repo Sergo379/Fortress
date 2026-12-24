@@ -4,9 +4,10 @@ param(
     [ValidateRange(1,300)][int] $IdleSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $binary = (Resolve-Path -LiteralPath $BinaryDirectory).Path
-$id = [guid]::NewGuid().ToString('N')
-$root = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "../.fortress-test/stage5-$id") -Force
+$root = Get-Item -LiteralPath (New-FortressRunDirectory -Parent (Join-Path $PSScriptRoot '../.fortress-test') -Purpose 'benchmark-stage5')
+$id = $root.Name
 $endpoint = "risk-$id"
 $cli = Join-Path $binary 'fortress-cli.exe'
 $logical = [Environment]::ProcessorCount

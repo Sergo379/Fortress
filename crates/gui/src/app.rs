@@ -1442,6 +1442,10 @@ impl App {
                 .filter(|row| active_job(text(row, "state")))
                 .map(|row| self.job_row(row)),
         );
+        if let Some(current) = rows.first().filter(|row| !row.progress_label.is_empty()) {
+            screen.progress = current.progress;
+            screen.progress_label = format!("{} · {}", current.name, current.progress_label).into();
+        }
         if let Ok(recent) = recent {
             self.notify_journal(list(&recent));
             rows.extend(
@@ -1877,7 +1881,7 @@ impl App {
         screen.detail_title = text(file, "name").into();
         screen.detail = format!(
             "{}\n\n{}\n{}\n{}",
-            text(file, "path"),
+            display_path(text(file, "path")),
             p.date(file["backed_up_utc_ms"].as_i64()),
             size(file["size"].as_u64()),
             p.state(text(file, "integrity"))
@@ -1990,6 +1994,10 @@ fn progress(screen: &mut Screen, job: &Value, done: &str, total: &str, p: Prefer
     } else if state == "completed" {
         (screen.progress, screen.progress_label) =
             (1.0, format!("{} · 100%", p.state(state)).into());
+    }
+    if !screen.progress_label.is_empty() && !screen.detail_title.is_empty() {
+        screen.progress_label =
+            format!("{} · {}", screen.detail_title, screen.progress_label).into();
     }
 }
 
@@ -2148,8 +2156,10 @@ impl App {
                 .collect();
             screen.detail_title = if planned {
                 p.t("Review plan", "Проверка плана")
+            } else if job["automatic"] == true {
+                p.t("Automatic recovery", "Автоматическое восстановление")
             } else {
-                p.t("Job details", "Сведения о задании")
+                p.t("File recovery", "Восстановление файлов")
             }
             .into();
             let destination = self.directory_name(text(job, "destination"));
@@ -2214,6 +2224,8 @@ impl App {
                         Some(total),
                         p.t("steps", "шагов"),
                     );
+                    screen.progress_label =
+                        format!("{} · {}", screen.detail_title, screen.progress_label).into();
                     screen.detail_actions = vec![action(
                         "cancel-job",
                         p.t("Cancel plan", "Отменить план"),
@@ -2801,8 +2813,18 @@ impl App {
         let state = text(row, "state");
         let mut view = entry(
             text(row, "id"),
-            p.t("Recovery job", "Задание восстановления"),
-            &p.date(row["created_utc_ms"].as_i64()),
+            if row["automatic"] == true {
+                p.t("Automatic recovery", "Автоматическое восстановление")
+            } else {
+                p.t("File recovery", "Восстановление файлов")
+            },
+            &format!(
+                "{} · {} / {} {}",
+                p.date(row["created_utc_ms"].as_i64()),
+                number(row, "processed_entries"),
+                number(row, "planned_files"),
+                p.t("files", "файлов")
+            ),
             &size(row["total_bytes"].as_u64()),
             p.state(state),
             tone(state),

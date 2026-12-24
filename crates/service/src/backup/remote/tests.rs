@@ -138,6 +138,7 @@ fn sftp_round_trip(extra: usize) {
     directory.id = DirectoryId::new();
     directory.options.path = new_destination.to_string_lossy().into_owned();
     let before = Instant::now();
+    let mut progress = Vec::new();
     replica::retrieve(
         &account.profile,
         account.password.bytes(),
@@ -149,8 +150,18 @@ fn sftp_round_trip(extra: usize) {
             directories: std::slice::from_ref(&directory),
         },
         &stop,
+        |update| progress.push(update),
     )
     .unwrap();
+    assert_eq!(progress.first(), Some(&replica::RetrieveProgress::Catalog));
+    assert_eq!(
+        progress.last(),
+        Some(&replica::RetrieveProgress::Publishing)
+    );
+    assert!(progress.contains(&replica::RetrieveProgress::Objects {
+        verified: receipt.objects,
+        total: receipt.objects,
+    }));
     let retrieve_ms = before.elapsed().as_millis();
     let downloaded = crate::backup::database::open(&new_root, false).unwrap();
     let entries: i64 = downloaded
@@ -261,6 +272,7 @@ fn sftp_round_trip(extra: usize) {
                 directories: std::slice::from_ref(&directory),
             },
             &stop,
+            |_| {},
         )
     };
     assert!(try_retrieve().is_err());

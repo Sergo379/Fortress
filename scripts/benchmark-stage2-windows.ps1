@@ -5,11 +5,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $binary = (Resolve-Path -LiteralPath $BinaryDirectory).Path
 $root = Join-Path $PSScriptRoot '../.fortress-test'
-$null = New-Item -ItemType Directory -Path $root -Force
-$id = [guid]::NewGuid().ToString('N')
-$run = New-Item -ItemType Directory -Path (Join-Path $root "benchmark-stage2-$id")
+$run = Get-Item -LiteralPath (New-FortressRunDirectory -Parent $root -Purpose 'benchmark-stage2')
+$id = $run.Name
 $endpoint = "bench-$id"
 $cli = Join-Path $binary 'fortress-cli.exe'
 $service = $null

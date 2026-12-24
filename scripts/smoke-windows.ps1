@@ -4,10 +4,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $BinaryDirectory = (Resolve-Path -LiteralPath $BinaryDirectory).Path
 $testRoot = Join-Path $PSScriptRoot '../.fortress-test'
-$null = New-Item -ItemType Directory -Path $testRoot -Force
-$run = New-Item -ItemType Directory -Path (Join-Path $testRoot ([guid]::NewGuid()))
+$run = Get-Item -LiteralPath (New-FortressRunDirectory -Parent $testRoot -Purpose 'windows-smoke')
 $watched = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'watch')
 $standalone = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'bin')
 $log = Join-Path $run.FullName 'service.log'

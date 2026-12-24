@@ -4,9 +4,10 @@ param(
     [ValidateRange(1,300)] [int] $IdleSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $binary = (Resolve-Path -LiteralPath $BinaryDirectory).Path
-$id = [guid]::NewGuid().ToString('N')
-$root = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "../.fortress-test/benchmark-stage4-$id") -Force
+$root = Get-Item -LiteralPath (New-FortressRunDirectory -Parent (Join-Path $PSScriptRoot '../.fortress-test') -Purpose 'benchmark-stage4')
+$id = $root.Name
 $source = New-Item -ItemType Directory -Path (Join-Path $root.FullName 'source')
 $target = New-Item -ItemType Directory -Path (Join-Path $root.FullName 'target')
 $small = New-Item -ItemType Directory -Path (Join-Path $source.FullName 'small')

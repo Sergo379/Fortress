@@ -509,7 +509,8 @@ impl Backup {
 const JOB_SELECT: &str = "
     SELECT j.id,j.state,j.source,j.directory_id,j.created,j.finished,j.total_bytes,j.message,j.policy,j.cancel,
         coalesce(t.files,0),coalesce(t.processed,0),coalesce(t.restored,0),coalesce(t.skipped,0),
-        coalesce(t.errors,0),coalesce(t.published_bytes,0),coalesce(t.processed_bytes,0),coalesce(t.estimated_bytes,0)
+        coalesce(t.errors,0),coalesce(t.published_bytes,0),coalesce(t.processed_bytes,0),coalesce(t.estimated_bytes,0),
+        EXISTS(SELECT 1 FROM automatic_recovery_policies a WHERE a.directory=j.directory_id AND a.job=j.id)
     FROM recovery_jobs j LEFT JOIN recovery_totals t ON t.job=j.id";
 
 fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -522,7 +523,8 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "message":row.get::<_,Option<String>>(7)?, "policy":row.get::<_,String>(8)?, "cancel_requested":row.get::<_,bool>(9)?,
         "planned_files":row.get::<_,i64>(10)?, "processed_entries":row.get::<_,i64>(11)?,
         "restored_files":row.get::<_,i64>(12)?, "skipped":row.get::<_,i64>(13)?, "errors":row.get::<_,i64>(14)?,
-        "published_bytes":row.get::<_,i64>(15)?, "processed_bytes":row.get::<_,i64>(16)?
+        "published_bytes":row.get::<_,i64>(15)?, "processed_bytes":row.get::<_,i64>(16)?,
+        "automatic":row.get::<_,bool>(18)?
     }))
 }
 

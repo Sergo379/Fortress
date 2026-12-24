@@ -181,9 +181,8 @@ if (!(Test-Path -LiteralPath $startup) -or !(Test-Path -LiteralPath $shortcut)) 
 & sc.exe qfailure Fortress | Set-Content -LiteralPath (Join-Path $run 'scm-recovery.txt')
 if ($LASTEXITCODE) { throw 'Could not inspect recovery settings.' }
 
-$fixture = Join-Path $run ('acceptance-' + [guid]::NewGuid().ToString('N'))
+$fixture = New-FortressRunDirectory -Parent $run -Purpose 'acceptance'
 $sid = '*S-1-5-80-3318791657-1262190564-4234053146-1978626958-1704359907'
-$null = New-Item -ItemType Directory -Path $fixture
 & icacls.exe $fixture /grant:r ($sid + ':(RX)')
 if ($LASTEXITCODE) { throw 'Cannot configure the synthetic parent ACL.' }
 $source = Join-Path $fixture 'source'

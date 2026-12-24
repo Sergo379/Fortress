@@ -1,6 +1,7 @@
 """Build two committed Windows releases and run one frozen, paired NTFS holdout."""
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,7 +11,6 @@ import shutil
 import statistics
 import subprocess
 import tarfile
-import uuid
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +37,19 @@ def write_new(path, data):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(data, stream, indent=2)
         stream.write("\n")
+
+
+def run_directory(parent, purpose):
+    parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    for sequence in range(1, 1000):
+        path = parent / f"{purpose}-{stamp}-{sequence:03}"
+        try:
+            path.mkdir()
+        except FileExistsError:
+            continue
+        return path
+    raise FileExistsError(f"No unused {purpose} directory at {stamp}")
 
 
 def source(root, role, ref):
@@ -140,8 +153,7 @@ def main():
     worktree = output("git", "status", "--porcelain=v1", "--untracked-files=no")
     if worktree:
         parser.error("Commit tracked changes before running the holdout.")
-    root = ROOT / ".fortress-test" / "stage912-holdout" / uuid.uuid4().hex
-    root.mkdir(parents=True)
+    root = run_directory(ROOT / ".fortress-test" / "stage912-holdout", "windows-holdout")
     target = (ROOT / args.target_dir / root.name).resolve()
     print(root, flush=True)
     baseline, left = source(root, "baseline", args.baseline)

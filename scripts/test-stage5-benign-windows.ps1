@@ -4,9 +4,10 @@ param(
     [string] $RustCompiler = (Join-Path $env:USERPROFILE '.cargo/bin/rustc.exe')
 )
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'New-FortressRunDirectory.ps1')
 $binary=(Resolve-Path -LiteralPath $BinaryDirectory).Path
-$id=[guid]::NewGuid().ToString('N')
-$run=New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot "../.fortress-test/stage5-benign-$id") -Force
+$run = Get-Item -LiteralPath (New-FortressRunDirectory -Parent (Join-Path $PSScriptRoot '../.fortress-test') -Purpose 'stage5-benign')
+$id = $run.Name
 $repository=New-Item -ItemType Directory -Path (Join-Path $run.FullName 'repo')
 $build=New-Item -ItemType Directory -Path (Join-Path $run.FullName 'build')
 $endpoint="benign-$id"

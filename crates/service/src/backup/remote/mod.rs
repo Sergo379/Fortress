@@ -595,6 +595,7 @@ pub fn console(
     let password = Zeroizing::new(rpassword::prompt_password("SFTP password: ")?);
     let recovery = Zeroizing::new(rpassword::prompt_password("Recovery passphrase: ")?);
     let folders = guard.load().map_err(io::Error::other)?.directories;
+    let mut last_update = std::time::Instant::now();
     replica::retrieve(
         &profile,
         password.as_bytes(),
@@ -606,6 +607,17 @@ pub fn console(
             directories: &folders,
         },
         stop,
+        |progress| match progress {
+            replica::RetrieveProgress::Catalog => eprintln!("REMOTE_RETRIEVE_VERIFYING_CATALOG"),
+            replica::RetrieveProgress::Objects { verified, total }
+                if verified == 0 || verified == total || last_update.elapsed().as_secs() >= 1 =>
+            {
+                eprintln!("REMOTE_RETRIEVE_OBJECTS_VERIFIED {verified}/{total}");
+                last_update = std::time::Instant::now();
+            }
+            replica::RetrieveProgress::Publishing => eprintln!("REMOTE_RETRIEVE_PUBLISHING"),
+            _ => {}
+        },
     )?;
     Journal::open(guard.root())?.write("INFO", "REMOTE_VAULT_RETRIEVED", None, None);
     println!("REMOTE_VAULT_RETRIEVED");

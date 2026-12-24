@@ -388,11 +388,19 @@ pub(super) struct Retrieval<'a> {
     pub directories: &'a [SavedDirectory],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RetrieveProgress {
+    Catalog,
+    Objects { verified: u64, total: u64 },
+    Publishing,
+}
+
 pub(super) fn retrieve(
     profile: &SftpProfile,
     password: &[u8],
     request: Retrieval<'_>,
     stop: &Stop,
+    mut report: impl FnMut(RetrieveProgress),
 ) -> io::Result<()> {
     let Retrieval {
         point,
@@ -411,6 +419,7 @@ pub(super) fn retrieve(
     if destination.exists() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
+    report(RetrieveProgress::Catalog);
     let source = file_key(envelope, passphrase)?;
     let keys = Keys::derive(&source);
     let mut transfer = sftp::Connection::open(profile, password).map_err(io::Error::other)?;
@@ -457,6 +466,11 @@ pub(super) fn retrieve(
         root: vault.clone(),
         keys,
     };
+    let mut verified = 0;
+    report(RetrieveProgress::Objects {
+        verified,
+        total: receipt.objects,
+    });
     let count = objects_of(&db, |object| {
         let path = store.path(&object.id)?;
         transfer
@@ -467,7 +481,13 @@ pub(super) fn retrieve(
                 &gate,
             )
             .map_err(io::Error::other)?;
-        store.verify(&object, &gate)
+        store.verify(&object, &gate)?;
+        verified += 1;
+        report(RetrieveProgress::Objects {
+            verified,
+            total: receipt.objects,
+        });
+        Ok(())
     })?;
     if count != receipt.objects {
         return Err(invalid("remote point object inventory"));
@@ -479,6 +499,7 @@ pub(super) fn retrieve(
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     gate.check()?;
+    report(RetrieveProgress::Publishing);
     filesystem::native::publish_directory(&vault, destination)?;
     Ok(())
 }

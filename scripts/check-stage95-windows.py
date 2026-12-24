@@ -7,12 +7,13 @@ import runpy
 import shutil
 import subprocess
 import sys
-import uuid
 
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = runpy.run_path(str(ROOT / "scripts/evaluate-risk-windows-holdout.py"))
-artifact, output, write_new = (TOOLS[key] for key in ("artifact", "output", "write_new"))
+artifact, output, write_new, run_directory = (
+    TOOLS[key] for key in ("artifact", "output", "write_new", "run_directory")
+)
 
 
 def build(folder, role, package, target, test=False):
@@ -22,7 +23,7 @@ def build(folder, role, package, target, test=False):
         command = ["cargo", "test", "--no-run", *common]
     else:
         command = ["cargo", "rustc", "--release", *common, "--test" if test else "--bin", target,
-                   "--", "--cfg", f"fortress_stage95_{folder.name}"]
+                   "--", "--cfg", f"fortress_stage95_{folder.name.replace('-', '_')}"]
     log = folder / f"{role}.cargo.jsonl"
     with log.open("xb") as stdout, (folder / f"{role}.cargo.stderr.log").open("xb") as stderr:
         subprocess.run(command, cwd=ROOT, stdout=stdout, stderr=stderr, timeout=1200, check=True)
@@ -57,8 +58,7 @@ def main():
     status = output("git", "status", "--porcelain=v1", "--untracked-files=no")
     if status or output("git", "rev-parse", "HEAD") != commit:
         raise SystemExit("Check out the requested commit with a clean tracked tree.")
-    folder = ROOT / ".fortress-test" / "stage951" / uuid.uuid4().hex
-    folder.mkdir(parents=True)
+    folder = run_directory(ROOT / ".fortress-test" / "stage951", "windows-recovery")
     print(folder, flush=True)
     binaries = {
         "service": build(folder, "service", "fortress-service", "fortress-service"),
