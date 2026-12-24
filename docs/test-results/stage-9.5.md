@@ -20,7 +20,7 @@
 
 Штатный прогон Windows дал 119 пройденных тестов, 0 упавших и 43 `ignored`. В штатный итог не включены два отдельно запущенных сценария автоматического восстановления и целевой контроллер GUI. Проверки форматирования, workspace, Clippy с `-D warnings`, Debug и Release прошли. Для `x86_64-unknown-linux-gnu` прошли `cargo check` и Clippy общего ядра, платформенного Linux-адаптера, IPC и CLI с локальным sysroot. [Тесты](../../.fortress-test/stage95/latest-tests.log) · [Release](../../.fortress-test/stage95/latest-release.log) · [Linux check](../../.fortress-test/stage95/linux-check.log)
 
-Кандидат `726871df4fecacc7f34dee7252ea9c1788afdf15` прошёл два сценария нативной приёмки и контроллер GUI RU/EN. Манифест с ожидаемыми результатами, Git tree, SHA-256, путями бинарников и записями Cargo создан до запуска. Использованы Release-служба и Release-интеграционный тест, контроллер GUI собран тестовым профилем и подключён к той же Release-службе. SHA-256 ручного восстановления в GUI `9d9cc2b4ab46645d156397d5e7d973055d4dd8a5dfff2f37737e87ff303a7e42`. Повторить проверку можно командой `python scripts/check-stage95-windows.py 726871d` из чистого дерева этого коммита. [Манифест](../../.fortress-test/stage95/c3987cf379af4734ba59c79e2e6b58ed/manifest.json) · [Windows](../../.fortress-test/stage95/c3987cf379af4734ba59c79e2e6b58ed/lifecycle.log) · [GUI](../../.fortress-test/stage95/c3987cf379af4734ba59c79e2e6b58ed/gui-test.log)
+Кандидат `726871df4fecacc7f34dee7252ea9c1788afdf15` прошёл два сценария нативной приёмки и контроллер GUI RU/EN. Манифест с ожидаемыми результатами, Git tree, SHA-256, путями бинарников и записями Cargo создан до запуска. Использованы Release-служба и Release-интеграционный тест, контроллер GUI собран тестовым профилем и подключён к той же Release-службе. SHA-256 ручного восстановления в GUI `9d9cc2b4ab46645d156397d5e7d973055d4dd8a5dfff2f37737e87ff303a7e42`. Повторить проверку можно командой `python scripts/check-stage95-windows.py 726871d` из чистого дерева этого коммита. [Манифест](../../.fortress-test/stage95/Windows-Recovery-05/manifest.json) · [Windows](../../.fortress-test/stage95/Windows-Recovery-05/lifecycle.log) · [GUI](../../.fortress-test/stage95/Windows-Recovery-05/gui-test.log)
 
 | Сценарий | Наблюдение |
 | --- | --- |
@@ -42,7 +42,7 @@
 | Служба | 12,51 МиБ | 4,06 МиБ | 15,63 мс, около 0,13% |
 | GUI | 27,21 МиБ | 8,40 МиБ | 0 измеримых мс |
 
-В простое текущая и максимальная глубина очереди Risk Engine равны нулю. Очередь событий Risk Engine ограничена 512 записями, у исполнителя одна ячейка для ожидающей автоматической операции. Короткий профиль подтверждает потребление в этой конфигурации. Длительную стабильность очередей и памяти под нагрузкой по нему оценить нельзя. [Счётчики процессов](../../.fortress-test/stage95/c3987cf379af4734ba59c79e2e6b58ed/resources.json) · [Счётчики Risk Engine](../../.fortress-test/stage95/c3987cf379af4734ba59c79e2e6b58ed/profile-risk.json)
+В простое текущая и максимальная глубина очереди Risk Engine равны нулю. Очередь событий Risk Engine ограничена 512 записями, у исполнителя одна ячейка для ожидающей автоматической операции. Короткий профиль подтверждает потребление в этой конфигурации. Длительную стабильность очередей и памяти под нагрузкой по нему оценить нельзя. [Счётчики процессов](../../.fortress-test/stage95/Windows-Recovery-05/resources.json) · [Счётчики Risk Engine](../../.fortress-test/stage95/Windows-Recovery-05/profile-risk.json)
 
 ## Готовность Windows
 
